@@ -21,6 +21,7 @@ import {
   Return,
   clamp,
   dot,
+  exp,
   float,
   getScreenPosition,
   getViewPosition,
@@ -54,6 +55,25 @@ import { GradeUniforms, gradeParamsAt } from './ColorScript';
 import { runiform } from '../gpu/RenderUniform';
 import { gtaoLayer } from './Gtao';
 import { HalfResMrtNode, type HalfResEntry } from './HalfResMrt';
+import { PLAY_RADIUS } from '../shared/terrain.js';
+
+/**
+ * P268 boundary mist. The playable area is a disc of PLAY_RADIUS; the last
+ * EDGE_FOG_BAND metres before it fade a dense mist in, so the hard stop reads
+ * as "I can't see any further" instead of "I hit an invisible wall".
+ *
+ * The strength ramp is CUBIC (t³): the first half of the band is nearly clear,
+ * the last 60 m does most of the work — the fog closes fast right where the
+ * clamp starts pushing back, and never reaches the interior.
+ */
+const EDGE_FOG_BAND = 150;
+/**
+ * Extinction per km at full strength. viewDist(km) · 340 → 5 m away is 82 %
+ * covered, 10 m is 97 %, 20 m is 99.9 %. At half strength (t³ ≈ 0.5, ~40 m
+ * before the wall) the 20 m view is still 48 % clear, so the approach visibly
+ * thickens instead of snapping to white.
+ */
+const EDGE_FOG_K = 340;
 
 export class PostStack {
   readonly post: RenderPipeline;
@@ -119,6 +139,25 @@ export class PostStack {
       uCamWorld.value.copy(camera.matrixWorld);
       uProj.value.copy(camera.projectionMatrix);
       uView.value.copy(camera.matrixWorldInverse);
+      // P268 boundary mist: driven by the FINAL camera distance from the world
+      // axis (same reason as the pose copies above — movers run before render).
+      // Cubic ramp so the band is clear for its first half, then closes fast.
+      const camR = Math.hypot(camera.position.x, camera.position.z);
+      // Full strength lands exactly on the clamp radius (PLAY_RADIUS − 10), so
+      // the body is always pinned inside a total white-out, never 12 % short.
+      const e0 = Math.min(
+        1,
+        Math.max(0, (camR - (PLAY_RADIUS - EDGE_FOG_BAND)) / (EDGE_FOG_BAND - 10)),
+      );
+      // QA: `__edgeFogForce` (number) pins the strength so probes can shoot the
+      // ramp without walking 400 m; `__edgeFogValue` reports what the game
+      // actually computed this frame.
+      const qaForce = (window as unknown as { __edgeFogForce?: number }).__edgeFogForce;
+      const edge = typeof qaForce === 'number' && Number.isFinite(qaForce)
+        ? Math.min(1, Math.max(0, qaForce))
+        : e0 * e0 * e0;
+      atmosphere.edgeFog.value = edge;
+      (window as unknown as { __edgeFogValue?: number }).__edgeFogValue = edge;
     };
     const camPosW = vec3(uCamPos);
 
@@ -338,6 +377,22 @@ export class PostStack {
       if (cloudview === '4') {
         // context probe: R/G = screenUV gradients, B = raw depth ×100
         scenePart.assign(vec3(screenUV.x, screenUV.y, clamp(d.mul(100), 0, 1)));
+      }
+      // --- P268 boundary mist (last, so it eats clouds and sky alike) --------
+      // Terrain/AO/clouds are already composited: dense fog belongs in front of
+      // all of them. Coverage on geometry integrates optical depth along the
+      // ray; the sky has no depth to integrate, so it takes the strength
+      // directly (a sky pixel's "distance" is the far plane — using it would
+      // white the whole dome the instant the band is entered).
+      if (cloudview === null || cloudview === '') {
+        const edge = atmosphere.edgeFog;
+        const cover = isSky.select(
+          edge.mul(edge).mul(float(0.985)),
+          float(1).sub(exp(distKm.mul(edge).mul(float(EDGE_FOG_K)).negate())),
+        );
+        scenePart.assign(
+          mix(scenePart, atmosphere.edgeFogColor(dirW), clamp(cover, 0, 1)),
+        );
       }
       return scenePart;
     })();

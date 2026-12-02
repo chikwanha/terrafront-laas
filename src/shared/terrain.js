@@ -15,10 +15,29 @@
 import { heightAt, waterAt, isWet } from './heightmap.js';
 
 export const SEED = 1; // LAAS default world seed (baked file carries its own seed)
-/** Gameplay stays inside the central 1144 m of the 4096 m LAAS world. */
+/**
+ * Render/scatter extent only (the 4096 m LAAS world is cropped to this square).
+ * It is NOT the movement boundary any more — P268 moved that to PLAY_RADIUS,
+ * a disc. Scatter stops at WORLD_HALF − 12, well outside the play disc, so the
+ * unreachable rim stays vegetated; the boundary mist hides it anyway.
+ */
 export const WORLD_HALF = 572;
-/** Kept for API compatibility; LAAS has no single island radius. */
-export const ISLAND_RADIUS = 470;
+/**
+ * P268: the playable area is a DISC of this radius, not the old ±562 m square.
+ * A square let the player walk 795 m out along a diagonal and stopped them in
+ * the middle of open ground at 562 m on the axes — an invisible wall with no
+ * relation to the terrain. A single radius keeps that distance constant in
+ * every direction, and the client fades a boundary mist in over the last
+ * FOG_BAND metres so the stop reads as thick fog rather than a wall.
+ *
+ * 470 m sits inside the scattered vegetation limit (WORLD_HALF − 12 = 560) and
+ * covers the enemy spawn ring (0.66–0.88 × radius). The 39°–53° sector runs
+ * into deep lake water as early as 236 m; that is a natural shoreline stop, not
+ * a wall, and the radial clamp simply never gets to fire there.
+ */
+export const PLAY_RADIUS = 470;
+/** Kept for API compatibility (enemy spawn ring uses it). */
+export const ISLAND_RADIUS = PLAY_RADIUS;
 /** LAAS LAKE_LEVEL — reference only; walkable checks use the baked water grid. */
 export const SEA_LEVEL = 142;
 /** Feet may enter water this far below the baked water surface. */
@@ -101,16 +120,23 @@ export function grassDensity(x, z) {
 }
 
 /**
- * Clamp a point inside the playable disc. A target in water deeper than
- * WALK_DEPTH is pulled back along the same ray to the first wadeable point.
+ * Clamp a point inside the playable disc (P268: radial, was per-axis square).
+ * A target in water deeper than WALK_DEPTH is pulled back along the same ray
+ * to the first wadeable point.
  */
 export function clampToWorld(x, z, margin = 8) {
-  const lim = WORLD_HALF - margin;
-  const cx = Math.min(lim, Math.max(-lim, x));
-  const cz = Math.min(lim, Math.max(-lim, z));
+  const lim = PLAY_RADIUS - margin;
+  const r = Math.hypot(x, z);
+  let cx = x;
+  let cz = z;
+  if (r > lim) {
+    const k = lim / r;
+    cx = x * k;
+    cz = z * k;
+  }
   if (heightAt(cx, cz) >= waterAt(cx, cz) - WALK_DEPTH) return [cx, cz];
-  const r = Math.hypot(cx, cz);
-  if (r < 1e-6) return [0, 0];
+  const rr = Math.hypot(cx, cz);
+  if (rr < 1e-6) return [0, 0];
   for (let k = 1; k <= 24; k++) {
     const f = 1 - k / 24;
     const tx = cx * f;

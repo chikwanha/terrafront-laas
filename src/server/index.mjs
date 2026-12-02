@@ -12,7 +12,7 @@ import { extname, join, normalize, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { installHeightmap, heightmapInfo } from '../shared/heightmap.js';
-import { terrainHeight, waterLevel, WORLD_HALF } from '../shared/terrain.js';
+import { PLAY_RADIUS, terrainHeight, waterLevel } from '../shared/terrain.js';
 
 import {
   BULLET_DAMAGE,
@@ -197,7 +197,9 @@ function broadcastTime() {
  *  line) and pushed clear of trunks/rocks. If 64 draws cannot honour the
  *  clearance (crowded island), the best-scoring draw wins instead of failing. */
 function spawnPoint() {
-  const lim = WORLD_HALF - 30;
+  // P268: stay well inside the disc AND inside the boundary-mist start
+  // (PLAY_RADIUS − 150): a spawn that opens inside the fog band reads as a bug.
+  const lim = PLAY_RADIUS - 170;
   let best = null;
   let bestScore = -1;
   for (let i = 0; i < 64; i++) {

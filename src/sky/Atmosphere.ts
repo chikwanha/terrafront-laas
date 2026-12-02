@@ -29,6 +29,7 @@ import {
   atan,
   clamp,
   cos,
+  dot,
   cross,
   exp,
   float,
@@ -182,6 +183,13 @@ export class Atmosphere {
    * toward the sky. Daylight is gated so daytime haze is untouched.
    */
   readonly nightHaze = uniform(0.65);
+  /**
+   * P268 boundary mist strength, 0..1. Written every frame by PostStack from
+   * the camera's distance to the play disc (0 in the interior, 1 at the wall).
+   * Terrain coverage integrates optical depth along the view ray; the sky takes
+   * the value directly.
+   */
+  readonly edgeFog = uniform(0);
   /** illuminated fraction 0..1, drives the faint moonlit sky and cloud fill */
   readonly moonIllum = uniform(0);
   /**
@@ -720,6 +728,24 @@ export class Atmosphere {
     const hazeK = mix(float(1), this.nightHaze, nightF);
     // per-channel energy exchange: blue extinguishes first → haze reads blue
     return color.mul(T).add(sky.mul(vec3(1).sub(T)).mul(hazeK));
+  }
+
+  /**
+   * P268 in-scatter colour for the boundary mist. Sampling the dome along the
+   * actual view direction is wrong for ground-level fog: looking down pulls the
+   * LOWER-hemisphere LUT (near-black at night, dark rock by day) and the mist
+   * becomes a black floor instead of fog. Lift the sample just above the
+   * horizon, which is what thick ground fog scattering toward the viewer
+   * actually reads as, and let the sun/moon/star terms ride along for free.
+   *
+   * Desaturated 40 % toward its own luminance: the raw horizon colour at sunset
+   * is a saturated orange, and undiluted it read as lens glare rather than fog.
+   */
+  edgeFogColor(dir: NV3): NV3 {
+    const flat = vec3(dir.x, dir.y.max(0.03), dir.z).normalize();
+    const base = this.skyColor(flat).mul(float(1.06));
+    const lum = dot(base, vec3(0.2126, 0.7152, 0.0722));
+    return base.mul(0.6).add(vec3(lum.mul(0.4)));
   }
 
   /** CPU transmittance toward the sun at ground level (for light color) */

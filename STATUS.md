@@ -124,6 +124,16 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P278 — 边界从方块空气墙改成圆盘 + 浓雾收口（user: "先修A，然后当接近边界时，视角就会渐渐出现浓雾，直到浓雾完全遮盖视线"）。** DONE.
+- 旧边界是 `clampToWorld()` 逐轴夹紧到 `WORLD_HALF − 10 = ±562`，**方形**：轴向 562 停住、对角线能走到 795；而且 16 个方向里只有 +x 附近两处是先被深水挡住，其余都是在**干燥地面**上凭空停住。植被又在 560 就没了，所以玩家看得见"前面还有地"。
+- 改成半径夹紧：新增 `PLAY_RADIUS = 470`（`shared/terrain.js`，`ISLAND_RADIUS` 现在指向它）。360° 实测全部停在 r=460.0（radius − margin 10），无死角。深水后拉逻辑保留（39°–53° 扇区 236 m 就有湖，天然岸线先拦住）。
+- 出生点 `spawnPoint()` 半径从 `WORLD_HALF−30` 收到 `PLAY_RADIUS−170 = 300`：别让人生成在雾里。敌人环 0.66–0.88×470 = 310–414，仍在盘内。
+- 雾：`Atmosphere.edgeFog` 新 uniform（0..1），`PostStack.syncCamera` 用**最终相机**到世界轴的距离写它：`e0 = (camR − 320)/140`，立方缓入，`PLAY_RADIUS−10 = 460`（正好是夹紧半径）到 1.0。所以贴住墙的那一刻一定是全白，不会差 12%。
+- 合成点在 `PostStack` 的 aerial 节点尾部（clouds 之后，AO/TRAA 之前）：地形按光程积分 `1 − exp(−distKm·edge·340)`；**天空没有光程可积**（deth 是远平面），直接用 `edge²·0.985`，否则一进雾带整片天就白。雾色 `Atmosphere.edgeFogColor()` 采样**地平线方向**（dir.y clamp ≥0.03）的 LUT——按视线方向采会取到下半球（夜里近黑、白天暗岩），雾会变成"黑色地板"；再向自身亮度去饱和 40%，否则黄昏原色是饱和橙色，看着像镜头眩光。
+- 验证：`node --input-type=module` 直测 `clampToWorld` 360 个方向 → 全部 r=460.0；`tools/probe-boundary-walk.mjs` 有头实跑，冲刺 230→457 m，`__edgeFogValue` 0→0.82 单调，停顿在 457（夹紧 + 障碍），无 console 错误。`__edgeFogForce` 可钉住强度拍 0/0.35/0.6/0.85/1.0 五档（QA 用，别进存档）。
+- 坑：本机 D3D12/Dawn 约 30% 概率在启动后几秒报 `DXGI_ERROR_DEVICE_HUNG`，**未改动的基线 dist（同一 hash）也能复现**，不是本次改动。探针已加"启动/中途致命则重开浏览器"的重试；别把这个当回归。
+- 未做：雾不糊 HUD（DOM）；雾带内敌人照样刷（310–414 会落在雾里，若嫌怪就从雾外刷）。
+
 **P269 — dusk black ARMOUR (user's recheck: "没看到黑斑修复过，你验证的时间点是黄昏吗？").** DONE. P268 (PCSS) was a DIFFERENT small-speck symptom at 16h; the 18.08h armour is a separate bug.
 - Reproduction: `tools/probe-blackpatch.mjs` at HOUR=18.08, POSE=200,3,200, YAW=4.0 → 10036 body black pixels; screenshot `shots/bp_dusk-guard.png` matches user's exactly (large pure-black patches + bright rim on chest/arms/legs).
 - A/B: PCSS guard on/off / `ablate=pcss` / `ablate=shadows` / `torchadapt=0` → **no change** (~10k). `qaHemiScale=30` → 440 (−96%). Real cause: soldier's `soldierLights()` explicit LightsNode carries only a 0.023 HemisphereLight at dusk; GLB's dark atlas cells tonemap to pure black. Removing lightsNode didn't help; emissive 0.06 (flat) helped but looked plastic.
