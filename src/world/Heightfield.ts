@@ -42,7 +42,13 @@ import {
   type SynthesisResult,
 } from '../gpu/passes/HeightSynthesis';
 import { makeMacroParams, type MacroParams } from './MacroMap';
-import { WORLD_SIZE, qualityConfig, type QualityConfig } from './WorldConst';
+import {
+  LAKE_LEVEL,
+  RELIEF_SCALE,
+  WORLD_SIZE,
+  qualityConfig,
+  type QualityConfig,
+} from './WorldConst';
 
 export type ProgressFn = (p: number, msg: string) => void;
 
@@ -172,6 +178,9 @@ export class Heightfield {
 
     progress(0.7, 'terrain: composing eroded field');
     await hf.composeEroded(renderer, synthSim.height, erosion.eroded);
+
+    progress(0.76, `terrain: compressing relief ×${RELIEF_SCALE}`);
+    await hf.compressRelief(renderer);
 
     progress(0.82, 'terrain: deriving maps');
     await hf.rebuildDerivedMaps(renderer);
@@ -442,7 +451,7 @@ export class Heightfield {
           flow.moisture.element(i),
           flow.flowStrength.element(i),
           flow.riverDepth.element(i),
-          flow.waterSurface.element(i),
+          flow.waterSurface.element(i).sub(LAKE_LEVEL).mul(RELIEF_SCALE).add(LAKE_LEVEL),
         ),
       ).toWriteOnly();
     })().compute(res * res);
@@ -482,6 +491,40 @@ export class Heightfield {
     kernel.setName('erosionCompose');
     await renderer.computeAsync(kernel);
     this.preErosion = pre;
+  }
+
+  /**
+   * Compress all baked elevations around LAKE_LEVEL. Runs after the source-
+   * space erosion/hydrology/compose, and before derived maps, fields packing,
+   * biome classification and CPU readback — every downstream consumer sees
+   * the same compressed relief, including the far shell (TerrainTiles) and
+   * the baked gameplay heightmap.
+   *
+   * `flow.riverDepth` deliberately stays in its original classification
+   * scale: it is a channel-strength hint used by scatter/material gates, not
+   * a geometric elevation. `flow.waterSurface` IS compressed (fields.w) so
+   * `standing = W − h` remains meaningful for vegetation.
+   */
+  private async compressRelief(renderer: Renderer): Promise<void> {
+    const scale = async (buf: FloatBuffer, count: number, name: string) => {
+      const k = Fn(() => {
+        const i = instanceIndex;
+        If(i.greaterThanEqual(count), () => {
+          Return();
+        });
+        const h = buf.element(i);
+        h.assign(h.sub(LAKE_LEVEL).mul(RELIEF_SCALE).add(LAKE_LEVEL));
+      })().compute(count);
+      k.setName(name);
+      await renderer.computeAsync(k);
+    };
+    const full = this.res * this.res;
+    await scale(this.height, full, 'reliefCompress_height');
+    if (this.preErosion) await scale(this.preErosion, full, 'reliefCompress_preErosion');
+    if (this.waterY) await scale(this.waterY, this.simRes * this.simRes, 'reliefCompress_waterY');
+    if (this.waterYFar) {
+      await scale(this.waterYFar, this.waterFarRes * this.waterFarRes, 'reliefCompress_waterYFar');
+    }
   }
 
   /** height buffer → height texture + central-difference normals/slope */

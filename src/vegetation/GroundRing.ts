@@ -75,7 +75,7 @@ import { gustAt, windContext, windExposure, windU } from '../render/Wind';
 import type { NB, NF, NI, NU, NV2, NV3, NV4 } from '../gpu/TSLTypes';
 import type { Heightfield } from '../world/Heightfield';
 import type { ProbeGI } from '../gpu/passes/ProbeGI';
-import { WORLD_SIZE } from '../world/WorldConst';
+import { RELIEF_SCALE, WORLD_SIZE } from '../world/WorldConst';
 import {
   barkChipGeometry,
   debrisMaterial,
@@ -447,7 +447,7 @@ export class GroundRing {
       // is widen-blurred and flags whole gorge floors as "river" — grass
       // vanished from every dry bank (scene1 banks are green to the line)
       const above = h.sub(hf.sampleWaterYNearest(wpos));
-      If(above.lessThan(0.04), () => {
+      If(above.lessThan(0.04 * RELIEF_SCALE), () => {
         Return();
       });
       const canopy = canopyAt(canopyTex, wpos);
@@ -456,7 +456,11 @@ export class GroundRing {
       // cobbles take over there (scene1: cobbled floor with grassy banks,
       // not a meadow blanket to the waterline) — but never zeroes, so
       // tufts still break the gravel.
-      const bank = smoothstep(0.06, 0.5, above).mul(
+      const bank = smoothstep(
+        0.06 * RELIEF_SCALE,
+        0.5 * RELIEF_SCALE,
+        above,
+      ).mul(
         float(1).sub(smoothstep(0.2, 1.1, fl.z).mul(0.78)),
       );
       let dens = byBio(bioId, [0.18, 0.7, 0.62, 0.7, 1.5, 1.1])
@@ -473,7 +477,11 @@ export class GroundRing {
       );
       dens = dens
         .mul(float(1).sub(bio.y.mul(0.95)))
-        .mul(float(1).sub(smoothstep(0.55, 0.95, ns.w)));
+        .mul(
+          float(1).sub(
+            smoothstep(0.55 * RELIEF_SCALE, 0.95 * RELIEF_SCALE, ns.w),
+          ),
+        );
       // coverage-conserving continuous LOD ("cheap nanite for aggregates"):
       // accept thins SMOOTHLY with distance — survivors widen by 1/sqrt(thin)
       // in the vertex stage, so screen coverage stays constant and there are
@@ -539,7 +547,7 @@ export class GroundRing {
       // cobbles stay visible THROUGH shallow water (scene1: the trickle
       // runs over them) — only drop debris under genuinely deep water
       const submergedBy = hf.sampleWaterYNearest(wpos).sub(h);
-      If(submergedBy.greaterThan(0.55), () => {
+      If(submergedBy.greaterThan(0.55 * RELIEF_SCALE), () => {
         Return();
       });
       const canopy = canopyAt(canopyTex, wpos);
@@ -548,10 +556,16 @@ export class GroundRing {
       // gravel it or it reads as a bare strip along every wash
       const marginK = smoothstep(0.005, 0.06, fl.z).mul(float(1).sub(streamK));
       // organic debris floats off — submerged cells keep only stone classes
-      const dry = smoothstep(0.05, -0.02, submergedBy);
+      const dry = smoothstep(
+        0.05 * RELIEF_SCALE,
+        -0.02 * RELIEF_SCALE,
+        submergedBy,
+      );
       // channel core (deep scar or submerged) leans hard into cobbles —
       // scene1's bed is packed rounded stone, not occasional rocks
-      const coreK = smoothstep(0.25, 1.0, fl.z).max(smoothstep(-0.05, 0.15, submergedBy));
+      const coreK = smoothstep(0.25, 1.0, fl.z).max(
+        smoothstep(-0.05 * RELIEF_SCALE, 0.15 * RELIEF_SCALE, submergedBy),
+      );
       const wCobble = streamK
         .mul(2.2)
         .add(marginK.mul(1.4))
@@ -569,7 +583,11 @@ export class GroundRing {
         .mul(wSum.mul(0.5).min(1))
         .max(streamK.mul(0.95))
         .max(marginK.mul(0.85))
-        .mul(float(1).sub(smoothstep(0.7, 1.05, ns.w)));
+        .mul(
+          float(1).sub(
+            smoothstep(0.7 * RELIEF_SCALE, 1.05 * RELIEF_SCALE, ns.w),
+          ),
+        );
       const edge = float(1).sub(smoothstep(DEB_R * 0.72, DEB_R, dist));
       If(cellHash(wc, salt ^ 0x132f).greaterThanEqual(dens.mul(edge)), () => {
         Return();
@@ -629,11 +647,15 @@ export class GroundRing {
       const bioId = bio.x.mul(8).add(0.5).floor().toInt();
       const h = hf.sampleHeight(wpos);
       const above = h.sub(hf.sampleWaterYNearest(wpos));
-      If(above.lessThan(0.06), () => {
+      If(above.lessThan(0.06 * RELIEF_SCALE), () => {
         Return();
       });
       const canopy = canopyAt(canopyTex, wpos);
-      const bank = smoothstep(0.06, 0.5, above).mul(
+      const bank = smoothstep(
+        0.06 * RELIEF_SCALE,
+        0.5 * RELIEF_SCALE,
+        above,
+      ).mul(
         float(1).sub(smoothstep(0.2, 1.1, fl.z).mul(0.78)),
       );
       const dens = byBio(bioId, [0.18, 0.7, 0.62, 0.7, 1.5, 1.1])
@@ -642,7 +664,11 @@ export class GroundRing {
         .mul(float(1).sub(bio.w.mul(0.55)))
         .mul(float(1).sub(canopy.mul(0.45)))
         .mul(float(1).sub(bio.y.mul(0.95)))
-        .mul(float(1).sub(smoothstep(0.55, 0.95, ns.w)));
+        .mul(
+          float(1).sub(
+            smoothstep(0.55 * RELIEF_SCALE, 0.95 * RELIEF_SCALE, ns.w),
+          ),
+        );
       // ramp IN over the fine band's dissolve, OUT at the splat handoff
       const fadeIn = smoothstep(FAR_R0 - 16, FAR_R0 + 14, dist);
       const edge = float(1).sub(smoothstep(FAR_R * 0.93, FAR_R, dist));

@@ -124,6 +124,14 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P267 — global relief halved around the lake datum (2026-12-02, user: "整体地形高度降低一半，按湖面基准来做，记得备份好").** DONE, verified end-to-end.
+- `WorldConst.ts`: `RELIEF_SCALE=0.5`, `reliefAltitude(m)=142+(m-142)*0.5`; `TREELINE/SNOWLINE_BASE/SUMMIT_MAX` moved into compressed space.
+- `Heightfield.generate`: synthesis/erosion/hydrology still run in SOURCE space, then one new `compressRelief()` kernel scales `height`, `preErosion`, `waterY`, `waterYFar` around LAKE_LEVEL **before** derived maps, fields packing, biome classification, CPU readback. `fieldsTex.w` (W surface) is compressed too; `riverDepth` stays in its original channel-strength scale (classification hint, not geometry).
+- All absolute-altitude/slope/depth gates downstream were folded by `RELIEF_SCALE` (`BiomeSnow`, `Scatter`, `TerrainMaterial`, `GroundRing`); `TerrainTiles` far shell compresses its analytic `macroTerrain()` height + finite differences so the 1.95–14 km vista blends to the baked field without a crack. `DISP` amplitudes/knees compressed in `TerrainMaterial` (shared with the vertex stage).
+- Rebaked `public/terrain/laas-heightmap.bin` and `laas-obstacles.bin` on **headed** Chromium (`CHANNEL=chromium HEADED=1`); the CPU-mirror transform and GPU bake agree to mean 3 mm (local water max 7 m from GPU float nondeterminism). Old bins + sources + dist + STATUS backed up to `backup/20261202_091750_relief_half/` (55 MB, byte-verified).
+- Verification: `npm run typecheck` + `npm run build` pass; headed WebGPU page load at 8791 `ready=true`, `error=null`, **zero console errors**, `hf.heightAtCpu(0,0)=220.31` (old 298.5 → 142+(298.5−142)×0.5). Server-side `terrainHeight(0,0)=220.31`, water `218.35`. 8791 restarted with the new bins; `restart_laas_server.bat` added for manual restart if the agent-session process disappears.
+- `tools/bake_heightmap.mjs` gained `CHANNEL` support; bundled Chromium needs NO SwiftShader ANGLE flags here — forcing `--use-angle=swiftshader` makes `requestAdapter()` return null (headless also loses the device during readback; **HEADED=1 is required for baking**).
+
 **P266 — dusk black patches: user's panel settings, not an engine regression
 (2026-12-02, user screenshots: "太阳下山时，有些显示会黑一片").** Reproduced exactly:
 at fixed 18h / day207 / (0,0) yaw=4.0 the soldier's back faces show pure-black
@@ -710,6 +718,7 @@ cov 0.62), contact shadows (?ablate=contact to A/B), black facets root-caused to
 
 ## Next actions (always keep current)
 
+- **P267 follow-up (2026-12-02)**: visual re-review of the halved relief at the reference bookmarks / golden-hour alpine frame — snow line, treeline and gorge walls now sit at compressed elevations; mechanical threshold scaling preserves ratios but not a pixel match. If the user wants a different datum (e.g. 0 instead of LAKE_LEVEL=142), change `RELIEF_SCALE`/`reliefAltitude()` in `WorldConst.ts` and rebake both bins.
 - **USER DETOUR COMPLETE (2026-06-14, commit e790e07): WALK MODE +
   SPAWN + MINIMAL HUD.** FlyCamera is now a walk/fly rig — walk is the
   interactive default (spawn = first dry low-slope spot from map center,
@@ -1507,3 +1516,11 @@ split view, ground-clamped camera helper, silhouette/tiling gate + DELTA.md.
   `__name` helper around named function expressions inside page.evaluate
   callbacks → ReferenceError in the page; pass big instrumented blocks as
   STRING evaluates (tools/probe-pointerlock.ts documents the pattern).
+- RELIEF-SCALE CONTRACT (P267): never changes ONE elevation alone. GPU bake,
+  CPU heightmap mirror, waterY/waterYFar, far-shell analytic height,
+  `fieldsTex.w`, every altitude/slope/depth gate, and BOTH baked bins must
+  move together; `shared/terrain.js`'s `TERRAIN_HEIGHT_SCALE` is a no-op
+  compatibility field and does nothing here. Baking on this machine requires
+  `CHANNEL=chromium HEADED=1` — headless channel-chromium loses the WebGPU
+  device during the height readback, and forcing SwiftShader ANGLE flags
+  makes `requestAdapter()` return null.

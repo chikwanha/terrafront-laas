@@ -43,7 +43,7 @@ import {
 } from 'three/tsl';
 import type { WorldSeed } from '../../core/Seed';
 import type { Heightfield } from '../../world/Heightfield';
-import { LAKE_LEVEL, TREELINE, WORLD_SIZE } from '../../world/WorldConst';
+import { LAKE_LEVEL, RELIEF_SCALE, TREELINE, WORLD_SIZE } from '../../world/WorldConst';
 import { fbm3 } from '../noise/NoiseTSL';
 import type { NF, NI, NU, NV2, NV4 } from '../TSLTypes';
 
@@ -387,19 +387,23 @@ export async function runScatter(
     const s = sampleSite(hf, wpos);
 
     // hard exclusions: open/standing water, river channels, lake shelf
-    If(s.h.lessThan(LAKE_LEVEL + 0.4), () => {
+    If(s.h.lessThan(LAKE_LEVEL + 0.4 * RELIEF_SCALE), () => {
       Return();
     });
-    If(s.riverDepth.greaterThan(0.22).or(s.standing.greaterThan(0.3)), () => {
+    If(
+      s.riverDepth.greaterThan(0.22).or(s.standing.greaterThan(0.3 * RELIEF_SCALE)),
+      () => {
       Return();
     });
 
     const clump = clumpField(wpos, sT ^ 0x51f3);
     const dens = byBiome(s.bioId, [0, 0.22, 0.8, 0.85, 0.06, 0.26]);
     const clumpFloor = byBiome(s.bioId, [0, 0.15, 0.3, 0.35, 0.04, 0.12]);
-    const slopeFade = float(1).sub(smoothstep(0.5, 0.95, s.slope));
+    const slopeFade = float(1).sub(
+      smoothstep(0.5 * RELIEF_SCALE, 0.95 * RELIEF_SCALE, s.slope),
+    );
     const treelineFade = float(1).sub(
-      smoothstep(TREELINE - 110, TREELINE + 50, s.h),
+      smoothstep(TREELINE - 110 * RELIEF_SCALE, TREELINE + 50 * RELIEF_SCALE, s.h),
     );
     const snowFade = float(1).sub(s.snow.mul(0.85));
     const accept = dens
@@ -455,7 +459,11 @@ export async function runScatter(
     // size: power-biased jitter; krummholz shrink toward the treeline;
     // subalpine biome additionally stunted
     const h2 = cellHash2(cell, sT ^ 0x3b8d);
-    const krumm = smoothstep(TREELINE - 170, TREELINE + 10, s.h);
+    const krumm = smoothstep(
+      TREELINE - 170 * RELIEF_SCALE,
+      TREELINE + 10 * RELIEF_SCALE,
+      s.h,
+    );
     const stunt = s.bioId.equal(int(1)).select(float(0.72), float(1));
     const scale = h2.x
       .pow(1.6)
@@ -502,19 +510,23 @@ export async function runScatter(
     const wpos = cell.add(jit).div(underG).sub(0.5).mul(WORLD_SIZE);
     const s = sampleSite(hf, wpos);
 
-    If(s.h.lessThan(LAKE_LEVEL + 0.35), () => {
+    If(s.h.lessThan(LAKE_LEVEL + 0.35 * RELIEF_SCALE), () => {
       Return();
     });
-    If(s.riverDepth.greaterThan(0.2).or(s.standing.greaterThan(0.3)), () => {
+    If(
+      s.riverDepth.greaterThan(0.2).or(s.standing.greaterThan(0.3 * RELIEF_SCALE)),
+      () => {
       Return();
     });
 
     // canopy proxy = the TREE clump field (same salt → same parents)
     const canopy = clumpField(wpos, sT ^ 0x51f3);
     const dens = byBiome(s.bioId, [0, 0.25, 0.55, 0.6, 0.55, 0.45]);
-    const slopeFade = float(1).sub(smoothstep(0.55, 0.9, s.slope));
+    const slopeFade = float(1).sub(
+      smoothstep(0.55 * RELIEF_SCALE, 0.9 * RELIEF_SCALE, s.slope),
+    );
     const treelineFade = float(1).sub(
-      smoothstep(TREELINE - 40, TREELINE + 140, s.h),
+      smoothstep(TREELINE - 40 * RELIEF_SCALE, TREELINE + 140 * RELIEF_SCALE, s.h),
     );
     const accept = dens
       .mul(slopeFade)
@@ -604,10 +616,12 @@ export async function runScatter(
     const wpos = cell.add(jit).div(extraG).sub(0.5).mul(WORLD_SIZE);
     const s = sampleSite(hf, wpos);
 
-    If(s.h.lessThan(LAKE_LEVEL + 0.3), () => {
+    If(s.h.lessThan(LAKE_LEVEL + 0.3 * RELIEF_SCALE), () => {
       Return();
     });
-    If(s.riverDepth.greaterThan(0.3).or(s.standing.greaterThan(0.35)), () => {
+    If(
+      s.riverDepth.greaterThan(0.3).or(s.standing.greaterThan(0.35 * RELIEF_SCALE)),
+      () => {
       Return();
     });
 
@@ -622,7 +636,9 @@ export async function runScatter(
     const w3 = s.rockExp.mul(0.9).mul(0.2); // slab
 
     const dens = byBiome(s.bioId, [0.08, 0.25, 0.62, 0.65, 0.22, 0.5]);
-    const slopeFade = float(1).sub(smoothstep(0.55, 1.1, s.slope));
+    const slopeFade = float(1).sub(
+      smoothstep(0.55 * RELIEF_SCALE, 1.1 * RELIEF_SCALE, s.slope),
+    );
     const wSum = w0.add(w1).add(w2).add(w3);
     const accept = dens.mul(slopeFade).mul(wSum.min(1));
     If(cellHash(cell, sE ^ 0x3f21).greaterThanEqual(accept), () => {
@@ -645,7 +661,9 @@ export async function runScatter(
     });
 
     // logs slide off steep ground; decay class follows moisture
-    If(cls.equal(int(VegClass.Log)).and(s.slope.greaterThan(0.5)), () => {
+    If(
+      cls.equal(int(VegClass.Log)).and(s.slope.greaterThan(0.5 * RELIEF_SCALE)),
+      () => {
       Return();
     });
     const h2 = cellHash2(cell, sE ^ 0x15bd);
@@ -660,7 +678,7 @@ export async function runScatter(
     // forest rocks
     const paleCtx = s.rockExp
       .greaterThan(0.35)
-      .or(s.slope.greaterThan(0.42))
+      .or(s.slope.greaterThan(0.42 * RELIEF_SCALE))
       .or(s.moisture.lessThan(0.32));
     const rockV = cellHash(cell, sE ^ 0x44d7)
       .mul(2)
@@ -679,7 +697,7 @@ export async function runScatter(
       h2.y.mul(0.6).add(0.7),
     );
     // rocks bed deeper on slopes — a perched block on an incline floats
-    const bed = s.slope.mul(0.9).add(1);
+    const bed = s.slope.mul(0.9 / RELIEF_SCALE).add(1);
     const sink = isRock.select(scale.mul(0.28).mul(bed), float(0.08));
     const yaw = cellHash(cell, sE ^ 0x2a6b).mul(TAU);
     const idF = float(cls).mul(8).add(variant);
@@ -717,10 +735,10 @@ export async function runScatter(
     const jit = cellHash2(cell, sS);
     const wpos = cell.add(jit).div(stoneG).sub(0.5).mul(WORLD_SIZE);
     const s = sampleSite(hf, wpos);
-    If(s.h.lessThan(LAKE_LEVEL + 0.25), () => {
+    If(s.h.lessThan(LAKE_LEVEL + 0.25 * RELIEF_SCALE), () => {
       Return();
     });
-    If(s.standing.greaterThan(0.5), () => {
+    If(s.standing.greaterThan(0.5 * RELIEF_SCALE), () => {
       Return();
     });
 
@@ -729,7 +747,9 @@ export async function runScatter(
     // angle of repose: loose rock can't rest above ~42° — anything clinging
     // to steeper faces reads as stuck-on blobs (user feedback: "random
     // protruding circles along cliffs")
-    const repose = float(1).sub(smoothstep(0.72, 0.98, s.slope));
+    const repose = float(1).sub(
+      smoothstep(0.72 * RELIEF_SCALE, 0.98 * RELIEF_SCALE, s.slope),
+    );
     // talus: march uphill — steep ground above sheds rock onto this site,
     // so stones concentrate in fans BELOW cliffs rather than on them
     const upLen = s.nrmXZ.length().max(0.02);
@@ -738,12 +758,16 @@ export async function runScatter(
     const h18 = hf.sampleHeight(wpos.add(up.mul(18)));
     const riseNear = h8.sub(s.h).div(8);
     const riseFar = h18.sub(h8).div(10);
-    const cliffAbove = smoothstep(0.7, 1.3, riseNear.max(riseFar));
+    const cliffAbove = smoothstep(
+      0.7 * RELIEF_SCALE,
+      1.3 * RELIEF_SCALE,
+      riseNear.max(riseFar),
+    );
     // shared rockiness clumps: one field gates ALL size classes, so big
     // blocks sit inside aprons of smaller fragments with bare gaps between
     // (real scree is patchy and size-mixed, never uniform speckle)
     const patch = clumpField(wpos, sS ^ 0x77aa).mul(0.78).add(0.22);
-    const scree = smoothstep(0.42, 0.8, s.slope);
+    const scree = smoothstep(0.42 * RELIEF_SCALE, 0.8 * RELIEF_SCALE, s.slope);
     const stoneBase = byBiome(s.bioId, [0.55, 0.4, 0.26, 0.32, 0.14, 0.18])
       .mul(
         s.rockExp
@@ -758,7 +782,9 @@ export async function runScatter(
       .mul(float(1).sub(s.snow.mul(0.85)));
     // branches need ground that holds them — steep bare slopes grew
     // floating white sticks (user-visible artifact)
-    const branchFlat = float(1).sub(smoothstep(0.45, 0.75, s.slope));
+    const branchFlat = float(1).sub(
+      smoothstep(0.45 * RELIEF_SCALE, 0.75 * RELIEF_SCALE, s.slope),
+    );
     const branchW = canopy.mul(0.6).mul(
       byBiome(s.bioId, [0, 0.2, 1, 1, 0.3, 0.7]),
     ).mul(branchFlat);
@@ -770,7 +796,7 @@ export async function runScatter(
     // class pick: branch vs stone, stones split L/M/S by size budget.
     // Stones embed deeper on slopes (a perched sphere on an incline reads
     // as a stuck-on blob; a bedded one reads as an outcrop).
-    const bed = s.slope.mul(0.9).add(1);
+    const bed = s.slope.mul(0.9 / RELIEF_SCALE).add(1);
     const r = cellHash(cell, sS ^ 0x2e2e).mul(stoneBase.add(branchW));
     const h2 = cellHash2(cell, sS ^ 0x6b6b);
     const cls = int(VegClass.Branch).toVar();
@@ -789,7 +815,7 @@ export async function runScatter(
         // in streambeds and on moist mossy forest floor
         const paleCtx = s.rockExp
           .greaterThan(0.35)
-          .or(s.slope.greaterThan(0.42))
+          .or(s.slope.greaterThan(0.42 * RELIEF_SCALE))
           .or(s.moisture.lessThan(0.32))
           .and(streamK.lessThan(0.35));
         const vr = cellHash(cell, sS ^ 0x1d2d).mul(2).floor().min(1);

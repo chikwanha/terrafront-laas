@@ -39,7 +39,13 @@ import {
 } from '../gpu/passes/NoiseBake';
 import { sunU } from './VegMaterials';
 import { zoneMasks, type MacroParams } from '../world/MacroMap';
-import { LAKE_LEVEL, WORLD_HALF, WORLD_SIZE } from '../world/WorldConst';
+import {
+  LAKE_LEVEL,
+  RELIEF_SCALE,
+  WORLD_HALF,
+  WORLD_SIZE,
+  reliefAltitude,
+} from '../world/WorldConst';
 
 export interface TerrainShadingInputs {
   /** rgba16f: xyz world normal, w slope */
@@ -80,20 +86,21 @@ const uvFromWorld = (p: NV2): NV2 => p.div(WORLD_SIZE).add(0.5);
  * stay smooth under their blade carpet (veg sits on the undisplaced field).
  */
 export const DISP = {
-  base: 0.15,
-  rock: 0.55,
-  gravel: 0.3,
+  // displacement amplitudes and slope knees live in compressed-relief space
+  base: 0.15 * RELIEF_SCALE,
+  rock: 0.55 * RELIEF_SCALE,
+  gravel: 0.3 * RELIEF_SCALE,
   fade0: 45,
   fade1: 85,
   sF1: 2.6,
   sF2: 0.9,
   sRid: 1.15,
-  wF1: 0.55,
-  wF2: 0.33,
-  wRid: 0.62,
+  wF1: 0.55 * RELIEF_SCALE,
+  wF2: 0.33 * RELIEF_SCALE,
+  wRid: 0.62 * RELIEF_SCALE,
   ridBase: 0.25,
-  slopeKnee0: 0.45,
-  slopeKnee1: 0.95,
+  slopeKnee0: 0.45 * RELIEF_SCALE,
+  slopeKnee1: 0.95 * RELIEF_SCALE,
 } as const;
 
 export function buildTerrainShading(inp: TerrainShadingInputs): TerrainShading {
@@ -136,9 +143,17 @@ export function buildTerrainShading(inp: TerrainShadingInputs): TerrainShading {
         wxz.abs().x.max(wxz.abs().y),
       )
     : float(0);
-  const snowProc = smoothstep(950, 1300, h.add(valS(620, 0.23, 0.57).mul(140)));
-  const vegProc = smoothstep(0.55, 0.28, slope).mul(smoothstep(1350, 900, h));
-  const rockProc = smoothstep(0.55, 0.95, slope);
+  const snowProc = smoothstep(
+    reliefAltitude(950),
+    reliefAltitude(1300),
+    h.add(valS(620, 0.23, 0.57).mul(140 * RELIEF_SCALE)),
+  );
+  const vegProc = smoothstep(
+    0.55 * RELIEF_SCALE,
+    0.28 * RELIEF_SCALE,
+    slope,
+  ).mul(smoothstep(reliefAltitude(1350), reliefAltitude(900), h));
+  const rockProc = smoothstep(0.55 * RELIEF_SCALE, 0.95 * RELIEF_SCALE, slope);
   const snowField = mix(bio.g, snowProc, outsideK);
   const vegDensity = mix(bio.b, vegProc, outsideK);
   const rockExposure = mix(bio.a, rockProc, outsideK);
@@ -161,7 +176,7 @@ export function buildTerrainShading(inp: TerrainShadingInputs): TerrainShading {
   // rock: subtle strata banding; warm rust in the alpine zone, pale gray in
   // karst. Low contrast + heavy phase warp so it reads as geology, not zebra.
   const strataPhase = h
-    .mul(0.028)
+    .mul(0.028 / RELIEF_SCALE)
     .add(valS(74, 0.11, 0.83).mul(3.6))
     .add(valS(540, 0.43, 0.29).mul(2.4))
     .add(valS(27, 0.91, 0.07).mul(1.3)); // fine jitter fragments the bands
@@ -177,7 +192,10 @@ export function buildTerrainShading(inp: TerrainShadingInputs): TerrainShading {
   rockCol = mix(rockCol, alpRock, zm.tAlp.mul(0.85));
   // iron-oxide bands: dark rust layers at noise-chosen elevations (refs show
   // strong hue layering on alpine faces)
-  const ironPhase = band(h.mul(0.011), valS(800, 0.07, 0.93).mul(1.3).add(57.3));
+  const ironPhase = band(
+    h.mul(0.011 / RELIEF_SCALE),
+    valS(800, 0.07, 0.93).mul(1.3).add(57.3),
+  );
   const ironBand = smoothstep(0.45, 0.62, ironPhase).mul(smoothstep(0.85, 0.62, ironPhase));
   rockCol = mix(rockCol, vec3(0.3, 0.18, 0.12), ironBand.mul(zm.tAlp.mul(0.6).add(0.12)));
   // lichen/weathering: dark macro splotches on long-exposed faces
@@ -213,24 +231,30 @@ export function buildTerrainShading(inp: TerrainShadingInputs): TerrainShading {
   );
 
   // ---------- class weights ------------------------------------------------------
-  const rockW = smoothstep(0.62, 1.15, slope).max(rockExposure.mul(0.85)).toVar();
-  const screeW = smoothstep(0.42, 0.62, slope)
-    .mul(smoothstep(1.15, 0.7, slope))
-    .mul(smoothstep(380, 700, h))
+  const rockW = smoothstep(
+    0.62 * RELIEF_SCALE,
+    1.15 * RELIEF_SCALE,
+    slope,
+  )
+    .max(rockExposure.mul(0.85))
+    .toVar();
+  const screeW = smoothstep(0.42 * RELIEF_SCALE, 0.62 * RELIEF_SCALE, slope)
+    .mul(smoothstep(1.15 * RELIEF_SCALE, 0.7 * RELIEF_SCALE, slope))
+    .mul(smoothstep(reliefAltitude(380), reliefAltitude(700), h))
     .mul(rockW.oneMinus());
-  const grassW = smoothstep(0.5, 0.22, slope)
+  const grassW = smoothstep(0.5 * RELIEF_SCALE, 0.22 * RELIEF_SCALE, slope)
     .mul(vegDensity)
     .mul(zm.tKarst.mul(0.5).oneMinus())
     .mul(rockW.oneMinus());
   const forestW = vegDensity
-    .mul(smoothstep(0.9, 0.45, slope))
+    .mul(smoothstep(0.9 * RELIEF_SCALE, 0.45 * RELIEF_SCALE, slope))
     .mul(smoothstep(0.25, 0.6, moisture.add(zm.tKarst.mul(0.3))))
     .mul(rockW.oneMinus());
   // gravel only for REAL channels on open ground: weak-flow rills under
   // grass painted pale streaks down every meadow hillside — those should
   // darken via moisture instead
   const riverW = smoothstep(0.3, 0.68, flowStrength)
-    .mul(smoothstep(0.45, 0.2, slope))
+    .mul(smoothstep(0.45 * RELIEF_SCALE, 0.2 * RELIEF_SCALE, slope))
     .mul(grassW.mul(0.75).oneMinus());
 
   // snow with hash-dithered edge (reads as crisp organic boundary, not
@@ -243,7 +267,9 @@ export function buildTerrainShading(inp: TerrainShadingInputs): TerrainShading {
   // ---------- composite -----------------------------------------------------------
   // standing-water beds (kettle ponds, lake): fine dark silt, not gravel —
   // the real Phase-6 water surface + Beer–Lambert absorption sit above this
-  const pondK = smoothstep(1.1, 2.6, riverDepth).mul(smoothstep(0.3, 0.12, slope));
+  const pondK = smoothstep(1.1, 2.6, riverDepth).mul(
+    smoothstep(0.3 * RELIEF_SCALE, 0.12 * RELIEF_SCALE, slope),
+  );
   let col: NV3 = soil;
   col = mix(col, grassCol, grassW);
   col = mix(col, forestFloor, forestW);
@@ -278,9 +304,9 @@ export function buildTerrainShading(inp: TerrainShadingInputs): TerrainShading {
   // carry moss bands, hanging greens and ledge clumps). Steep faces in damp
   // valleys grow green in noise pockets: fbm bands read as hanging veg,
   // value-noise pockets as ledge clumps. Karst gorges get the most.
-  const wallK = smoothstep(0.62, 1.0, slope)
+  const wallK = smoothstep(0.62 * RELIEF_SCALE, 1.0 * RELIEF_SCALE, slope)
     .mul(smoothstep(0.12, 0.42, moisture.add(riverDepth.mul(2))))
-    .mul(smoothstep(1350, 700, h))
+    .mul(smoothstep(reliefAltitude(1350), reliefAltitude(700), h))
     .mul(snowW.oneMinus())
     .mul(zm.tKarst.mul(0.45).add(0.55));
   const wallBands = smoothstep(0.38, 0.72, fbmV(7.3, 0.13, 0.49));
@@ -292,7 +318,11 @@ export function buildTerrainShading(inp: TerrainShadingInputs): TerrainShading {
   col = mix(col, wallGreen, wallVeg);
 
   // wet darkening: river margins, lake shores, marshes
-  const shoreWet = smoothstep(LAKE_LEVEL + 2.5, LAKE_LEVEL + 0.3, h);
+  const shoreWet = smoothstep(
+    LAKE_LEVEL + 2.5 * RELIEF_SCALE,
+    LAKE_LEVEL + 0.3 * RELIEF_SCALE,
+    h,
+  );
   const wet = clamp(
     smoothstep(0.55, 0.95, moisture).mul(0.5).add(riverDepth.mul(2)).add(shoreWet.mul(0.6)),
     0,
@@ -308,12 +338,12 @@ export function buildTerrainShading(inp: TerrainShadingInputs): TerrainShading {
   const farK = inp.far ? float(1) : smoothstep(900, 2600, camDist);
   // pre-baked ridged gradient at 310 m features; ×44 ≈ the old ±22 m
   // finite-difference amplitude (×2: baked noise is [0,1], mx was [-1,1])
-  const rg = ridG(310).mul(44 * 2);
+  const rg = ridG(310).mul(44 * 2 * RELIEF_SCALE);
   // crag synthesis belongs to ROCK faces — on smooth vegetated hills the
   // ridged gradient field printed parallel pale corrugation streaks
-  const farAmp = smoothstep(0.5, 1.1, slope)
+  const farAmp = smoothstep(0.5 * RELIEF_SCALE, 1.1 * RELIEF_SCALE, slope)
     .mul(0.4)
-    .add(smoothstep(0.32, 0.7, slope).mul(0.08))
+    .add(smoothstep(0.32 * RELIEF_SCALE, 0.7 * RELIEF_SCALE, slope).mul(0.08))
     .mul(farK);
   // never let detail flip the surface away from the sky
   const perturbed = baseNormal.add(vec3(rg.x, 0, rg.y).mul(farAmp));
@@ -322,8 +352,8 @@ export function buildTerrainShading(inp: TerrainShadingInputs): TerrainShading {
   if (!inp.far) {
     // meso + micro analytic bumps near camera, stronger on rock — baked fbm
     // gradients at two scales (×2e ≈ old FD amplitudes, ×2 range factor)
-    const b1 = fbmG(1.45).mul(1.8 * 2);
-    const b2 = fbmG(0.19, 0.31, 0.77).mul(0.24 * 2);
+    const b1 = fbmG(1.45).mul(1.8 * 2 * RELIEF_SCALE);
+    const b2 = fbmG(0.19, 0.31, 0.77).mul(0.24 * 2 * RELIEF_SCALE);
     const bumpAmp = mix(float(0.25), float(0.85), rockW)
       .mul(snowW.mul(0.7).oneMinus())
       .mul(farK.oneMinus());

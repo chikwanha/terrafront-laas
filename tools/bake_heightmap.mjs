@@ -26,17 +26,25 @@ const STAMP = new Date().toISOString().replace(/[:.]/g, '-');
 
 const launchOpts = {
   headless: process.env.HEADED !== '1',
+  ...(process.env.CHANNEL ? { channel: process.env.CHANNEL } : {}),
   args: [
     '--no-sandbox',
     '--disable-background-timer-throttling',
     '--disable-backgrounding-occluded-windows',
     '--disable-renderer-backgrounding',
+  ],
+};
+// Bundled Chromium exposes a WebGPU adapter WITHOUT the SwiftShader ANGLE
+// flags; forcing them makes requestAdapter() return null on this machine.
+// The flags stay on for the default (no channel) path where they are needed.
+if (!process.env.CHANNEL) {
+  launchOpts.args.push(
     '--use-angle=swiftshader',
     '--enable-unsafe-swiftshader',
     '--enable-unsafe-webgpu',
     '--ignore-gpu-blocklist',
-  ],
-};
+  );
+}
 // Only pin a system Chrome when explicitly asked. The bundled playwright
 // Chromium is the one that actually exposes a SwiftShader WebGPU adapter here.
 if (process.env.CHROME_PATH) launchOpts.executablePath = process.env.CHROME_PATH;

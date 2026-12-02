@@ -15,11 +15,29 @@ export const SIM_RES = 2048;
 
 /** vertical range: heights are meters above sea/datum 0 */
 export const LAKE_LEVEL = 142;
+
+/**
+ * Global vertical relief compression. 1 = original LAAS elevations, 0.5 =
+ * every elevation above/below the lake datum is halved. The synthesis and
+ * hydrology still run in ORIGINAL space; the resulting fields are compressed
+ * once in Heightfield.generate before derived maps, classification and the
+ * CPU mirrors are built. Keep this in sync with every absolute-altitude
+ * threshold that reads the baked fields.
+ */
+export const RELIEF_SCALE = 0.5;
+/** Map an original (uncompressed) elevation into the baked relief space. */
+export function reliefAltitude(m: number): number {
+  return LAKE_LEVEL + (m - LAKE_LEVEL) * RELIEF_SCALE;
+}
+
+// Source-space synthesis constants stay unscaled: MacroMap bakes first, then
+// the whole field is compressed. Classification thresholds below are already
+// expressed in the compressed space.
 export const VALLEY_FLOOR = 165;
 export const KARST_PLATEAU = 380;
-export const TREELINE = 950;
-export const SNOWLINE_BASE = 1050;
-export const SUMMIT_MAX = 1620;
+export const TREELINE = reliefAltitude(950);
+export const SNOWLINE_BASE = reliefAltitude(1050);
+export const SUMMIT_MAX = reliefAltitude(1620);
 
 /** far-shell vista ring: analytic terrain from WORLD_HALF out to FAR_RADIUS */
 export const FAR_RADIUS = 14000;

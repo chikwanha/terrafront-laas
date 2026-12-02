@@ -38,7 +38,7 @@ import {
   vec4,
 } from 'three/tsl';
 import type { ProbeGI } from '../gpu/passes/ProbeGI';
-import type { NV4 } from '../gpu/TSLTypes';
+import type { NF, NV4 } from '../gpu/TSLTypes';
 import {
   CAUSTIC_TILE,
   causticContext,
@@ -51,7 +51,13 @@ import { terrainSpec } from './TerrainSpec';
 import { PERIOD_FBM, PERIOD_RID, PERIOD_VAL } from '../gpu/passes/NoiseBake';
 import type { Heightfield } from './Heightfield';
 import { macroTerrain } from './MacroMap';
-import { FAR_RADIUS, WORLD_HALF, WORLD_SIZE } from './WorldConst';
+import {
+  FAR_RADIUS,
+  LAKE_LEVEL,
+  RELIEF_SCALE,
+  WORLD_HALF,
+  WORLD_SIZE,
+} from './WorldConst';
 
 const MAX_TILES = 2048;
 const PATCH_SEGS = 64;
@@ -338,7 +344,12 @@ export class TerrainTiles {
     terrainSpec.mats.push({ mat: farMat, base: 0.35 });
     terrainSpec.apply();
     const fxz = positionLocal.xz;
-    const farMacro = macroTerrain(fxz, hf.mp, 'far');
+    // macroTerrain bakes in SOURCE elevation space; the heightfield is already
+    // compressed around the lake datum, so the analytic vista must be put in
+    // the same space or the world-edge blend cracks open.
+    const compressed = (h: NF): NF =>
+      h.sub(LAKE_LEVEL).mul(RELIEF_SCALE).add(LAKE_LEVEL);
+    const farH0 = compressed(macroTerrain(fxz, hf.mp, 'far').height);
     const baked = hf.sampleHeight(fxz);
     const edgeBlend = clamp(
       fxz.abs().x.max(fxz.abs().y).sub(WORLD_HALF * 0.95).div(WORLD_HALF * 0.05),
@@ -347,20 +358,17 @@ export class TerrainTiles {
     );
     // sit well below the tile mesh inside the world (coarse far tiles deviate
     // several meters — the shell poked through and showed far-mode shading)
-    const farH = mix(baked, farMacro.height, edgeBlend).sub(
+    const farH = mix(baked, farH0, edgeBlend).sub(
       mix(float(9), float(2.5), edgeBlend),
     );
     farMat.positionNode = vec3(fxz.x, farH, fxz.y);
     // analytic per-vertex normal (no baked maps beyond the world edge):
-    // finite-difference the far macro height, interpolated via varying
+    // finite-difference the compressed far macro height, interpolated via varying
     const eN = 60;
-    const hX = macroTerrain(fxz.add(vec2(eN, 0)), hf.mp, 'far').height;
-    const hZ = macroTerrain(fxz.add(vec2(0, eN)), hf.mp, 'far').height;
-    const farNormal = vec3(farMacro.height.sub(hX), float(eN), farMacro.height.sub(hZ))
-      .normalize();
-    const farSlope = vec2(farMacro.height.sub(hX), farMacro.height.sub(hZ))
-      .length()
-      .div(eN);
+    const hX = compressed(macroTerrain(fxz.add(vec2(eN, 0)), hf.mp, 'far').height);
+    const hZ = compressed(macroTerrain(fxz.add(vec2(0, eN)), hf.mp, 'far').height);
+    const farNormal = vec3(farH0.sub(hX), float(eN), farH0.sub(hZ)).normalize();
+    const farSlope = vec2(farH0.sub(hX), farH0.sub(hZ)).length().div(eN);
     const farNS = varying(vec4(farNormal, farSlope));
     const farShading = buildTerrainShading({
       normalTex: hf.normalTex,

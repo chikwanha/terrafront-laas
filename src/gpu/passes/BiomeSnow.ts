@@ -29,7 +29,14 @@ import {
   vec4,
 } from 'three/tsl';
 import { zoneMasks, type MacroParams } from '../../world/MacroMap';
-import { Biome, LAKE_LEVEL, TREELINE, WORLD_SIZE } from '../../world/WorldConst';
+import {
+  Biome,
+  LAKE_LEVEL,
+  RELIEF_SCALE,
+  TREELINE,
+  WORLD_SIZE,
+  reliefAltitude,
+} from '../../world/WorldConst';
 import type { FloatBuffer } from './HeightSynthesis';
 
 export interface BiomeSnowOpts {
@@ -72,12 +79,15 @@ export async function runBiomeSnow(
 
     // temperature: lapse with altitude; north faces colder; noise breakup.
     // "north" is −z; aspect cooling scales with slope.
-    const northness = n.z.negate().mul(clamp(slope, 0, 1)).clamp(0, 1);
+    const northness = n.z
+      .negate()
+      .mul(clamp(slope.div(RELIEF_SCALE), 0, 1))
+      .clamp(0, 1);
     const tNoise = mx_noise_float(wpos.div(420).add(vec2(mp.off.hard[0], mp.off.hard[1])));
     // calibrated (measured via ?view=bioR): onset ≈ 750 m, full ≈ ~1150 m —
     // deep snow zone covers the upper half of the massif like the reference
     const temp = float(11.8)
-      .sub(h.mul(0.0125))
+      .sub(h.mul(0.0125 / RELIEF_SCALE))
       .sub(northness.mul(2.0))
       .add(tNoise.mul(1.2));
 
@@ -94,7 +104,9 @@ export async function runBiomeSnow(
     const hd = height.element(idx(x, y.sub(stepT)));
     const hu = height.element(idx(x, y.add(stepT)));
     const lap = hl.add(hr).add(hd).add(hu).sub(h.mul(4)).div(stepT * stepT); // concave > 0
-    const ledge = smoothstep(0.08, 0.5, lap).mul(smoothstep(0.9, 0.35, slope));
+    const ledge = smoothstep(0.08 * RELIEF_SCALE, 0.5 * RELIEF_SCALE, lap).mul(
+      smoothstep(0.9 * RELIEF_SCALE, 0.35 * RELIEF_SCALE, slope),
+    );
 
     // COARSE slope (16 m support): texel-scale crags make the 1 m slope ≥2.7
     // everywhere on the massif — snow holds on the landform, not the micro-relief
@@ -107,11 +119,15 @@ export async function runBiomeSnow(
     // coarse concavity: couloirs/gullies between rock ribs accumulate snow —
     // this is what makes very steep massifs read snowy (white veins in crags)
     const lapCoarse = cl.add(cr).add(cd).add(cu).sub(h.mul(4)).div(s8 * s8 * texel);
-    const couloir = smoothstep(0.015, 0.16, lapCoarse);
+    const couloir = smoothstep(0.015 * RELIEF_SCALE, 0.16 * RELIEF_SCALE, lapCoarse);
 
     // --- snow coverage ---------------------------------------------------------
     const snowTemp = smoothstep(2.6, -2.2, temp); // cold → 1
-    const slopeHold = smoothstep(2.6, 0.8, slopeCoarse); // landform-scale cliffs shed
+    const slopeHold = smoothstep(
+      2.6 * RELIEF_SCALE,
+      0.8 * RELIEF_SCALE,
+      slopeCoarse,
+    ); // landform-scale cliffs shed
     const snow = clamp(
       snowTemp.mul(slopeHold).add(ledge.mul(snowTemp).mul(0.45)).add(couloir.mul(snowTemp).mul(0.9)),
       0,
@@ -122,27 +138,31 @@ export async function runBiomeSnow(
       .toVar();
 
     // --- rock exposure -----------------------------------------------------------
-    const rockSlope = smoothstep(0.75, 1.45, slope);
+    const rockSlope = smoothstep(0.75 * RELIEF_SCALE, 1.45 * RELIEF_SCALE, slope);
     const rockExposure = clamp(
-      rockSlope.add(zm.tKarst.mul(smoothstep(0.55, 1.0, slope)).mul(0.7)).add(zm.tAlp.mul(0.18)),
+      rockSlope
+        .add(zm.tKarst.mul(smoothstep(0.55 * RELIEF_SCALE, 1.0 * RELIEF_SCALE, slope)).mul(0.7))
+        .add(zm.tAlp.mul(0.18)),
       0,
       1,
     );
 
     // --- biome decision tree -----------------------------------------------------
-    const isAlpine = h.greaterThan(float(TREELINE).add(tNoise.mul(60)));
-    const isSubalpine = h.greaterThan(float(TREELINE - 170).add(tNoise.mul(70)));
+    const isAlpine = h.greaterThan(float(TREELINE).add(tNoise.mul(60 * RELIEF_SCALE)));
+    const isSubalpine = h.greaterThan(
+      float(reliefAltitude(950 - 170)).add(tNoise.mul(70 * RELIEF_SCALE)),
+    );
     const lowFlat = slope.lessThan(0.35);
     const isWetland = moisture
       .greaterThan(0.72)
       .and(lowFlat)
-      .and(h.lessThan(LAKE_LEVEL + 70));
+      .and(h.lessThan(LAKE_LEVEL + 70 * RELIEF_SCALE));
     const meadowNoise = mx_noise_float(wpos.div(560).add(vec2(mp.off.hills[0], mp.off.hills[1])));
     const isMeadow = meadowNoise
       .greaterThan(0.22)
       .and(slope.lessThan(0.42))
       .and(moisture.lessThan(0.72))
-      .and(h.lessThan(520))
+      .and(h.lessThan(reliefAltitude(520)))
       .and(zm.tKarst.lessThan(0.4));
     const isKarst = zm.tKarst.greaterThan(0.42);
 
@@ -166,7 +186,7 @@ export async function runBiomeSnow(
     const densBase = mix(float(0.85), float(0.25), rockExposure)
       .mul(smoothstep(-2.5, 1.5, temp))
       .mul(smoothstep(0.05, 0.25, moisture.add(0.15)))
-      .mul(smoothstep(1.9, 1.1, slope));
+      .mul(smoothstep(1.9 * RELIEF_SCALE, 1.1 * RELIEF_SCALE, slope));
     const dens = clamp(densBase.sub(snow.mul(0.7)), 0, 1);
 
     const DIAG_COMPONENTS = false; // temp bisect: write snow components

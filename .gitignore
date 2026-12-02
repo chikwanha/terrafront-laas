@@ -13,3 +13,4 @@ certs/
 debug-settings.json
 .probe/
 .shots/
+backup/
