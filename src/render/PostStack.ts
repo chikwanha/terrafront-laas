@@ -68,6 +68,15 @@ import { PLAY_RADIUS } from '../shared/terrain.js';
  */
 const EDGE_FOG_BAND = 150;
 /**
+ * P278d: full strength lands at PLAY_RADIUS − 25, not at the clamp itself.
+ * Measured with the walk probe: the body is usually stopped by slope/obstacle
+ * at r ≈ 457, and with the ramp ending on 460 the strongest reachable reading
+ * was 0.92 — i.e. a 16 % see-through screen right where the player is stuck.
+ * Ending 25 m short makes the wall of fog arrive BEFORE the wall, with margin
+ * in every direction.
+ */
+const EDGE_FOG_FULL_INSET = 25;
+/**
  * Extinction per km at full strength. viewDist(km) · 420 → 5 m away is 88 %
  * covered, 10 m is 98.5 %, 20 m is 99.98 %. At half strength (edge ≈ 0.5, ~50 m
  * before the wall) the 20 m view is still 15 % clear, so the approach visibly
@@ -172,11 +181,16 @@ export class PostStack {
       const camR = this.focusRadius > 0
         ? this.focusRadius
         : Math.hypot(camera.position.x, camera.position.z);
-      // Full strength lands exactly on the clamp radius (PLAY_RADIUS − 10), so
-      // the body is always pinned inside a total white-out, never 12 % short.
+      // Full strength lands EDGE_FOG_FULL_INSET metres inside the clamp — see
+      // that constant: the body usually stops on slope short of the clamp, and
+      // the fog has to be total there or the "wall" reads as translucent.
       const e0 = Math.min(
         1,
-        Math.max(0, (camR - (PLAY_RADIUS - EDGE_FOG_BAND)) / (EDGE_FOG_BAND - 10)),
+        Math.max(
+          0,
+          (camR - (PLAY_RADIUS - EDGE_FOG_BAND)) /
+            (EDGE_FOG_BAND - EDGE_FOG_FULL_INSET),
+        ),
       );
       // QA: `__edgeFogForce` (number) pins the strength so probes can shoot the
       // ramp without walking 400 m; `__edgeFogValue` reports what the game

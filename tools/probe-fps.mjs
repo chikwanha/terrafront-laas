@@ -15,7 +15,18 @@ const CASES = ['/?', '/?preset=low'];
 const ATTEMPTS = Number(process.env.ATTEMPTS ?? 3);
 
 async function run(path) {
-  const browser = await chromium.launch({ channel: 'chromium', headless: false });
+  const browser = await chromium.launch({
+    channel: 'chromium',
+    headless: false,
+    // Chrome throttles rAF on occluded/backgrounded windows — with the IDE in
+    // front the automation window reported 4–6 fps no matter what the build
+    // was. These flags keep it at full rate so the number means something.
+    args: [
+      '--disable-background-timer-throttling',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding',
+    ],
+  });
   const page = await browser.newPage({ viewport: { width: 1024, height: 576 } });
   const errors = [];
   page.on('console', (m) => {

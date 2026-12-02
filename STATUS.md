@@ -134,6 +134,14 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 - 坑：本机 D3D12/Dawn 约 30% 概率在启动后几秒报 `DXGI_ERROR_DEVICE_HUNG`，**未改动的基线 dist（同一 hash）也能复现**，不是本次改动。探针已加"启动/中途致命则重开浏览器"的重试；别把这个当回归。
 - 未做：雾不糊 HUD（DOM）；雾带内敌人照样刷（310–414 会落在雾里，若嫌怪就从雾外刷）。
 
+**P278e — 满强度必须是「纯雾色、什么都看不见」（user: "浓雾强度不够强 … 可以叠加不透明雾色滤镜"）。** DONE.
+- 为什么 P278 的雾永远到不了 100%：它写在 **beauty 节点里**，后面还有 AO 乘、bounce 加、bloom、曝光、调色。实测把 beauty 直接 `assign(vec3(1,0,0))`，屏幕仍能看到 ~50% 的草和角色——这一层之后的每个阶段都在往回灌场景信号。**光程雾在物理上也无法白到底**：追尾相机离角色 4 m，`1−exp(−0.004·1·420)=81%`，自己的后背永远可见。
+- 修法（照用户建议的取巧）：在**整条链的最后**（TRAA/bloom/曝光/调色之后，`outputNode`）叠一张全屏雾色卡。`uEdgeSolid = smoothstep(0.7, 1.0, edge)`，CPU 侧算好推进个 uniform，等于 1.0 时 `mix(graded, edgeFogColor(dir), 1)` → 逐像素纯雾色（方向不同色不同，保留一点通透感，但零场景内容）。
+- 顺带修掉起点算错的问题：原来雾按**相机**半径算，但相机挂在肩膀后 4–5 m，同一点朝外看 edge=0.86、朝内看 1.0（贴墙朝地图里看会瞎）。改成 `PostStack.focusRadius`，由 `TerrafrontGame` 每帧写 `hypot(me.x, me.z)`（`Engine.post` 的结构类型加了可选字段）。
+- 满强度落点从 `PLAY_RADIUS−10` 提前到 `PLAY_RADIUS−25 = 445`（`EDGE_FOG_FULL_INSET`）：实测站立的人常被坡度/石头停在 r≈457，按 460 收口时最强只有 0.92，正好停在「还有 16% 能看穿」的位置。
+- 验证：`probe-boundary-walk` 实走 217→443 m，`__edgeFogValue` 0→1.00 单调，`walk-final` 截图=纯雾色渐变（无草/无角色/无地形），零 console 错误；`__edgeFogForce=1` 强制档同样是纯雾色。
+- 附带：`tools/probe-fps.mjs` 加了 `--disable-backgrounding-occluded-windows` 等三个反节流参数（否则自动化窗口被盖住时只有 4–6 fps，读数没有意义），并实测 `?preset=low` 与裸 URL 同帧率——`main.ts` 无条件写死 `params.preset='low'`，这个查询参数根本不存在第二条路径。
+
 **P269 — dusk black ARMOUR (user's recheck: "没看到黑斑修复过，你验证的时间点是黄昏吗？").** DONE. P268 (PCSS) was a DIFFERENT small-speck symptom at 16h; the 18.08h armour is a separate bug.
 - Reproduction: `tools/probe-blackpatch.mjs` at HOUR=18.08, POSE=200,3,200, YAW=4.0 → 10036 body black pixels; screenshot `shots/bp_dusk-guard.png` matches user's exactly (large pure-black patches + bright rim on chest/arms/legs).
 - A/B: PCSS guard on/off / `ablate=pcss` / `ablate=shadows` / `torchadapt=0` → **no change** (~10k). `qaHemiScale=30` → 440 (−96%). Real cause: soldier's `soldierLights()` explicit LightsNode carries only a 0.023 HemisphereLight at dusk; GLB's dark atlas cells tonemap to pure black. Removing lightsNode didn't help; emissive 0.06 (flat) helped but looked plastic.
