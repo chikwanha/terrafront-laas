@@ -68,12 +68,20 @@ import { PLAY_RADIUS } from '../shared/terrain.js';
  */
 const EDGE_FOG_BAND = 150;
 /**
- * Extinction per km at full strength. viewDist(km) · 340 → 5 m away is 82 %
- * covered, 10 m is 97 %, 20 m is 99.9 %. At half strength (t³ ≈ 0.5, ~40 m
- * before the wall) the 20 m view is still 48 % clear, so the approach visibly
+ * Extinction per km at full strength. viewDist(km) · 420 → 5 m away is 88 %
+ * covered, 10 m is 98.5 %, 20 m is 99.98 %. At half strength (edge ≈ 0.5, ~50 m
+ * before the wall) the 20 m view is still 15 % clear, so the approach visibly
  * thickens instead of snapping to white.
  */
-const EDGE_FOG_K = 340;
+const EDGE_FOG_K = 420;
+/**
+ * P278b: optical depth alone can never be a true white-out — the chase camera
+ * sits ~4 m behind the character, and even at edge = 1 that reads 81 %, so the
+ * player still sees their own body inside the mist. The last stretch of the
+ * ramp (edge 0.84 → 1, the final ~8 m before the clamp) is lifted to solid 1.0
+ * so "full strength" means literally fog colour and nothing else.
+ */
+const EDGE_FOG_SOLID0 = 0.7;
 
 export class PostStack {
   readonly post: RenderPipeline;
@@ -87,6 +95,15 @@ export class PostStack {
    * `mix(1.35, 4.0, SunSky.skyLevel)` here every frame.
    */
   readonly exposureCap = runiform(4.0);
+  /**
+   * Horizontal radius of the BODY, not the camera. The chase camera sits up to
+   * ~5 m behind the shoulder anchor, so keying the boundary mist off
+   * `camera.position` makes the same full-strength spot read 0.86 when looking
+   * outward and 1.0 when looking inward — the player could stand in the wall of
+   * fog and see the map. TerrafrontGame writes `hypot(me.x, me.z)` here every
+   * frame; 0 means "no body" (debug scenes) and falls back to the camera.
+   */
+  focusRadius = 0;
   private exposureBuf: StorageBufferNode<'float'>;
   private exposureKernel: Parameters<Renderer['compute']>[0];
 
@@ -107,6 +124,16 @@ export class PostStack {
     renderer.toneMapping = cloudview || skyveldbg ? NoToneMapping : AgXToneMapping;
     renderer.toneMappingExposure = 1.0;
     const frameU = runiform(0);
+    /**
+     * P278c — the "last mile" of the boundary mist: a plain full-screen fog
+     * card composited at the very END of the chain. The in-scene mist above is
+     * optical depth and can never be opaque, because AO multiply, bounce add and
+     * bloom all sit between the scene pass and the screen and each re-injects a
+     * little scene signal (measured: a forced `assign(vec3(1,0,0))` in the
+     * beauty node still displayed ~50 % grass). This uniform is the CPU-side
+     * smoothstep of the same strength, so it is exactly 1.0 on the clamp.
+     */
+    const uEdgeSolid = runiform(0);
     // The post quad pass binds its own orthographic camera: `cameraPosition`,
     // `cameraWorldMatrix` and `cameraProjectionMatrixInverse` all resolve to
     // THAT camera inside outputNode (verified via ?cloudview probes — depth
@@ -139,10 +166,12 @@ export class PostStack {
       uCamWorld.value.copy(camera.matrixWorld);
       uProj.value.copy(camera.projectionMatrix);
       uView.value.copy(camera.matrixWorldInverse);
-      // P268 boundary mist: driven by the FINAL camera distance from the world
-      // axis (same reason as the pose copies above — movers run before render).
-      // Cubic ramp so the band is clear for its first half, then closes fast.
-      const camR = Math.hypot(camera.position.x, camera.position.z);
+      // P268 boundary mist: driven by the FINAL body distance from the world
+      // axis (movers run before render, so the camera-space copies above are the
+      // ones this frame will use). Body, not camera — see `focusRadius`.
+      const camR = this.focusRadius > 0
+        ? this.focusRadius
+        : Math.hypot(camera.position.x, camera.position.z);
       // Full strength lands exactly on the clamp radius (PLAY_RADIUS − 10), so
       // the body is always pinned inside a total white-out, never 12 % short.
       const e0 = Math.min(
@@ -157,6 +186,9 @@ export class PostStack {
         ? Math.min(1, Math.max(0, qaForce))
         : e0 * e0 * e0;
       atmosphere.edgeFog.value = edge;
+      // Same smoothstep, on the CPU, for the opaque end-card (see uEdgeSolid).
+      const st = Math.min(1, Math.max(0, (edge - EDGE_FOG_SOLID0) / (1 - EDGE_FOG_SOLID0)));
+      uEdgeSolid.value = st * st * (3 - 2 * st);
       (window as unknown as { __edgeFogValue?: number }).__edgeFogValue = edge;
     };
     const camPosW = vec3(uCamPos);
@@ -386,12 +418,19 @@ export class PostStack {
       // white the whole dome the instant the band is entered).
       if (cloudview === null || cloudview === '') {
         const edge = atmosphere.edgeFog;
-        const cover = isSky.select(
-          edge.mul(edge).mul(float(0.985)),
-          float(1).sub(exp(distKm.mul(edge).mul(float(EDGE_FOG_K)).negate())),
+        const optical = float(1).sub(
+          exp(distKm.mul(edge).mul(float(EDGE_FOG_K)).negate()),
         );
+        // A sky pixel's "distance" is the far plane; integrating it would white
+        // the whole dome the instant the band is entered, so the dome takes the
+        // strength directly.
+        const sky = edge.mul(edge).mul(float(0.985));
         scenePart.assign(
-          mix(scenePart, atmosphere.edgeFogColor(dirW), clamp(cover, 0, 1)),
+          mix(
+            scenePart,
+            atmosphere.edgeFogColor(dirW),
+            clamp(isSky.select(sky, optical), 0, 1),
+          ),
         );
       }
       return scenePart;
@@ -689,13 +728,22 @@ export class PostStack {
         : null;
 
     this.post = new RenderPipeline(renderer);
+    // P278c: opaque boundary card — composited on the FINISHED frame (after
+    // TRAA, bloom, exposure and grade), so nothing downstream can leak detail
+    // back in. Colour is sampled from the same horizon-lifted sky LUT as the
+    // in-scene mist, so the transition into it is seamless.
+    const gradedWithEdge = Fn((): NV3 => {
+      const viewDirV = getViewPosition(screenUV, float(0.5), uProjInv).normalize();
+      const dirEdge = uCamWorld.mul(vec4(viewDirV, 0)).xyz.normalize();
+      return mix(graded, atmosphere.edgeFogColor(dirEdge), clamp(uEdgeSolid, 0, 1));
+    })();
     // chain bisect: 9 = constant at pipeline output, 8 = aerial only (no
     // AO/TRAA/bloom/exposure/grade), default = full chain
     this.post.outputNode =
       skyVelDbgView !== null ? skyVelDbgView
       : cloudview === '9' ? vec3(1, 0, 0)
       : cloudview !== null && cloudview !== '' ? aerialNode
-      : graded;
+      : gradedWithEdge;
 
     this.setTimeOfDay(tod);
   }

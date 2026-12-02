@@ -31,7 +31,12 @@ export class Engine {
   elapsed = 0;
 
   /** when set, the frame loop renders through this instead of renderer.render */
-  post: { render(): void; meter(renderer: WebGPURenderer): void } | null = null;
+  post: {
+    render(): void;
+    meter(renderer: WebGPURenderer): void;
+    /** body radius for the boundary mist (PostStack owns the ramp) */
+    focusRadius?: number;
+  } | null = null;
 
   private updateFns: UpdateFn[] = [];
   private lastT: number | null = null;

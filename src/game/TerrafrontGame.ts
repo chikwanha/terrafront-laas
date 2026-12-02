@@ -75,6 +75,13 @@ const wrapPi = (a: number): number => {
   return v;
 };
 
+/** P278: metres of prediction/authority disagreement to ignore entirely.
+ *  Local prediction and the 30 Hz authority never agree to the millimetre; the
+ *  2–5 cm they normally differ by is invisible at walking speed, but the old
+ *  correction spent every frame pulling it back — a backward drag the user felt
+ *  as a rope. Corrections start only past this gap. */
+const NET_DEAD_ZONE = 0.10;
+
 export interface TerrafrontGame {
   /** LAAS scene has finished building — register its lights for avatars. */
   bindSceneLights(): void;
@@ -471,6 +478,16 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
    *  probe can hold a fixed viewpoint for long measurements. hp/alive
    *  still flow through. */
   let truthFrozen = false;
+  /** P278: read-only measurement mirrors for the netcode probe. `dragMps` is
+   *  how fast the authority correction moved the body this frame; `dragAlong`
+   *  is that correction projected on the travel direction — negative means the
+   *  correction was pulling BACKWARDS while the player walked forward, which is
+   *  the "rubber-band drag" the user feels. */
+  const netDebug = { dist: 0, dragMps: 0, dragAlong: 0, snaps: 0 };
+  // Its own global, not `__laasDbg`: the LAAS scene REPLACES that object during
+  // build (`__laasDbg = { engine, sunSky, … }`), which wipes anything merged in
+  // before it. `__tf` survives for the whole session.
+  (window as unknown as { __tf?: Record<string, unknown> }).__tf = { me, netDebug, net };
   let wasAlive = true;
   let netAccum = 0;
 
@@ -654,6 +671,8 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
         truthSmoothInit = true;
       }
       if (!truthFrozen) {
+        const beforeX = me.x;
+        const beforeZ = me.z;
         const lp = 1 - Math.exp(-dt * 8);
         truthSmoothX += (truth.x - truthSmoothX) * lp;
         truthSmoothZ += (truth.z - truthSmoothZ) * lp;
@@ -665,11 +684,25 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
           me.vz = 0;
           truthSmoothX = truth.x;
           truthSmoothZ = truth.z;
-        } else {
-          const correct = 1 - Math.exp(-dt * 6);
+          netDebug.snaps++;
+        } else if (dist > NET_DEAD_ZONE) {
+          // P278: TRUST THE PREDICTION INSIDE THE DEAD ZONE. The old code pulled
+          // 19 % of the gap out of the body EVERY frame, even for a 2 cm
+          // disagreement — that is a permanent backwards tug applied while the
+          // player walks, and at 22–40 fps it reads as "being dragged on a
+          // rope". A sub-decimetre gap is indistinguishable on a 1.8 m/s walk;
+          // only the EXCESS over the dead zone is corrected, and gently.
+          const correct = (1 - Math.exp(-dt * 3.5)) * (1 - NET_DEAD_ZONE / dist);
           me.x += (truthSmoothX - me.x) * correct;
           me.z += (truthSmoothZ - me.z) * correct;
         }
+        // P278: log the correction itself, not the smoothed sample.
+        const cx = me.x - beforeX;
+        const cz = me.z - beforeZ;
+        netDebug.dist = dist;
+        netDebug.dragMps = Math.hypot(cx, cz) / Math.max(1e-4, dt);
+        const spd = Math.hypot(me.vx, me.vz);
+        netDebug.dragAlong = spd > 0.2 ? (cx * me.vx + cz * me.vz) / spd : 0;
       }
       me.hp = truth.hp;
       meAlive = truth.alive;
@@ -864,6 +897,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
         break;
       }
     }
+    // P278b boundary mist keys off the BODY radius, not the boom camera: the
+    // camera trails up to ~5 m behind the shoulder, so a camera-based ramp made
+    // the same spot read 86 % looking outward and 100 % looking inward.
+    if (engine.post) engine.post.focusRadius = Math.hypot(me.x, me.z);
     camGoal.set(camX, camY, camZ);
     const gdx = camGoal.x - camAnchor[0];
     const gdy = camGoal.y - camAnchor[1];

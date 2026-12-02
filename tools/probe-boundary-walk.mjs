@@ -23,6 +23,11 @@ const ATTEMPTS = Number(process.env.ATTEMPTS ?? 5);
 const NOON = process.env.NOON === '1';
 // SKIP_WALK=1 shoots only the forced ramp (the walk leg is the slow part).
 const SKIP_WALK = process.env.SKIP_WALK === '1';
+// Q=... extra query params (e.g. ablate=taa) and SETTLE=frames for the ramp
+// shots: TRAA needs ~60 frames to converge on a full-screen colour change, so
+// 10 frames screenshots a half-blended history and lies about coverage.
+const Q = process.env.Q ? `&${process.env.Q}` : '';
+const SETTLE = Number(process.env.SETTLE ?? 10);
 mkdirSync('.shots', { recursive: true });
 
 const shotPath = (name) => `.shots/boundary-${stamp}-${name}.png`;
@@ -41,7 +46,7 @@ async function attempt(n) {
     return payload;
   };
 
-  await page.goto(`${URL_BASE}/?preset=low`, { waitUntil: 'domcontentloaded' });
+  await page.goto(`${URL_BASE}/?preset=low${Q}`, { waitUntil: 'domcontentloaded' });
   for (let i = 0; i < 300; i++) {
     if (await page.evaluate(() => Boolean(window.__laas?.ready))) break;
     await page.waitForTimeout(500);
@@ -73,6 +78,7 @@ async function attempt(n) {
   }
 
   const shots = [];
+  const forced = [];
   const shot = async (name) => {
     await page.screenshot({ path: shotPath(name) });
     shots.push(shotPath(name));
@@ -85,7 +91,8 @@ async function attempt(n) {
       if (v === 0) delete window.__edgeFogForce;
       else window.__edgeFogForce = v;
     }, f);
-    await page.evaluate(() => window.__laas.settle?.(10));
+    await page.evaluate((n) => window.__laas.settle?.(n), SETTLE);
+    forced.push({ f, edge: await page.evaluate(() => window.__edgeFogValue) });
     await shot(`ramp-${String(f).replace('.', '')}`);
   }
   await page.evaluate(() => {
@@ -98,7 +105,7 @@ async function attempt(n) {
     return done({ ok: false, attempt: n, err: String(midShotsCrash).slice(0, 90), shots });
   }
   if (SKIP_WALK) {
-    return done({ ok: true, attempt: n, shots, errors: errors.slice(0, 6) });
+    return done({ ok: true, attempt: n, shots, forced, errors: errors.slice(0, 6) });
   }
 
   // 2) face away from the world axis, then sprint until the clamp stops us
