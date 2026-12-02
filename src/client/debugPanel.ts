@@ -24,6 +24,7 @@ import {
   WEAPON_TYPES, type WeaponRigType,
 } from './weaponRig.js';
 import { windU } from '../render/Wind.js';
+import { setVegLodScale } from '../render/VegInstance.js';
 import { audio } from './audio.js';
 
 export interface DebugPanelApi {
@@ -314,12 +315,20 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
   // (each cascade crop is one draw call per pool/ring, and shadows were ~2/3 of
   // the 1100 draws/frame). 1 = nearest cascade only, 4 = upstream look.
   let castCascades = Number(new URLSearchParams(location.search).get('vegcast')) || 4;
-  if (laas?.forests) {
+  let vegLodScale = (() => {
+    const v = Number(new URLSearchParams(location.search).get('lodscale'));
+    return Number.isFinite(v) && v > 0.15 ? Math.min(v, 2) : 1;
+  })();  if (laas?.forests) {
     const f = laas.forests;
     add({ key: 'veg.castCascades', label: '植被投影级联', min: 1, max: 4, step: 1, persist: false,
       get: () => castCascades,
       set: (v) => { castCascades = Math.round(v); f.setCasterCascades(castCascades); } });
   }
+  // LOD ring distance — the only vegetation knob that changes VERTEX count
+  // (resolution and draw count do not move this frame's bottleneck).
+  add({ key: 'veg.lodScale', label: '植被 LOD 距离', min: 0.4, max: 1.2, step: 0.05, persist: false,
+    get: () => vegLodScale,
+    set: (v) => { vegLodScale = v; setVegLodScale(v); } });
 
   // --- weapon rig ------------------------------------------------------------
   (['px', 'py', 'pz', 'rx', 'ry', 'rz', 'scale', 'mtx', 'mty', 'mtz'] as const).forEach((k) => {

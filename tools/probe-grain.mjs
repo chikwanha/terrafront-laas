@@ -50,6 +50,9 @@ try {
   const page = await browser.newPage({ viewport: { width: 960, height: 540 } });
   await page.goto(`${BASE}/`, { waitUntil: 'domcontentloaded', timeout: 90000 });
   await page.waitForFunction(() => Boolean(window.__laas?.ready), null, { timeout: 300000 });
+  // THE trap that invalidated a whole day of numbers: __laas.ready is the MAIN
+  // MENU. Everything timed before this click is the title-card backdrop.
+  await page.click('#play');
   await page.waitForTimeout(2500);
 
   // Night: grain is an additive nudge on HDR radiance, so at noon it is a

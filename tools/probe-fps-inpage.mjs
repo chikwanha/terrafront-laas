@@ -36,6 +36,9 @@ try {
   const page = await browser.newPage({ viewport: { width: 960, height: 540 } });
   await page.goto(`${BASE}/`, { waitUntil: 'domcontentloaded', timeout: 90000 });
   await page.waitForFunction(() => Boolean(window.__laas?.ready), null, { timeout: 300000 });
+  // THE trap that invalidated a day of numbers: __laas.ready is the MAIN MENU.
+  // Every frame timed before this click is the title-card backdrop.
+  await page.click('#play');
   await page.waitForTimeout(3000);
 
   const set = (what, on) => page.evaluate(([w, o]) => {

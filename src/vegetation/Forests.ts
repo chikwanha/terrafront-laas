@@ -83,7 +83,15 @@ import { hash12 } from '../gpu/noise/NoiseTSL';
 import type { ProbeGI } from '../gpu/passes/ProbeGI';
 import { canopyAt, type ScatterLayer, type ScatterResult } from '../gpu/passes/Scatter';
 import { impostorQuad, impostorRuntimeMaterial } from '../render/ImpostorRuntime';
-import { instanceVeg, updateVegViewPos, type RingFade } from '../render/VegInstance';
+import {
+  instanceVeg,
+  setVegLodScale,
+  updateVegViewPos,
+  vegLodExR1,
+  vegLodR1,
+  vegLodR2,
+  type RingFade,
+} from '../render/VegInstance';
 import { depthPrepassTwin } from '../render/VegPrepass';
 import type { NF, NI, NU, NV3, NV4 } from '../gpu/TSLTypes';
 import type { VegLib } from './VegLibrary';
@@ -92,13 +100,17 @@ import type { VegLib } from './VegLibrary';
 // close — full-card trees hold to 150 m, impostors start at 460 m).
 // Hero ring 0 (≤26 m): full bark + cards + REAL mesh leaves — the nanite-
 // equivalence near field (spec floor: hero tree ≥100k tris).
+//
+// P280: the R1/R2/EX boundaries are LIVE uniforms (see VegInstance.setVegLodScale).
+// Measured motivation: resolution does nothing (480p ≈ 540p) and a draw call is
+// worth only ~6 µs, so the vegetation cost is VERTEX work — 15–20 M triangles
+// each running the instance fetch + wind + probe-GI vertex shader. Ring
+// distance is the only lever that touches that number, and it used to need a
+// page reload, which this machine's cross-load drift made unmeasurable.
 const R0_FAR = 26;
 const BAND0 = 5;
-const R1_FAR = 150;
 const BAND1 = 14;
-const R2_FAR = 460;
 const BAND2 = 36;
-const EX_R1_FAR = 120;
 const EX_BAND = 15;
 
 // per-group compact-region capacities
@@ -499,23 +511,23 @@ export class Forests {
       if (cls < 6) {
         if (ring === 0) return { fadeOutAt: R0_FAR, band: BAND0 };
         if (ring === 1)
-          return { fadeInAt: R0_FAR, inBand: BAND0, fadeOutAt: R1_FAR, band: BAND1 };
+          return { fadeInAt: R0_FAR, inBand: BAND0, fadeOutAt: vegLodR1, band: BAND1 };
         // bands MUST match across each boundary (in-band here = out-band of
         // the nearer ring) or the complementary dither doesn't partition
         // pixels and holes reappear — hence inBand: ring2's out edge pairs
         // with the impostor's BAND2 while its in edge pairs with BAND1.
         if (ring === 2)
-          return { fadeInAt: R1_FAR, inBand: BAND1, fadeOutAt: R2_FAR, band: BAND2 };
-        return { fadeInAt: R2_FAR, band: BAND2 };
+          return { fadeInAt: vegLodR1, inBand: BAND1, fadeOutAt: vegLodR2, band: BAND2 };
+        return { fadeInAt: vegLodR2, band: BAND2 };
       }
       const maxD = this.lib.clsMaxDist[cls] ?? 150;
       if (cls < 15) return { fadeOutAt: maxD - 15, band: 15 };
       const hasR2 = cls === 18 || cls === 19 || cls === 20 || cls === 21 || cls === 23;
       if (ring === 1)
         return hasR2
-          ? { fadeOutAt: EX_R1_FAR, band: EX_BAND }
+          ? { fadeOutAt: vegLodExR1, band: EX_BAND }
           : { fadeOutAt: maxD - 20, band: 20 };
-      return { fadeInAt: EX_R1_FAR, fadeOutAt: maxD - 20, band: EX_BAND };
+      return { fadeInAt: vegLodExR1, fadeOutAt: maxD - 20, band: EX_BAND };
     };
 
     for (const pool of lib.pools) {
@@ -828,18 +840,18 @@ export class Forests {
               appendTo(pool.add(146) as unknown as NI, i as unknown as NU);
             });
             If(
-              dist.greaterThanEqual(R0_FAR - BAND0).and(dist.lessThan(R1_FAR + BAND1)),
+              dist.greaterThanEqual(R0_FAR - BAND0).and(dist.lessThan(vegLodR1.add(BAND1))),
               () => {
                 appendTo(pool.mul(2) as unknown as NI, i as unknown as NU);
               },
             );
             If(
-              dist.greaterThanEqual(R1_FAR - BAND1).and(dist.lessThan(R2_FAR + BAND2)),
+              dist.greaterThanEqual(vegLodR1.sub(BAND1)).and(dist.lessThan(vegLodR2.add(BAND2))),
               () => {
                 appendTo(pool.mul(2).add(1) as unknown as NI, i as unknown as NU);
               },
             );
-            If(dist.greaterThanEqual(R2_FAR - BAND2), () => {
+            If(dist.greaterThanEqual(vegLodR2.sub(BAND2)), () => {
               appendTo(cls.add(48).toInt() as unknown as NI, i as unknown as NU);
             });
           });
@@ -855,13 +867,13 @@ export class Forests {
                 );
               });
               If(
-                dist.greaterThanEqual(R0_FAR - BAND0).and(dist.lessThan(R1_FAR + BAND1)),
+                dist.greaterThanEqual(R0_FAR - BAND0).and(dist.lessThan(vegLodR1.add(BAND1))),
                 () => {
                   appendTo(pool.mul(2).add(base) as unknown as NI, i as unknown as NU);
                 },
               );
               If(
-                dist.greaterThanEqual(R1_FAR - BAND1).and(dist.lessThan(R2_FAR + BAND2)),
+                dist.greaterThanEqual(vegLodR1.sub(BAND1)).and(dist.lessThan(vegLodR2.add(BAND2))),
                 () => {
                   appendTo(
                     pool.mul(2).add(base + 1) as unknown as NI,
@@ -872,7 +884,7 @@ export class Forests {
               // impostor band: crown proxies keep casting past R2 so the
               // shadow field fades out instead of ending in a camera circle
               If(
-                dist.greaterThanEqual(R2_FAR - BAND2).and(dist.lessThan(IMP_CAST_FAR)),
+                dist.greaterThanEqual(vegLodR2.sub(BAND2)).and(dist.lessThan(IMP_CAST_FAR)),
                 () => {
                   appendTo(
                     cls.add(base + 136).toInt() as unknown as NI,
@@ -887,10 +899,10 @@ export class Forests {
           const hasR2 = info.w.greaterThan(0.5);
           If(visMain.greaterThan(0.5), () => {
             If(hasR2, () => {
-              If(dist.lessThan(EX_R1_FAR + EX_BAND), () => {
+              If(dist.lessThan(vegLodExR1.add(EX_BAND)), () => {
                 appendTo(pe.mul(2).add(82).toInt() as unknown as NI, i as unknown as NU);
               });
-              If(dist.greaterThanEqual(EX_R1_FAR - EX_BAND), () => {
+              If(dist.greaterThanEqual(vegLodExR1.sub(EX_BAND)), () => {
                 appendTo(pe.mul(2).add(83).toInt() as unknown as NI, i as unknown as NU);
               });
             }).Else(() => {
@@ -901,13 +913,13 @@ export class Forests {
             const base = MAIN_GROUPS + c * CASC_LOCALS + 72;
             If(inCascade(c, center, rad).greaterThan(0.5), () => {
               If(hasR2, () => {
-                If(dist.lessThan(EX_R1_FAR + EX_BAND), () => {
+                If(dist.lessThan(vegLodExR1.add(EX_BAND)), () => {
                   appendTo(
                     pe.mul(2).add(base).toInt() as unknown as NI,
                     i as unknown as NU,
                   );
                 });
-                If(dist.greaterThanEqual(EX_R1_FAR - EX_BAND), () => {
+                If(dist.greaterThanEqual(vegLodExR1.sub(EX_BAND)), () => {
                   appendTo(
                     pe.mul(2).add(base + 1).toInt() as unknown as NI,
                     i as unknown as NU,
@@ -1026,6 +1038,9 @@ export class Forests {
     // P265: readback cadence 20 frames (~0.3-0.5 s) — hidden groups reappear
     // within that window when the camera turns; hero ring (146-169) stays
     // always-visible so near trees can never pop.
+    // P280 tried 6 frames to narrow that window and hide the near field too:
+    // the 3 ms it bought came entirely from the hero-ring groups, i.e. it was
+    // buying frames with tree pop-in inside 26 m. Reverted; the cadence stays.
     if (this.frame % 20 === 0 && !this.reading) {
       this.reading = true;
       void this.readStats(renderer);

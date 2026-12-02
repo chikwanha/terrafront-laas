@@ -29,6 +29,7 @@ import {
   screenCoordinate,
   smoothstep,
   uint,
+  uniform,
   varying,
   vec3,
   vec4,
@@ -52,11 +53,50 @@ export function updateVegViewPos(camera: PerspectiveCamera): void {
   (vegViewPos as unknown as { value: Vector3 }).value.copy(camera.position);
 }
 
+/**
+ * LOD ring distances as LIVE uniforms (P280).
+ *
+ * They used to be module constants baked into both the cull kernel and every
+ * material's dither fade. That made the only frame-time lever on vegetation —
+ * how far the cheap impostor is allowed to start — untestable: changing it
+ * needed a page reload, and this machine's cross-load frame rate drifts by up
+ * to 2×, so no A/B could be trusted. As uniforms the ring boundary can be
+ * moved while the scene runs: the cull kernel reclassifies instances and the
+ * fade moves with it in the same frame, so the dither partition stays exact.
+ *
+ * Anything reading one of these must read ALL of them from here — a cull ring
+ * that disagrees with its material's fade distance leaves pixels that neither
+ * ring draws (see applyDitherFade).
+ *
+ * DELIBERATELY plain `uniform()`, not `runiform()`: these are read by the cull
+ * COMPUTE kernel, and runiform's renderGroup gate only refreshes uniforms on
+ * the render path — a value written after boot never reached the kernel, which
+ * made the first live-LOD build look inert (ring classification did not move
+ * while the material fades did). `vegetation/Forests.ts`'s own kernel uniforms
+ * (camU, planesU) are plain uniform() for the same reason.
+ */
+export const vegLodR1 = uniform(150);
+export const vegLodR2 = uniform(460);
+export const vegLodExR1 = uniform(120);
+
+/** push a scale (1 = shipped distances) into all three ring boundaries */
+export function setVegLodScale(scale: number): void {
+  (vegLodR1 as unknown as { value: number }).value = 150 * scale;
+  (vegLodR2 as unknown as { value: number }).value = 460 * scale;
+  (vegLodExR1 as unknown as { value: number }).value = 120 * scale;
+}
+
+/** ?lodscale=0.6 — set once at boot; the panel drives it afterwards */
+(() => {
+  const v = Number(new URLSearchParams(window.location.search).get('lodscale'));
+  if (Number.isFinite(v) && v > 0.15) setVegLodScale(Math.min(v, 2));
+})();
+
 export interface RingFade {
   /** dither IN as distance exceeds this (far ring of a boundary) */
-  fadeInAt?: number;
+  fadeInAt?: number | NF;
   /** dither OUT as distance exceeds this (near ring of a boundary) */
-  fadeOutAt?: number;
+  fadeOutAt?: number | NF;
   band: number;
   /** override band width for the fade-in edge (asymmetric boundaries) */
   inBand?: number;
@@ -133,16 +173,14 @@ export function applyDitherFade(
   let draw: NB | null = null;
   if (fade.fadeInAt !== undefined) {
     const b = fade.inBand ?? fade.band;
-    const fIn = varying(
-      smoothstep(fade.fadeInAt - b, fade.fadeInAt + b, dist),
-    );
+    const at = typeof fade.fadeInAt === 'number' ? float(fade.fadeInAt) : fade.fadeInAt;
+    const fIn = varying(smoothstep(at.sub(b), at.add(b), dist));
     draw = ign.greaterThanEqual(float(1).sub(fIn));
   }
   if (fade.fadeOutAt !== undefined) {
+    const at = typeof fade.fadeOutAt === 'number' ? float(fade.fadeOutAt) : fade.fadeOutAt;
     const fOut = varying(
-      float(1).sub(
-        smoothstep(fade.fadeOutAt - fade.band, fade.fadeOutAt + fade.band, dist),
-      ),
+      float(1).sub(smoothstep(at.sub(fade.band), at.add(fade.band), dist)),
     );
     const c = ign.lessThan(fOut);
     draw = draw ? (draw.and(c) as NB) : c;
