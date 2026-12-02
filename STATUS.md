@@ -124,6 +124,520 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P266 — dusk black patches: user's panel settings, not an engine regression
+(2026-12-02, user screenshots: "太阳下山时，有些显示会黑一片").** Reproduced exactly:
+at fixed 18h / day207 / (0,0) yaw=4.0 the soldier's back faces show pure-black
+ragged patches (2754 pure-black px in the upper 400 rows), matching screenshot 1.
+- A/B attribution at that exact pose: `?torchadapt=0` 2854 px, `?prepass=0`
+  2787 px ⇒ NOT the torch / depth-prepass / P265 zero-hide. The avatar's
+  explicit `soldierLights()` lightsNode DOES contain the HemisphereLight
+  (verified via `lightsNode._lights`: Point, Point, Directional, Hemisphere).
+- `qaHemiScale=30` (hemi 0.036→1.07) makes the patches disappear completely;
+  `nightAmbScale` 0.2→1 alone only 10078→8342 px, and a SunSky twilight-floor
+  patch (hemi 0.036→0.141) did NOT remove them → reverted that patch. The
+  patches are the GLB armor's dark atlas faces falling to ~0 irradiance, not a
+  missing light or a shader bug.
+- **Root cause is the persisted panel state**: `debug-settings.json` has
+  `dn.hours=18.08`, `dn.speed=0` (clock frozen at sunset), `sky.nightAmbient=0.2`
+  (panel minimum) and `sky.envIntensity=0.35` — three debug knobs stacked so the
+  back-lit armor has almost no ambient/IBL fill. Defaults (nightAmbient=1,
+  envIntensity=1, running clock) do not produce the screenshot.
+- Probes added: `tools/probe-dusk-black.mjs` (hour sweep at a fixed pose),
+  `tools/probe-dusk-sweep.mjs` (8-yaw sweep with pure-black pixel counting,
+  `HEMI`/`QS` env knobs), `tools/probe-dusk-lights.mjs` (dump scene lights +
+  avatar lightsNode). No engine source was changed for P266; the SunSky
+  experiment was reverted after failing the A/B.
+- User-facing fix: restore the three panel knobs (or delete debug-settings.json
+  to reset). If a code-side guard is wanted: clamp `sky.nightAmbient` minimum
+  above 0.2 in `initDebugPanel`, or give avatar materials a tiny emissive
+  floor — needs user sign-off because it changes the deliberately dark look.
+
+**P265 — real-foreground fps: attribution + zero-instance draw skipping (2026-12-02,
+user: "大部分场景只有35-45fps" / "显示器刷新率是120fps").** P263's "GPU 3 ms" was right but
+the CPU story was polluted by occlusion throttling; P265 measured a REAL foreground window
+(`tools/probe-fps-live.mjs`: `--disable-features=CalculateNativeWinOcclusion` + bringToFront
++ mouse keep-alive — the occlusion-throttle artifacts are gone from the wall-clock rAF deltas).
+- **Attribution (1080p DPR1, default cast=4)**: GPU passes sum 2.8-6.6 ms across 4 fixed
+  map spots; `cpu.update` 0.5-1.5 ms; wall median 49-59 fps. The frame is CPU-submit-bound:
+  ~19-30 µs per draw × 528-1003 draws. CDP profile of the submit phase: node-material
+  per-frame updates (`updateForRender`/`update`/`_update`) dominate, then native encode
+  (writeBuffer/setVertexBuffer/setBindGroup), then traversal. With `--disable-gpu-vsync`
+  the same scene runs 61 fps — vsync fifo quantizes a ~16.5 ms frame to the 40 fps tier at
+  120 Hz, which is exactly the user's "35-45 fps".
+- **Spawn lottery**: server `spawnPoint()` rejection-samples the whole island (±542 m);
+  same build at fixed spots ranges 528→1003 draws. All cross-run A/B WITHOUT a fixed
+  teleport was noise (this burned the first vegcast A/B). `window.terrafront.freezeTruth(v)`
+  (new QA hook) skips authority position correction so teleported probes hold a viewpoint;
+  `tools/probe-fps-live.mjs` takes `SPOTS="x1,z1;..."` + `CAST=n` (runtime
+  `__laasDbg.forests.setCasterCascades`, same session/sun/camera = clean A/B).
+- **P265 fix shipped**: zero-instance draw skipping in `Forests.readStats` — the periodic
+  counter readback (now every 20 frames, was 90) hides main-view groups whose cull kernel
+  appended nothing (empty indirect draws still cost a full CPU encode + node-material
+  frame update). Hero ring / R1 trees / understory are exempt (near pop-in on fast flicks);
+  depth-prepass twins hide with their color mesh (`drawTwins`). **Interaction fix**:
+  zero-hide must not re-show casters beyond the runtime shadow budget (`castBudget` +
+  `meshCascade` slot table) — the cull kernels append for ALL cascades regardless, and an
+  unguarded toggle silently re-lit `setCasterCascades`-hidden meshes (measured 508 draws at
+  cast=1 before the guard).
+- **Measured lever (dense-forest spot 200,200, same session)**: cast=4: 982 draws → 50 fps;
+  cast=2: 504 draws → 56 fps (submit 18.6→10.6 ms); cast=1: 508→60 fps. Shadow budget is a
+  panel knob (`veg.castCascades`) and `?vegcast=N` URL param; DEFAULT STAYS 4 (visual parity
+  — distant vegetation shadows vanish below 4; needs user sign-off to ship lower).
+- **120 fps verdict**: GPU is fine (2.8-6.6 ms); the ceiling is three.js per-draw CPU cost
+  (~740 structural (pool,ring,cascade) groups + scene). Dense forest needs true frame
+  ≤ 8.3 ms ⇒ submit ≤ ~6 ms ⇒ either draw count ≤ ~250 (structural merge refactor: share
+  caster materials across cascades by pre-offsetting compact slots, merge stone/extras
+  variants) or a per-draw cost reduction. cast=2 gets dense areas to ~60 fps; 120 fps is a
+  Phase-7 refactor, not a knob.
+
+**P263 — "can we hit 120 fps?" baseline + measurement-methodology verdict (2026-12-02,
+user: "游戏的帧率能继续优化吗？能达到120fps吗").** On THIS machine (NVIDIA Blackwell,
+Windows, 1280×720 DPR1, preset=low, spawn area):
+- **GPU is NOT the bottleneck: 3.0 ms total per frame** (timestamp-query pass medians:
+  shadows c0/c4 0.5 ms, grassRingCull 0.16, scene 0.15, probeGather 0.10, froxel
+  scatter+integrate 0.06, bloom 0.06) at 733 draws / 15.3M tris → **GPU ceiling ≈ 333 fps**;
+  the 120 fps = 8.3 ms frame budget (the M1-Max-era binding directive) is ALREADY met on GPU
+  with ~5 ms to spare.
+- Main thread: ~3.3 ms/frame busy (CDP CPU profile is 90% idle) — CPU JS is not the
+  bottleneck either.
+- **BUT probes CANNOT measure real fps**: Chrome's compositor throttles BeginFrame to the
+  ~30 fps tier for OCCLUDED windows (p50 gap 33-40 ms, pinned frameMs 33.3), and
+  `--disable-background-timer-throttling` etc. do NOT cover compositor throttling. The
+  `cpu.submitMs100` counter reads 22-44 ms under throttling and CONTRADICTS the 90%-idle
+  profile — do not trust it as a submit-cost measurement while occluded; treat it as
+  containing rAF backpressure wait. Golden-window sampling right after launch still reads
+  27 fps (window already covered again).
+- No per-frame GPU readback exists (all readbacks are async/throttled/boot-time; auto-exposure
+  is histogram-free on-GPU).
+- **Next measurement must come from the USER's own foreground session**: HUD fps chip
+  (?hud=1 or F3) at spawn / forest bookmark / lake shore, plus monitor refresh rate
+  (120 fps needs a 120 Hz panel — vsync caps at 60 Hz otherwise). Then execute the
+  standing Phase 7 quality-preserving list (STATUS ~line 800) against those numbers.
+  Do NOT optimize blind — measure first is the repo discipline.
+
+**P262 — movement stutter: server truth timeline was dirty (2026-12-01, user: "总觉得移动有点
+卡顿，好像是来自服务器的延迟").** Three real defects in the 30 Hz tick loop, all fixed in
+`src/server/index.mjs`:
+1. `Date.now()` gate — Windows quantizes it to the ~15.6 ms timer tick, so the
+   30 Hz gate check itself stepped in 15.6 ms quanta. → `performance.now()`.
+2. `setInterval(8)` — Windows clocks it onto the same ~15.6 ms tick, giving
+   two-step 31.7/41.7 ms real ticks (measured). → poll every 1 ms: gap
+   distribution tightened to 31.2–35.5 ms.
+3. Constant `dt = 1/30` in `simulate()` against jittering real intervals left a
+   speed ripple on the truth timeline that the client's dual correction
+   low-pass (8/s + 6/s) kept chasing → constant micro-tugs. → `simulate(realDt)`
+   with measured interval clamped 20–50 ms; `tick * dt` fire-cooldown timestamps
+   replaced by a new accumulated `simTime` clock (tick-count semantics for
+   respawn/reload/switch/bullet-flight are UNCHANGED and remain tick-domain).
+Measured via `tools/probe-move-jitter.mjs` (bare-WS truth stream): packet gaps
+mean 34.9→33.1 ms, max 41.7→35.5 ms; per-packet position deltas are SMOOTH
+(no per-packet sawtooth). Client-side `tools/probe-move-live.mjs`: truth-gap
+steady at ~0.2 m (stable reconciliation, no oscillation).
+NOT the stutter: obstacle contact (spawn rejection-sampling can drop you in
+front of a tree; KCC wall-slide reads as speed loss — measured 4→0.6 m/s with
+lateral drift, pure physics). Probe-frame-rate measurements are unusable:
+occluded/headless-window rAF throttling (frameMs pinned at 50 ms) — trust the
+user's own HUD fps readout instead.
+
+**P261 — holder's WEAPON still cast shadow into own torch map (2026-12-01, user: "手电除了自身
+模型的投影取消，自身武器的投影也要取消").** P210b's `ownShadowMesh` was wired for the body GLB
+traverse + capsule parts only — `buildWeapon` never registered the weapon's meshes (this gap exists
+in terrafront's P210b too, not a port regression). Fix: register weapon meshes in `buildWeapon`
+(`visual.traverse` per-mesh + the procedural fallback rifle). Functional probe: skip set grew
+2 → 4 (m4a1 36k-vert mesh + its 144-vert sub-mesh now present), skip.has hits > 0 per second.
+Bundle `CK_GIdGZ` on 8791. Probe additions: `tools/probe-self-shadow-func.mjs` now prints skip-set
+members; note the three-state visual A/B (fixed/bugged/off) drifts too much between frames to be
+usable at dusk — trust the functional probe for this feature.
+
+**P260 — systematic port-gap audit (user: "还有什么漏搬？"): remote/mob sync was a
+simplified rewrite, recorder unwired (2026-12-01).**
+
+Method: diffed every client/shared module byte-wise (all identical except laas
+P146/P256 improvements and the intentional LAAS heightmap rewrites), then
+compared every cross-module drive in terrafront `main.ts` against the port.
+Result: `muzzleFx/tracers/lightRegistry/gyro/recorder/touchControls/weaponRig/
+input/bulletHoles/enemyAvatar` byte-identical, net handlers faithfully ported —
+but the **remote/mob sync loop was a simplified first-pass**, not the terrafront
+block. Fixed in `TerrafrontGame.ts` (faithful port): `setDead(!alive)` for me +
+remotes (dead bodies kept standing), real travel speed for walk clips (fixed
+1.8/1.15 m/s before), yaw smoothing toward travel/aim with angle wrap, remote
+swap gesture (`startSwitch` else `setWeapon`), `updateTorchGlare` per remote,
+`setTorch/setAiming … && target.alive`, `moveRel` for remotes, mob yaw
+smoothing. Also wired `initGameRecorder(engine.renderer.domElement, toast)` —
+F9 canvas+audio MP4 recording existed as a file but was never initialised.
+Verified: tsc/build clean, boot smoke 0 console errors, face-aim window
+intact (3173 ms), `verify_room` ok. **Remaining known gap (needs LAAS-sky
+shader work, not inline): terrafront's screen-space torch beam — `player.ts`
+still publishes `torchBeamWorld` every frame but LAAS `SunSky/Atmosphere` has
+no `setTorchBeam` consumer, and with `TORCH_BEAM_SCREENSPACE=true` the local
+avatar skips the mesh beam cone, so the LOCAL torch has no beam visual (remotes
+do, via the mesh cone). Options: port `sky/atmosphere.ts setTorchBeam` into
+LAAS SunSky, or flip local to the P174 mesh beam in this repo.**
+
+**P259 — muzzle-flash / tracer lamp environment illumination never driven (2026-12-01, user: "开火时的火光照亮周围环境（玩家与其他客户端玩家均可见）也没移植过来").**
+
+`muzzleFx.ts` / `tracers.ts` / `lightRegistry.ts` are byte-identical to
+terrafront and `withLight=true` is passed for `meAvatar` — the port loss was
+the DRIVER: terrafront `main.ts` publishes
+`tracers.darkness = 0.12 + 0.88·clamp((6−elevDeg)/12)` and
+`MuzzleFx.darkness = tracers.darkness` every frame, and both lamps gate their
+PointLight intensity with `darkness²`. The port never drove either static, so
+both gates were 0 forever — local muzzle flash and remote tracer lamps lit
+nothing, day or night. `setTorchAdaptation(0.32)` was also a hardcoded
+constant instead of the P150m sun curve. Fix: `dayNight.ts` exports a
+`sunState.elevationDeg` published by `SunSky.applyClock` (the authoritative
+three-branch az/el resolution — astro/art/manual-server), and
+`TerrafrontGame.update` drives all three consumers from it before
+`setPose()`/`tracers.update()` consume it in the same frame. Verified with
+`tools/probe-flash-light.mjs` + a burst-vs-baseline probe at night
+(22:30): flash lamp peaks at intensity 13.25, ground-region luminance
+**32.8–38.0 while firing vs 3.2 baseline** (~10×) — the flash pools on the
+ground and lights the shooter via the P208 light registry; tracer lamp
+(= remote players' illumination) shares the same driver.
+
+**P258 — holder self-shadow exclusion from own torch (P210b port) was a no-op (2026-12-01, user: "手电光不要让发射者本体落下投影的设定也没移植成功").**
+
+The LAAS port of `SelfShadowNode` had been reduced to a shim: the r187 override
+`ShadowNode.getShadowRenderObjectFunction` doesn't exist as a method in the
+pinned three 0.184 (the helper is module-private and cache-keyed), so `own()`
+was a Set.add that nothing read and the holder cast a blob into its own torch
+shadow map. r184 does still honour `light.shadow.shadowNode` (AnalyticLightNode
+setupShadowNode) AND `ShadowBaseNode.updateShadow` is built around an
+overridable `renderShadow(frame)` ("more specialized shadow nodes might require
+a custom shadow map rendering" — the designed hook). Fix: `SelfShadowNode` now
+overrides `renderShadow`, wraps the cached shadow render-object function with a
+skip-set filter for exactly the map render, then restores it
+(`src/client/selfShadowNode.ts`; r184 @types lag the runtime —
+`ShadowNode.prototype.renderShadow` reached via a prototype cast).
+Verified two ways: functional probe `tools/probe-self-shadow-func.mjs` spies on
+the skip set's `has()` → 54 holder-mesh drops/sec while the torch renders (set
+holds the skinned body + rifle = 2 meshes), and visual A/B
+`tools/probe-self-shadow.mjs` (fixed vs in-page-bypassed skip vs torch-off, same
+pose @dusk via `net.sendTime`) — pixel diff localises to the holder-cast shadow
+regions (band on a distant trunk + figure rim), none of which exist in the
+fixed shot. Probe pitfalls recorded: `window.terrafront` hooks are flat
+(`terrafront.controls`, no `.refs` layer); `teleport(0,0)` can put an
+avatar/mob right in front of the camera — use open ground; force dusk with
+`terrafront.net.sendTime({h:19.9})` so the torch pool reads against moonlight.
+
+**P257 — post-shot aim pose latched forever (2026-12-01, user: "开火后，动画不会切换回
+非瞄准状态了？之前的设定是开火后会保持瞄准状态3秒再进入非瞄准状态").**
+
+Porting loss, not a regression from P256: terrafront has `FACE_AIM_HOLD = 3`,
+a per-frame decay (`faceAimHold -= dt`) and the P133 sprint wipe; the port
+fired `faceAimHold = 0.55` on shot and **never decremented it**, so the first
+shot pinned `stanceAim` (and thus `meAvatar.setAiming`) permanently. Fix in
+`TerrafrontGame.ts` is the faithful terrafront semantics: `FACE_AIM_HOLD = 3`,
+shot sets the full window, per-frame decay, `controls.sprint` wipes it. Probe
+`tools/probe-face-aim.mjs` (patches `refs.meAvatar.setAiming`): tap → up
+@~40 ms, down @~3.2 s (window + crossfade), no relatch — two clean runs
+(3191/3296 ms). Two probe-environment pitfalls hit while verifying: an
+unfocused headed tab throttles rAF so the trigger never processes (fix:
+`page.bringToFront()`, matches the known rAF-throttle gotcha), and a spawn-
+adjacent tree + the fire animation's muzzle swing can transiently trip the
+wall-holster gate, which (faithfully to terrafront) wipes faceAimHold —
+measure from `teleport(0, 0)` open ground.
+
+**P256 — shot/ammo desync: prediction and authority ran two independent
+metronomes (2026-12-01, user: "武器开火有bug，射击数与弹量数不同步").**
+
+Probe `tools/probe-shot-ammo-sync.mjs` (downlink `ammo` stream = authority
+truth vs `audio.localShot` = what the player heard), pre-fix, on the prod
+bundle: fast-tap ×2 → heard 3 / accepted 1; taps @150 ms → heard 6 / accepted
+4; hold 1 s → heard 11 / accepted 9. Three stacked causes:
+
+1. **The client metronome reset on trigger release** (`localFireCd = 0` when
+   `!triggerHeld`) while the authority's `lastFire` persists across taps — so
+   every tap fired immediately on the client but was cooldown-REJECTED by the
+   authority. Audible shots > spent rounds, then the next ammo packet snapped
+   the HUD back up.
+2. **The uplink `fire` flag ignored the client's metronome** — the server
+   self-cadenced from the held level against its own tick clock, so over a
+   burst the two counts diverged in both directions and the HUD jumped around.
+3. **The weapon-switch pool saved `magServer`** (stale by up to one packet),
+   minting a free round when swapping right after a shot.
+
+**Fix — shot EVENTS, mirrored clock (keeps the authority fully authoritative;
+the server still validates cooldown/ammo per round):**
+
+- Client (`TerrafrontGame.ts`): the fire gate now mirrors the authority's rule
+  exactly — persistent `lastShotAt` timestamp (no reset on release, no debt,
+  no carry) against the tick-quantized `shotInterval`. Each predicted shot
+  bumps `pendingShots`; the 30 Hz uplink carries `shot: N` (`fire` stays a
+  level for stance/snapshot). Reset on swap and on respawn, matching the
+  authority's own `lastFire` clears.
+- Server (`index.mjs`): `input.shotQueue` (capped 4) drains one round per tick
+  against `tick*dt - lastFire >= w.cooldown`. A cooldown that is not yet
+  elapsed HOLDS the report (client interval is quantized ≥ raw cooldown, so it
+  is accepted within 1–2 ticks — dropping is what lost tap rounds). Reports
+  arriving during a reload/swap gate are stale in-flight race → dropped +
+  `sendAmmo` correction. Respawn clears the queue. `input.fire` no longer
+  spends rounds.
+- Post-fix probe: taps 2/2, taps 4/4, hold 10/10, unmatched 0, HUD converges.
+  `verify_room.mjs` updated to the new protocol (`shot: 1` on fire inputs) and
+  passes end-to-end; `probe-doubleshot.mjs` still 1 tap = 1 report. Cadence
+  note: burst gaps now average ~110 ms instead of ~90 ms — the old debt-carry
+  fired FASTER than the cooldown, which was itself part of the desync.
+
+## (previous focus)
+
+**P249 — the "second sun" at night (2026-12-01, user: "好像一直看到太阳在天上晚上还在？laas 的太阳和
+terrafront 的太阳有什么区别").**
+
+The sun is fine: `sunPath` is the same Spencer/hour-angle code as terrafront and the disc is
+gated below the horizon (probe `tools/probe-sun-at-night.mjs`: sun elevation −16° at 19:30, −57° at 23:30).
+The bright disc that is "still up at night" is the MOON, and it read as a sun for four
+separate reasons, three of which are now fixed:
+
+1. **The phase never rendered.** `px/py` (disc-plane coords) divided the ray offset by
+   `cos(MOON_ANGULAR_RADIUS) ≈ 1` instead of `sin(...) ≈ 0.0105`, so both stayed in the 1e−2
+   range: `inCircle` was 1 everywhere and `px > phaseCos·halfWidth` was always true. Every
+   moon, at every phase, drew as a perfectly full circle — a white sun-like dot.
+2. **A 15° searchlight.** The halo was `exp(−ang / 0.055)` × 0.22·SUN_E — a 3.15° e-fold, and
+   at the disc it was BRIGHTER than the unlit face, so it carpeted the whole disc and ~6° of
+   sky with clipped white. That is exactly the bug terrafront fixed in P202 (halo reach must
+   ride the disc: 1.5 radii, peak at the limb, `pow 6`). Now `|sRaw − 1|`-based, 0.08·SUN_E.
+3. **Rim feathered inward** over 40 % of the radius (a soft blob). Now outside, 12 % ≈ 1 px.
+   Disc radius 0.0115 → 0.0105 rad (0.60°, 1.15× the real moon; the sun stays 3× oversized).
+4. Terminator now comes from the TRUE sun direction (terrafront P205:
+   `term = px·sx + py·sy − nView·cosE`) instead of a hard-coded phase cosine against an
+   arbitrary `ex/ey` basis, so the bright limb faces the sun that lights it.
+
+Also: `moonPath` offset sign was flipped (`hours + phase·24`), which put the moon AHEAD of the
+sun — the waning-half geometry. A 70 % gibbous culminated at 19:42 instead of ~02:00, i.e. it
+walked the sun's own afternoon track. Now `hours − phase·24` (the doc comment already said
+"trails"): gibbous rises ~23:00, meridian 03:00; full moon meridian at midnight.
+
+Clouds: the moon-fill term was 0.055·SUN_E, tuned against the OLD (metered-up) night exposure;
+once the meter stopped lifting a black frame it turned every deck into daytime cumulus, which
+is the other half of "the sun is still up". Now 0.016·SUN_E.
+
+Verified on the production build (`tools/probe-moon-look.mjs`): gibbous night has 161 hot px vs
+253 for the same disc fully lit (−36 %, i.e. the dark third is really dark), full moon at day
+172 renders as a complete white disc with a tight glow, sky/clouds stay night-blue. Shots
+`shots/moonfix_before_2100.png` (searchlight), `shots/moonfix_gibbous.png`,
+`shots/moonfix_fullmoon.png`. `npx tsc --noEmit` clean, 60 fps unchanged.
+
+**P251 — 夜晚山体太亮 (2026-12-01, user: "晚上的山体地形太亮了不合理 / 是不是月光的原因？").**
+
+Yes — moonlight, and it was 2.5× terrafront's budget. Attribution (new probe
+`tools/probe-night-mtn.mjs`, day 207 / lat 12 / 21:30, moon 50° up, illum 0.93 — the user's
+exact saved world state): mountain-band luminance 0.093 baseline → 0.053 with the moon's
+DirectionalLight ablated (`SunSky.qaMoonScale`, because `applyLight` overwrites
+`sun.intensity` every tick, so a live write does not stick); hemisphere ambient contributes
+~0.002 (GI-dimmed). Root cause: `MOON_E_REL = 0.06` × `SUN_E 8` puts the full-moon beam at
+≈0.45 while terrafront's rig peaks at 0.15; snow albedo ~0.85 × that beam, metered up by the
+night exposure cap (2.09 under a full moon), read the serrated massif as mid-gray
+"dim daylight". Fix: `MOON_E_REL 0.06 → 0.02` (beam ≈ 0.125 at illum 0.93). The mountains
+now read as dark silhouettes with the snow patches catching the moon, the disc/halo display
+is untouched (MOON_DISC_E / MOON_HALO_E are display-only). `tsc` clean, rebuilt.
+
+Probe lessons (both cost the first two runs):
+1. Server `time` packets reset `dayNight.speed = 4` every 0.5 s — nulling
+   `window.__laas.onTimePacket` does NOT stop them (the net layer calls `hooks.onTimePacket`,
+   installed by TerrainScene, forever). The probe now patches WebSocket in `addInitScript`
+   to drop `t === 'time'` messages; earlier runs drifted ~10 game-hours mid-probe and
+   measured morning light (moonI "4.77" was the sun).
+2. `scene.environment = null` at runtime CRASHES the WebGPU pipeline (device lost → page
+   reloads to the start menu); every shot after such a mutation photographs the boot screen.
+   Env ablation needs a build-time flag, not a live mutation.
+
+**P251b — 夜景亮度面板化 + 自动保存/导出 (2026-12-01, user: "雪和山还是太亮，星空也要降低；加到调试面板，自动保存+可导出").**
+
+Three F1-panel sliders in a new 天空/夜景 group, all persisting to debug-settings.json:
+`sky.moonLight`（月光照明 ×moonI，terrafront 同名旋钮语义）、`sky.expCapScale`（夜间曝光上限倍率，
+TerrainScene 4 Hz cap 写入处按 `mix(1, scale, 1 − skyLevel/0.25)` 门控，白天不受影响）、
+`sky.starGain`（Atmosphere.starGain，默认 1→0.7）。Panel infra changes: bindings now AUTO-SAVE
+1 s after the last drag, the persisted snapshot is re-applied at boot (`dn.*` excluded — the
+server seeds its clock from the same file), and a 导出参数 button copies ALL live bindings
+(incl. session-only) to the clipboard (download fallback) — the JSON blob is what gets handed
+back to bake into source. Defaults for the darker night: `SunSky.expCapScale = 0.75`.
+Verified `tools/probe-panel-sky.mjs`: group+3 sliders present, drag → autosave lands in the
+json, export → 53 keys in clipboard, no page errors. Night re-measured (day 207/21:30):
+moonI 0.125 → 0.063 with the user's saved moonLight 0.5 re-applied by boot restore, exposure
+cap 2.13 → 1.69, band luminance 0.093 → 0.034; trees/foreground read as silhouettes, snow
+patches faint. Note: runtime `scene.environment = null` device-losts the pipeline — do NOT
+add an env ablation binding that writes null.
+
+**P251c — 背光面太亮 (2026-12-01, user: "山体和地形背光面太亮了，不真实").**
+
+The night hemisphere term `0.03·moonSky` produced an ambient irradiance (~0.034) comparable
+to the moon beam on lit faces — shadow sides rendered as bright as lit ones, inverted vs
+reality where night-sky irradiance is orders below moonlight. Fix: the moon-ambient term
+0.03 → 0.008 (hemi 0.034 → 0.013 at a moonlit night), and the whole night floor
+(`0.045·skyLevel + 0.008·moonSky + NIGHT_FLOOR`) is now behind a new panel knob
+`sky.nightAmbient`（夜间环境光，0.2–2，persist）. Daylight ambient untouched (the day term
+`0.15·day` is separate; moonless nights unchanged — moonSky=0 there).
+
+Attribution on the anti-moon vantage (new `tools/probe-night-shadow.mjs`: stand on the peak's
+far side from the moon): terrain backlit faces now read as near-silhouettes ✓; GI ablation
+(`?ablate=gi`) and froxel-fog ablation each move the shadow band <6% — neither is a night
+contributor. The bright foreground canopy that shows up in such shots is the PLAYER TORCH
+(F key), not a lighting bug.
+
+**P252 — 山体反光继续降低 (2026-12-01, user: "山体反光继续降低").**
+
+New panel knob 地形反光 (`terrain.specular`, 0–1.5, persists): scales every terrain
+material's authored `specularIntensity` (0.35 on both the CDLOD tiles and the far shell —
+`world/TerrainSpec.ts` registry, live `apply()`, exposed via `__laasDbg.terrainSpec`).
+Default 0.5 → effective 0.175. Verified `tools/probe-spec.mjs`: day shot shows matte slopes
+without the silver dielectric sheen. Follow-up (user: "一起接进去吧"): the registry moved to
+its own module `world/TerrainSpec.ts` and the canopy far-forest shell (base 0.2) joined it —
+the knob now drives all three landscape materials [0.175, 0.175, 0.1].
+P252c (user: "山体和植物的反光是不是差距很大？"): yes — near vegetation (bark 0.45 /
+rock 0.4 / deadwood 0.45 / foliage 0.3) had been 1.7–2.6× the terrain's 0.175 after the
+terrain-only cuts. All VegMaterials physical materials now register into `terrainSpec` too
+(473 live material instances, per-species variants), so the renamed knob 地形/植被反光 scales
+every landscape specular with the authored ratios preserved.
+
+**P252b — 夜间环境光滑杆"不起作用"的真相 (2026-12-01, user: "滑块不起作用？夜间环境光滑块也不起作用？").**
+
+Both knobs WERE writing state (probe `tools/probe-sliders.mjs`: nightAmbScale 0.8→0.2, spec mats
+0.35→0.07 followed the drags, autosave landed) — the problem was VISIBILITY. nightAmbScale
+gated only the small night floor (~0.05 of the ~0.20 night hemi): the dominant night ambient
+is the "day" term `0.15·day` with the moon as the light, which the knob never touched, so
+1→0.2 moved hemi by 15%. Fix in `applyLight`: blend the scale over the WHOLE hemi by the
+existing day→night factor — `ambNight = 1 + (nightAmbScale−1)·night`, hemi ×= ambNight.
+Re-verified: na 0.2→1.0 moves hemi ×25.6. Daylight untouched (night=0 there). User's own
+saved values (0.8 / 0.2) were restored after probing.
+
+**P252d — 夜里远景比近景亮 (2026-12-01, user: "夜里远景好像总是比近景亮？").**
+
+Measured (probe `tools/probe-night-far.mjs`, anti-moon overlook at 260 m): band luminance
+near 0.081 → mid 0.100 → far ridge 0.145 — far is 1.8× the near field. Three contributors:
+snow albedo under a flat moon beam (legit), the beam not attenuating with distance (legit),
+and the aerial perspective blending distant terrain toward the moonlit DOME which reads
+BRIGHTER than moonlit ground (the fixable one). `Atmosphere.aerial` now scales the whole
+in-scatter blend by a new uniform `nightHaze` inside the solar-elevation night gate
+(`nightF = 1 − smoothstep(−0.12, 0.02, sunDir.y)`), default 0.65; panel knob
+sky.nightHaze 夜间空气透视 (0–1.5, persists). Daytime haze untouched; the sky background
+itself is not dimmed. Probe caveats: server pose authority pulls the vantage back between
+runs (band numbers unstable across runs) and auto-exposure re-meters after the change, so
+the A/B is judged on screenshots, not absolute band numbers.
+
+**P252e — 黄昏"黑色斑块" (2026-12-01, user screenshot: black hill-shaped blob with ragged
+holes).** Not a shadow problem: it is the canopy far-forest shell (CanopyShell) — its
+impostor-band dither-fade (`Discard` via interleaved gradient noise) renders the backlit
+shell (albedo ~0.05–0.1, camera-facing side away from the low sun) near-black, and the
+dither holes punch through to the bright terrain behind → a black hole-punched blob. Panel toggles added: 地形 group → 远景森林壳(0关1开) + 地形远景壳(0关1开)
+(`terrain.canopyShell` / `terrain.farShell`, `__laasDbg.canopyShell/.terrainFarShell.visible`) (`terrain.canopyShell`, persists,
+exposed via `__laasDbg.canopyShell.visible`; `?ablate=shell` still works build-time).
+Not the terrain far shell (that ring only exists beyond 95 % of the world half-width) and
+not the shadow proxy (colorWrite=false keeps it out of the main pass).
+
+**P253 — 壳开关"看不出区别" + 山体投影不够暗 (2026-12-01).**
+
+Shell toggles verified WORKING from an overlook (pixel-diff A/B `tools/probe-shell-ab.mjs`:
+canopy shell off changes 16.95 % of frame pixels, terrain far shell 10.0 %) — from ground
+level they read as near-no-ops because both shells OVERLAP the vegetation-impostor band and
+the fogged horizon they replace; the change is real but subtle at eye level. Judged visible
+only from high ground / against the horizon.
+
+"落山的投影不够暗": NOT mainly skylight — the day hemi beam is only 0.166 vs sun 6.88
+(≈2.4 %). The dominant shadow FILL is the probe-GI light map (`TerrainTiles` injects
+`gi.irradiance()` as a light map; histogram A/B at spawn: p5 38.9 → 7.9 with `?ablate=gi`).
+New panel knob **GI 反弹光强度** (`sky.giScale`, 0–2, persists): `SunSky.giScale` multiplies
+the per-frame `gi.lightScale` write in TerrainScene. Verified decisively in `?view=probes`
+debug view (`tools/probe-gi-field.mjs`): giScale 0 → the terrain GI field renders black after
+~3 probe laps (~5 s at 30 fps) — the publish path (shR×lightScale → texR) is correct. Scene-
+level luminance A/B is a poor instrument here: auto-exposure re-meters and shadows are a
+minority of the frame, so the field-level check is the arbiter. Post grade `shadowAmt` was
+checked and DISCARDED as a suspect — it darkens shadows (tint<1), never lifts.
+
+**P250 — real lunar ephemeris + albedo map (2026-12-01, user: "移植啊，贴图也是").**
+P249 left the moon as "synodic phase + the sun's own arc"; P248's star field wanted the same
+equatorial frame. Ported terrafront's moon wholesale.
+
+- `src/sky/dayNight.ts`: `moonPath()` is now Meeus/suncalc (mean lon 218.316 + 13.176396·d,
+  evection term 6.289·sin(M), lat = 5.128·sin(F), ecliptic → equatorial via obliquity, hour
+  angle from LST) — byte-for-byte the terrafront maths, sharing this file's
+  `daysSinceJ2000/obliquityDeg/solarLongitudeDeg/siderealHours`. Returns
+  `{direction, phase(0.5=full), illumination, elongationDeg, elevationDeg, declinationDeg}`.
+  Parity check vs terrafront (tsx import of both): **direction Δ = 0.0e0** over 6 instants.
+  `moonPhaseOf/moonIllumination` (synodic) deleted. `hours` must be `totalHours` (P208).
+- `src/sky/SunSky.ts`: consumes `mp.direction` directly; `moonPhase/moonIllum` from Meeus.
+  172-day full-moon epoch is gone — phases now match the real 2026 calendar (day 172 is a
+  40 % waxing gibbous, day 207 is 93 %).
+- `src/sky/Atmosphere.ts` + `public/tex/moon_1024.jpg` (copied from terrafront): NASA LRO
+  1024×512 equirect albedo, hot-swap into a live TextureNode over a 1×1 grey placeholder,
+  `flipY=false`, sRGB, no mipmaps; `setMoonMap(on, gain)` for QA A/B. Disc basis
+  East = pole × Moon / North = Moon × East from the celestial pole `(0, sinφ, −cosφ)` — the
+  tidally-locked face rides the celestial sphere (terrafront P201). UV = sphere normals
+  `(atan(nEast, nView), acos(nNorth))`, albedo normalised by `MOON_ALBEDO_MEAN = 0.288`,
+  limb darkening `0.45 + 0.55·centerT^0.45`, plus terrafront's `(0.15 + 0.85·illum)` phase
+  gain. Albedo multiplies the LIT disc only, never the halo (P202).
+- **Brightness re-anchor**: the old MOON_DISC_E 2.2 (17.6 render units) clipped the disc to
+  255, which erased texture, limb AND terminator. Now MOON_DISC_E 0.10 (lit face peaks
+  ≈ 0.7, the same place terrafront landed) and MOON_HALO_E 0.008 (glow ≈ 9 % of the disc).
+  Disc luminance range 54–222 sRGB (median 80) — 3.6× of albedo dynamic range survives.
+- Verified: `tools/probe-moon-map.mjs` — same-frame A/B `setMoonMap(false/true)`:
+  flat disc vs textured disc, diff max 56 in the disc box; log shows `[sky] lunar albedo
+  loaded`. `tools/probe-sun-at-night.mjs` — day 207: moonrise 16:30 (sun still up),
+  culmination 48.6° at 21:00, sets ~02:00, illum 0.93 → a real near-full-moon night, no
+  longer the sun's track. 60 fps unchanged. Shots `shots/moonmap_game.png`,
+  `moonmap_disc_zoom.png`, `moonmap_flat_disc.png`.
+
+**P248 — star field (2026-12-01, user: "星空也加上").**
+
+The derivative had no stars at all: laas' `Atmosphere.backgroundNode()` was sky LUT +
+sun disc + moon disc and nothing else, so a moonless night was genuinely black. Added a
+procedural, asset-free star sky that shares the sun/moon clock.
+
+- `src/sky/stars.ts` (new): equirect panorama in EQUATORIAL coordinates
+  (u = RA/360, v = (90−dec)/180), 4096×2048 RGBA8 sRGB, u-wrap, no mipmaps
+  (mipmapped Canvas/Data textures are the `Uniform "null"` trap in this three version).
+  Milky Way is built around the real galactic pole (RA 192.86°, dec +27.13°) with a
+  galactic-centre bulge, dust lanes and a high-frequency grain term; ~2.6k stars in three
+  magnitude layers, density boosted along the plane, per-star B−V-ish tint. Fixed seed:
+  a world seed has no business moving the sky. Bake ≈1.6 s at boot, overlapped with the
+  world build (wall clock +0.3 s).
+- `dayNight.siderealHours(totalHours, dayOfYear)` added (J2000 day count → solar RA → LST).
+  Same formula as terrafront's; must be fed the UN-wrapped `totalHours`.
+- `Atmosphere`: `starGain` + `starLstRad/starSinLat/starCosLat` uniforms and
+  `setStars(lst, lat)`; `starField(dir)` inverts world → equatorial
+  (sinδ = y·sinφ − z·cosφ, H = atan2(−x, y·cosφ + z·sinφ), RA = LST − H), gates through
+  civil twilight (`1 − smoothstep(−0.14, 0, sunDir.y)`), fades at the horizon and is
+  extincted by the transmittance LUT. Stars are NOT in `skyColor()`, so the IBL/PMREM and
+  the aerial-perspective in-scatter stay star-free.
+- `SunSky.applyClock()` writes `setStars()` every frame — the field turns 15°/h of sidereal
+  time and must not be quantised to the 5 Hz sky-LUT bake cadence.
+- Verified with `tools/probe-stars.mjs` (new): new-moon zenith 2140 star pixels vs 64 at
+  `starGain=0`; repeated frame 2018 (stable); the same field 3 h later is rotated ~45°;
+  noon vs `starGain=0` differs only in cloud-shaped patches (no point leak). 60 fps
+  unchanged. Screenshots `shots/stars_night_new_up_final.png`,
+  `shots/stars_game_newnight.png`, `shots/stars_game_fullnight.png`.
+- Trap recorded for the next probe author: in this camera rig NEGATIVE pitch looks UP, and
+  `setPose` moves the *player*, which the authoritative server then reconciles — a probe
+  that teleports to y = 200 ends up photographing the dirt. Stand still, pass
+  `?ablate=veg,grass,particles` so the canopy cannot block the measurement, pitch −1.5.
+
+**P247 — avatar 落影/被投影 (2026-12-01, user-reported "角色模型的落影和被投影效果没做好").**
+
+Root cause was NOT the avatar's flags (they were already correct) but the CSM's bias
+units. three r18x applies `shadow.normalBias` in WORLD METRES (`shadowPositionWorld
+.add(normalWorld.mul(normalBias))`); this build carried the WebGL-era `normalBias = 2.2`
+(= 2.2 m push along the receiver normal) plus `bias = -0.00012` against a 7740 m cascade
+depth range (≈0.93 m). With practical splits cascade 0 spanned 873 m (42.6 cm texels), so
+a 1.8 m soldier's ground sample point sat ~1 texel above its own head: the actor cast
+NOTHING (probe `tools/probe-avatar-shadow3.mjs`: old values → bare ground, no shadow),
+self-shadowing was impossible and the rifle never cast at all.
+
+Fix (src/render/ShadowBias.ts + ShadowSetup.ts + CsmCached touchpoint):
+- near-heavy custom splits `18 / 70 / 260 m` (→ light-space spans 39.7 / 152.5 / 565 / 7026 m,
+  texels 1.9 cm / 7.5 cm / 27.6 cm / 3.43 m). `?csmsplit=practical` restores the old scheme,
+  `?csmnear=12,50,200` retunes.
+- per-cascade texel-proportional bias, recomputed in `updateFrustums` (the only event that
+  changes a cascade's extent): `bias = -min(4.0, max(0.015, 0.6·texel))/(far-near)`,
+  `normalBias = min(2.2, max(0.02, 1.2·texel))` metres. Near cascade now 1.5 cm / 2.3 cm;
+  the 3.43 m far cascade keeps exactly the conservative offsets it needs.
+- the soldier's rifle now has castShadow + receiveShadow (it is part of the silhouette and
+  must shade like the hands holding it); enemy head got receiveShadow.
+Verified: cascade table above; body-region A/B `tools/probe-receive-ab.mjs` → body is 7.55 %
+darker with receiveShadow on (signal/sd 2.9 → 被投影 is live); same-page frame-time A/B
+`tools/probe-csm-split-perf.mjs` → 55.5/56.2 vs 55.7 fps (no cost, p50/p95 identical); prod
+bundle re-verified on 8791, no console errors. Shots: `shots/avverify_bare_run2.png` (bare
+ground, shadow welded to the feet), `shots/avverify_pm_final.png`.
+
 **Phase 2 — atmosphere, shadows, clouds, post** + USER FEEDBACK BATCH 1 (2026-06-11).
 
 User feedback (all four addressed, commits e939266/575b621/next):

@@ -1,0 +1,219 @@
+# terrafront-laas AGENT 说明书
+
+> 给任何接手本仓库的 agent：先读完本文件再动代码。本文件是入口索引，
+> STATUS.md 才是 source of truth（工作记忆）。两者冲突时以 STATUS.md 为准，
+> 并把本文件改到一致。
+
+---
+
+## 0. 这个项目是什么
+
+**Terrafront 玩法移植到 LAAS WebGPU 世界引擎上。** LAAS 是一个全程序化 4×4 km
+开放世界（three.js WebGPURenderer + TSL + raw WGSL compute，TS strict 零 `any`，
+零外部资产，`?seed=N` 确定性）。本仓库 = LAAS 世界引擎基线 + Terrafront 的
+玩法层：房间服务器权威（hp/命中/弹药/时钟，30 Hz tick）、四把枪、敌人、
+第三人称/瞄准相机、昼夜系统、贴墙收枪、触屏 HUD 等。
+
+祖源关系（两兄弟项目，都在 `D:/FastProjects/WebGPU/` 下，端口必须错开）：
+
+| 项目 | 端口 | 定位 |
+|---|---|---|
+| `terrafront` | 游戏服务器 **8790**，面板 8240 | 同玩法的自研引擎版本（P 编号记忆体系） |
+| `terrafront-laas`（本仓库） | 游戏服务器 **8791**，vite dev 5173 | LAAS 渲染栈（CDLOD / probe GI / Hillaire / 体云）承载同一套玩法 |
+
+不要把两者搞混：改 8791 不会影响 8790，反之亦然。8787 已废弃（是本仓库
+server 的代码默认值，**实际启动必须用 PORT=8791**，vite proxy 也指 8791）。
+
+---
+
+## 1. 冷启动阅读顺序（rehydration，STATUS.md 开头也有）
+
+1. 本文件 — 环境、约定、红线、目录地图。
+2. `STATUS.md` 全文 — 当前状态、诊断日志、决策史、坑清单（append-only 的
+   Gotchas 区尤其值钱）。
+3. `PROJECT_LAAS_v2.md` — 绑定性 spec（六 Pillar、floors、banned outcomes）。
+4. `docs/THREE-NOTES.md` — pinned three.js **0.184.0** 的已验证 API 笔记。
+   **规则：任何不熟的 three/TSL API 先读 `node_modules/three` 源码验证，别信记忆。**
+5. `STATUS.md` 的 "Current focus" + "Next actions" — 从这里继续，**永远不要
+   从零重新规划**。
+6. 需要对照美术目标 → `reference/` 四张 UE5 级参考图。
+
+每次 meaningful step 之后**回写 STATUS.md**（Current focus / Next actions /
+Gotchas append-only）；每个 milestone 提交一次 git（见 §4 红线）。
+
+---
+
+## 2. 本机环境实况（Windows 开发机）
+
+⚠️ STATUS.md "Verified environment facts" 里的 macOS / M1 Max 是 LAAS 原始
+构建期的历史记录（2026-06）。**本机是 win32 + bash**。M1 Max 仍是用户的
+实机验收目标（性能指令 120fps 以用户实机为准），但本机只是开发/验证机。
+
+- 端口：8791 = 本项目房间服务器（`PORT=8791 node src/server/index.mjs`，
+  同时 serve dist + ws 权威 + `/api/debug-settings`）；5173 = vite dev
+  （proxy `/ws` `/api` `/health` → 8791）；HTTPS 8443 可选（LAN 自签证书，
+  `certs/`）。8790/8240 归 terrafront，别碰。
+- 当前常驻：8791 server 与 5173 vite 通常已在跑；改动后如何重启见 §4。
+- 改 `src/server/` 或 `src/shared/` → 必须重启 8791 才生效。
+- probes（`tools/probe-*.mjs`）默认打 **8791（dist 产物）**。前端改完必须
+  `npm run build` 再 probe，否则测的是旧包；想即时迭代用 5173 dev。
+- Playwright WebGPU 启动配方：`tools/launch.ts` 自动探测
+  `headless + channel:'chromium'` → 探测成功缓存在 `.cache/webgpu-flags.json`
+  （本机首次跑会现探）。WebGPU 只在 secure context 存在 — 探测地址用
+  `http://localhost:5173`，不能用 about:blank。
+- 类型检查：`npm run typecheck`（= `tsc --noEmit`）。**vite build 不查类型**；
+  TSL 是运行时编译，改 shader/材质节点后 build 通过不代表没错，probe 截图 +
+  console 才是验收。
+
+npm scripts：`dev`（5173）/ `build` / `preview`（5174）/ `typecheck` /
+`serve`（server，默认 8787 — 记得 PORT=8791）/ `shoot` / `compare` / `battery`。
+
+---
+
+## 3. 目录地图（实际结构，比 STATUS 里的旧规划图新）
+
+```
+src/core/        Engine, FlyCamera(走/飞双模), GpuProfiler, Params, Seed, BrowserGate
+src/gpu/passes/  compute passes: Heightfield/Erosion/Flow/Scatter/Cull/Probes/
+                 Clouds/Froxel/Wind/Particles/TexSynth
+src/world/       地形世界（heightfield owner、tiles、biomes、lakes、snow）
+src/vegetation/  树/灌木/草/石/枯木生成 + Forests(每帧 cull→indirect draws)
+src/render/      PostStack, Gtao, CsmCached, ShadowBias(P247), ShadowSetup,
+                 VegMaterials/VegInstance/VegPrepass, WaterMaterial, Caustics,
+                 HalfResMrt, ThreePatches(打补丁层), ImpostorRuntime
+src/sky/         Atmosphere(Hillaire LUT+月面贴图+星空门控), SunSky, dayNight
+                 (与 terrafront byte-for-byte 同步), stars, Clouds
+src/game/        TerrafrontGame.ts — 玩法装配层
+src/client/      input, net, player, weaponRig, enemyAvatar, audio, touchControls,
+                 bulletHoles, muzzleFx, tracers, debugPanel, sky/ ...
+src/server/      index.mjs — 房间服务器（静态文件 + ws 权威，30Hz， owns hp/命中/弹药/时钟）
+src/shared/      双端共享纯函数：terrain/heightmap/movement/combat/weapons/
+                 obstacles/time/scatter/enemies/quality ...
+tools/           shoot.ts, compare.ts, battery.ts + 40+ probe-*（bug 专属回归探针）
+shots/           截图产物（gitignored，重要对照图手动留档）
+reference/       四张美术参考图（验收基准）
+docs/            THREE-NOTES / DELTA / DEVIATIONS
+```
+
+`debug-settings.json` 是服务器持久化的调参面板存储（`/api/debug-settings`）。
+**测试完的临时键要删掉**，别把实验值固化成默认。
+
+---
+
+## 4. 工作流红线
+
+1. **git 纪律（当前最大风险）**：基线 commit 只有 1 个纯 LAAS "Gate copy"。
+   整个游戏移植层（`src/client`、`src/game`、`src/server`、`src/shared`、
+   `src/sky/dayNight.ts`、`src/sky/stars.ts`、`src/render/ShadowBias.ts`、
+   `public/`、`certs/`、全部新 probe、`debug-settings.json`）当时是
+   untracked/dirty。**接手后第一件事：把当前工作树提交成一个干净基线**，
+   之后恢复"每个 milestone 一个 descriptive commit"的纪律。任何
+   `git clean / reset --hard / checkout .` 在此之前都是灾难。
+2. 改前端 → `npm run build`（要上 8791 验证）+ `npm run typecheck`；
+   改 `src/server|shared` → 重启 8791。
+3. 每个 meaningful step 回写 STATUS.md；不许出现"改了代码没记录"。
+4. 结论先行、带数字带截图；截图进 `shots/`，名字带语义/时间戳。
+5. 验证优先复用已有 probe 和调试梯子（`?ablate=` 归因、`?clsdbg=1` 植被类
+   平涂、`?waterdbg=1..7`、`?view=lod|probes|caust2`、`?lockexp=1` 锁曝光），
+   先找梯子再写新探针；新 bug 写成 `tools/probe-<name>.mjs` 回归探针。
+6. 永远不要求用户降低标准；不可行的 spec 项 → 最近可行替代 + 记入
+   `docs/DEVIATIONS.md`。
+7. 性能指令（BINDING，来自用户）：在**不牺牲任何可见细节**的前提下优化
+   （禁拉近距离的 LOD/禁降密度/禁 upscaler/禁雾遮丑）；用户实机 M1 Max，
+   120 fps ≈ 8.3 ms 目标，穷尽质量不变路径后可谈 60 fps 底线。
+   测量纪律：M1 Max 热漂移 → 只认 ABAB 配对/24 样本均值；GPU timestamp 是
+   encoder 墙钟跨度（含依赖停顿），排序用它、结论用墙钟 fps + ablate 差值；
+   像素等价检查必须 `--framealign N --wind 0 --lockexp 1`；headless fps ≠ 吞吐
+   （CPU submit 提前跑）。
+
+---
+
+## 5. 硬规则 digest（全文 = PROJECT_LAAS_v2.md）
+
+- 六 Pillar：A 几何而非贴图（10 m 内无裸地形）/ B 无黑影（阴影必须带色）/
+  C 无物不生（每个表面都有占据者）/ D 距离保持（10 km 仍嶙峋）/ E 美术
+  指导（teal-orange 分色、构图）/ F 世界在动（风/水/粒子/云）。
+- Banned：黑灰影、克隆树、平滑剪影、雾当遮挡、`MeshBasicMaterial`、CPU 逐
+  实例更新、单文件架构、关卡内 `// TODO`。
+- Floors：森林 hero ≥5M tris / vista ≥3M；4096² 高度场 + ≥500 it 侵蚀；
+  ≥6 树种逐实例唯一；草 ≥800k；粒子 ≥100k；可见 ≥4 km；CSM 4×2048²+PCSS+
+  接触影；Hillaire 大气；体云+云影；probe GI 24×24×6/块。
+- 每阶段关闭流程：build → verification battery → `DELTA.md` top-10 → 修
+  top-3 → 重拍。Phase 0–6 已全部 DONE。
+
+---
+
+## 6. 当前状态快照（2026-12-01 写本说明书时）
+
+- **已完成**：Phase 0–6 全部关闭；Phase 7 perf pass 1/2 落地（半分辨率
+  GTAO、depth prepass、cascade 缓存、CsmCached、GpuProfiler 逐 pass 计时、
+  半分辨率 MRT 合并、材质 hash 风暴修复）；TRAA 天空速度 + 逐帧相机 uniform
+  修复（云拖影）；P247 角色/步枪落影+被投影（per-cascade texel bias +
+  near-heavy splits 18/70/260m）；P248 星空（赤道坐标全景 + 银河 + 恒星
+  时钟）；P249 月亮"第二太阳"修复（相位渲染/光晕收束/晨昏线取真实太阳向）；
+  P250 真实月历（Meeus/suncalc，与 terrafront 方向差 0.0e0）+ NASA 月面
+  反照率贴图（`public/tex/moon_1024.jpg`，`setMoonMap(on,gain)` 可 A/B）；
+  P251–P253 夜间/阴影观感修正与面板化：月光预算 0.06→0.02 对齐 terrafront、
+  夜环境光 0.03→0.008、F1「天空/夜景」面板（月光/曝光/星空/夜间环境光/
+  空气透视/GI 反弹光，全部自动保存+可导出）、反光旋钮覆盖全地表材质、
+  两个远景壳开关、GI 确认为日间投影填充主因；P256–P259 射击后坐/弹药
+  同步/自投影/火把环境照明修复（细节见 STATUS.md）。
+- **Phase 7 未完**：CPU submit ~12–15 ms 是 120fps 的绑定瓶颈（下一步：
+  runiform 扫荡、静态矩阵 `matrixAutoUpdate=false`、draw 数削减）；
+  TRAA 自定义 resolve（4.4 ms + Catmull-Rom 恢复高频）；reduced preset 接线；
+  完整 battery + 最终两帧测试 + 自评 rubric；bm7 重摆。
+- **已知未修（诊断完待修）**：bm2 黎明湖白色碎片 = 远处 shore foam 假浅水
+  （vDepth = thick·max(|viewDir.y|,0.06) 通道，先带 ?lockexp=1 重跑
+  ?waterdbg=5）；大湖远缘残余变暗（SSR miss fallback / planar-lake pass
+  仍排队）；meadow blob rocks（StoneM 'cobble' 预设观感）；若重新拾起
+  far-field dip 项，从 STATUS 该条目重新推导（当时的 gate 已验证无效并回退）。
+- **Pending user confirm**（见 STATUS Next actions）：walk 手感、风感、
+  雾密度、粒子可见度、水观感、阴影闪烁实机复查、云拖影实机确认。
+
+---
+
+## 7. 与 terrafront 的同步约定
+
+- `src/sky/dayNight.ts` 与 terrafront 同名文件 **byte-for-byte** 同步（月历/
+  恒星时/太阳）。移植新天体逻辑前先读 terrafront 对应 P 编号的结论
+  （P201–P205 = 月盘/晨昏线/rim；P254/P255 = 昼夜时序/夜间光照）。
+- STATUS 与本说明书里的 "terrafront Pxxx" 指 terrafront 项目的补丁编号，
+  细节在 `terrafront/AGENT.md` 与其记忆日志里。
+- 玩法数值（武器/移动/弹药池）：以**本仓库** `src/shared/` + STATUS 记录为
+  准，不要从 terrafront 直接拷运行时值——两边已经各自演化。
+- 通用约定（两仓库一致）：回复结论先行、≤10 行；英文术语首现加中文；
+  产物名带时间戳；不擅自截帧、不主动 A/B。
+
+---
+
+## 8. 最贵的坑 Top 10（细节必读 THREE-NOTES "Gotchas" + STATUS "Gotchas"）
+
+1. **TSL `.assign()/.toVar()` 需要 Fn() 栈**；材质节点图里只能写纯表达式
+   链（共享 helper 一律 pure expression builder，如 pcg2d）。
+2. **TSL `cameraPosition` 是 per-pass 的**：shadow pass 里它是 cascade 相机。
+   一切按相机距离 discard/塌缩的逻辑会静默删掉整个 cascade 的 caster ——
+   距离走显式主相机 uniform（vegViewPos）。
+3. **`shadow.normalBias` 单位是世界米、`bias` 是归一化深度**：两者必须按
+   每个 cascade 自己的 texel 尺寸推导（`src/render/ShadowBias.ts`）；常数
+   bias 在大 texel cascade 上会抹掉小物体的影子。
+4. 阴影契约：vec3 colorNode 会静默丢弃全部 caster 片元；要 vec4 +
+   `maskShadowNode`；instanced positionNode 还要显式 `castShadowPositionNode`。
+5. 间接绘制栈（0.184 可用配方）：`Mesh`（不是 InstancedMesh）+
+   `geometry.setIndirect(attr, byteOffset)` + 共享 IndirectStorageBufferAttribute
+   + `frustumCulled=false`；自定义 instancing 必须在 positionNode 里旋转法线。
+6. **更新顺序合同**：updateFns 按注册顺序跑；动相机者先注册且必须
+   `updateMatrixWorld()`；屏幕空间消费者要么晚注册、要么学 PostStack 在
+   render() 时同步。headless setPose 探针**复现不了**交互态的顺序 bug。
+7. 自动曝光会吞掉一切亮度改动：调光照用 ablate A/B 差值看，别看绝对亮度；
+   发光 debug 探针要 ≤2 或锁曝光，否则整个画面被压黑。
+8. 顶点位移/实例化几何的 velocity MRT 是坏的——TRAA 速度已改为逐像素深度
+   解析重投影；别把 VelocityNode 接回来。
+9. 截图对比必须 `--framealign`（未对齐差 20–27%）；auto-exposure 会把真实
+   0.04% 差异放大成 9.85% 整帧漂移；水在墙钟上永动，对比时排除或接受。
+10. **微分调试 > 层二分**：系统"半好半坏"时问"哪些对象表现不同"（玩家 vs
+    石头 vs 树），别问"哪个管线段坏了"——曾用几分钟定位 ablate 矩阵烧几
+    小时没找到的 caster bug。
+
+---
+
+*维护约定：改完本文件任何一段，确认与 STATUS.md 一致；STATUS 冲突时改本文件。*

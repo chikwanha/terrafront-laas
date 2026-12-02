@@ -50,6 +50,17 @@
 
 ## Gotchas (append-only)
 - `three/package.json` has no `./package.json` export — read version via fs, not require.
+- **`shadow.normalBias` is in WORLD METRES** (r18x, `ShadowNode.js`:
+  `shadowPositionWorld.add(normalWorld.mul(normalBias))`) — it is NOT texels. `shadow.bias`
+  is normalized depth (× the cascade's `far-near`), so the same number means a different
+  world offset per cascade. Both must be derived from each cascade's own texel size; a
+  constant pair tuned on huge texels erases small-object shadows entirely (P247: 2.2 m
+  normalBias deleted a soldier's shadow). See `src/render/ShadowBias.ts`.
+- `CSMShadowNode` has `mode:'custom'` + `customSplitsCallback(cascades, near, far, breaks)`
+  where breaks are normalized by `far = min(camera.far, maxFar)`; `updateFrustums()` is the
+  only event that changes a cascade's extents, so it is the only hook needed to keep
+  per-cascade bias in sync (wrap the instance method to cover the lazy fit in `_init`).
+
 - @types/three Fn typing: `Fn(fn)` returns callable; calling with no args then `.compute()` —
   typed via `FnNode`/NodeElements; if tsc complains about `Fn(() => {...})()` use explicit
   zero-arg tuple generic or `Fn<[]>`.
@@ -132,3 +143,62 @@
   (bit-exact on healthy pixels), plain tap-average fallback below it. A
   global additive weight floor is NOT equivalent — it perturbs the blend
   on every partially-weighted pixel (printed a ~1% wash on a hero trunk).
+- **Background `texture()` fetches are fine in `scene.backgroundNode`** — the star
+  panorama is a 4096×2048 `DataTexture` sampled with a fract-wrapped UV and it works
+  on WebGPURenderer 0.184. Keep `generateMipmaps = false` + `LinearFilter` for
+  DataTexture exactly like CanvasTexture: mipmapped canvas textures are the
+  `Uniform "null"` crash. `colorSpace = SRGBColorSpace` decodes correctly.
+- **A constant `vec3(5,0,0)` in `backgroundNode` is the fastest way to prove a term is
+  in the graph.** Three rounds of tuning a "too dim" star field were wasted because the
+  probe camera was aimed at the ground: the sky term was never in frame, and every
+  `starGain` value (0 / 1 / 40) produced the identical frame. Rule out "not on screen"
+  before tuning units.
+- **Disc-plane coordinates: `dot(dir, ex)` is sin(offset), not the offset.** A moon disc
+  spans ±0.0105 rad, so `dot(dir, ex) / cos(radius)` stays ≈1e−2 and every test built on it
+  saturates (`inCircle` = 1 everywhere, `px > phaseCos·halfWidth` always true). The phase
+  rendered as a full circle at EVERY phase and nobody noticed for months because a full
+  circle is a plausible moon. Divide by `sin(radius)`; sanity check: `px² + py²` must be 1
+  at the rim.
+- **A halo brighter than the unlit face destroys the phase and reads as a second sun.**
+  `exp(−ang / 0.055)` (3.15° e-fold, 0.22·SUN_E) covered the disc and ~6° of sky with clipped
+  white; the moon became a white dot inside a searchlight. Tie the glare to the disc radius
+  (1.5 R), peak it on the limb with `|sRaw − 1|` and `pow 6`, and keep it at a few percent of
+  the disc radiance — the same lesson terrafront recorded as P202.
+- **A texture on a TSL node can be hot-swapped at runtime**: build the node once on a 1×1
+  `DataTexture` placeholder and later assign `node.value = loadedTexture` (TextureNode extends
+  UniformNode, so `.value` IS the texture) — no graph rebuild, no WGSL recompile. Same
+  pattern works on 0.184 as on 0.187. Gate visibility with a separate `uniform(0/1)` so a
+  stalled fetch leaves the old look instead of a white placeholder.
+- **Disc radiance above the tone-map clip destroys EVERYTHING painted on the disc.** A moon
+  at 17.6 render units under a night exposure cap ≈ 1.8 renders as a flat 255 circle: the
+  albedo map, limb darkening and terminator all survive the math and die in the clamp. Anchor
+  the disc just UNDER clip (lit face peak ≈ 0.7) and scale the halo to a few percent of that —
+  texture and phase then read for free.
+- **Scene `environment` is not live-swappable to `null` in this WebGPU build**: materials
+  whose graphs sample the IBL lose their binding and the device is LOST (page reloads to the
+  start menu). A probe that sets `scene.environment = null` therefore photographs the boot
+  screen from that step on — luminance numbers go UP while "removing a light" and every
+  later ablation measures daylight. Ablate IBL via a build-time flag instead.
+- **Server time packets defeat probe clocks**: the room rebroadcasts `t:'time'` every 0.5 s
+  and `applyServerTime` RESETS `dayNight.speed`; nulling `window.__laas.onTimePacket` does
+  not help (net calls `hooks.onTimePacket`, installed by TerrainScene, unconditionally).
+  Freeze the clock in probes by patching WebSocket in `addInitScript` to drop `t==='time'`
+  (see `tools/probe-night-mtn.mjs`), otherwise a multi-minute probe drifts ~10 game-hours
+  and "measures night" in the morning.
+- **Auto-exposure cancels light-source ablations**: the meter drives the frame back toward
+  mid-gray (capped by the night exposure cap), so post-meter band luminance barely moves
+  when a light is cut — attribution must read the LIGHT STATE (`sun.intensity`) and compare
+  screenshots, not rely on global luminance deltas alone.
+- **Whole-frame percentiles are the wrong instrument for GI A/B**: the probe field is a
+  65 k-cell IIR that republishes one slice per frame (~1.4 s/lap) and auto-exposure
+  re-meters whatever the GI change did, so shadow-pixel percentiles barely move even at
+  `giScale = 0`. Verify the FIELD instead: `?view=probes` renders GI irradiance as the
+  terrain's emissive, and the field goes black after ~3 laps at zero gain (the publish
+  kernel's `shR × lightScale → texR` path is then proven correct).
+- **Two far-shell toggles read as no-ops at eye level**: canopy shell and terrain far shell
+  overlap the vegetation-impostor band / fogged horizon they replace, so toggling them
+  from the ground changes only subtle pixels. A/B them from high ground (pixel diff:
+  canopy 17 %, far ring 10 %). Not a broken `visible` flag.
+- **Panel knobs must be judged by visible delta, not by state writes**: a knob can update
+  its internal value and autosave perfectly while gating only a tiny sub-term (the
+  `nightAmbient` bug). For every new knob, verify the driven quantity moves enough to see.
