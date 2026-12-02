@@ -92,6 +92,41 @@ export function tintFor(id: number): Color {
   return new Color(PALETTE[id % PALETTE.length]);
 }
 
+/**
+ * P269 dark-albedo fill — **retired in P273**, kept behind `?darkfill=` only.
+ *
+ * History: at 18.08h the soldier showed large jagged PURE-BLACK patches with a
+ * bright rim. The visible cause was the GLB's near-black atlas cells backed by
+ * a dusk HemisphereLight of only ~0.02. The fix was a flat, albedo-proportional
+ * emissive floor, and it *worked* — but it lifts the dark end by the same
+ * fraction across the whole body, and the AgX curve then squashes the result:
+ * measured on one frozen 18.08h session inside the character's screen bbox,
+ * 0 -> 0.016 moved black px 303 -> 15 but also
+ *     luminance sd 33.3 -> 23.7 (-29%, contrast) and
+ *     saturation   0.325 -> 0.275 (-15%).
+ * That is exactly what the user reported as "the character went grey" — and
+ * dropping 0.02 -> 0.016 only shrank the effect, it did not remove it.
+ *
+ * What actually retired it: P268 (PCSS self-hit guard) and P272 (NaN in the
+ * grade). With those in place, `fill = 0` at 12 / 16 / 18.08h leaves the armour
+ * with its camo, its shadow and its colour, and the residual "black" pixels are
+ * dark camo cloth (~0.2% of the body, no ragged shape), not holes. So the fill
+ * costs 29% of the character's contrast to fix a problem that no longer exists.
+ *
+ * Default 0. `?darkfill=0.016` restores the old behaviour for A/B. Note the
+ * early-out: with fill 0 this must NOT touch `emissive`, or a GLB material that
+ * ships its own emissive would have it wiped.
+ */
+const AVATAR_DARK_FILL = (() => {
+  const v = new URLSearchParams(location.search).get('darkfill');
+  return v === null ? 0 : Math.max(0, Number(v) || 0);
+})();
+
+function applyDarkFill(c: MeshStandardNodeMaterial): void {
+  if (AVATAR_DARK_FILL <= 0) return;
+  c.emissive.copy(c.color).multiplyScalar(AVATAR_DARK_FILL);
+}
+
 const MODEL_URL = '/models/soldier_v2/soldier.glb';
 const ANIM_URL = '/models/soldier_v2/anim.glb';
 /** Optional backpedal clip (scripts/prep_back.mjs); absent = twist-only. */
@@ -2309,6 +2344,9 @@ export class Avatar {
       : new MeshStandardNodeMaterial();
     copyMaterialSlots(c, src);
     sanitizeNodeCopy(c); // GLTF source has no node slots; copy() left them undefined
+    // P269: weapons share the same dusk-strapped LightsNode — lift dark metal
+    // cells off the clamp too (tiny; daylight direct light dwarfs it).
+    applyDarkFill(c);
     c.lightsNode = this.soldierLights();
     this.weaponMats.push(c);
     cache.set(src, c);
@@ -2367,6 +2405,8 @@ export class Avatar {
         c.metalness = 0;
         // The atlas now ships inside the GLB, so the tint is a wash over it.
         c.color.copy(this.tint).lerp(WHITE, TINT_MIX);
+        // P269: keep the dark atlas cells from clipping to pure black at dusk.
+        applyDarkFill(c);
         c.name = 'soldier';
         c.lightsNode = this.soldierLights();
         owned.set(src, c);
@@ -3236,6 +3276,7 @@ export class Avatar {
       this.applyTorch();
     }
     const suit = new MeshStandardNodeMaterial({ color: this.tint, roughness: 0.74, metalness: 0.05 });
+    applyDarkFill(suit); // P269/P269c
     // P208: the capsule fallback body gets the same own-torch exclusion.
     suit.lightsNode = this.soldierLights();
     this.soldierMats.push(suit);

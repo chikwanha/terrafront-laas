@@ -48,6 +48,7 @@ import { advanceHours, sanitizeTimePatch, timeMessage, timeStateFromSaved } from
 import {
   ENEMY_ATTACK_COOLDOWN,
   ENEMY_ATTACK_DAMAGE,
+  ENEMY_ATTACK_HEIGHT,
   ENEMY_ATTACK_RANGE,
   ENEMY_CORPSE_SECONDS,
   ENEMY_MAX_ALIVE,
@@ -83,12 +84,38 @@ const PORT = Number(process.env.PORT || 8787);
 const HTTPS_PORT = Number(process.env.HTTPS_PORT || 8443);
 const TICK_MS = 1000 / TICK_RATE;
 /**
+ * P275: seat heartbeat. Only `ws.on('close')` removed a player before this, and
+ * a close event never arrives for a socket that died with the peer's machine
+ * (RST is handled, a silently vanished route is not). A ghost body in `players`
+ * is not cosmetic: mobs pick it as their nearest target and claw at a corpse
+ * nobody is driving, `spawnPoint` spends its 100 m clearance on it, and
+ * /health reports a player who is not there.
+ *
+ * Protocol pings are the right signal here — browsers answer them from the
+ * network stack even when the tab is in the background and JS is throttled, so
+ * an idle player is not mistaken for a gone one.
+ */
+const HEARTBEAT_SECONDS = 15;
+/**
  * P218: a client reports its live hand-bone muzzle crown every 30 Hz. The
  * authority has no skeleton, so it trusts that point only inside a small
  * sphere around its own fixed offset — enough for hand sway and the ~0.37 m
  * rest-pose gap, too small to let a packet rewrite where a round can start.
  */
 const MAX_MUZZLE_DRIFT = 0.8;
+
+/**
+ * P275: the only way a client-supplied number is allowed into authoritative
+ * state. `Number.isFinite` matters more than it looks: the old `msg.mx || 0`
+ * let the STRING "abc" through (`Math.min(1, 'abc')` is NaN, and Math.min/max
+ * then propagated it), and one NaN in `player.x` is permanent — the body never
+ * recovers, and `JSON.stringify` ships `null` for its position to every client
+ * in the 30 Hz snapshot. Non-finite input now falls back instead.
+ */
+const finiteNum = (v, fallback = 0) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+};
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -206,6 +233,25 @@ function broadcast(message) {
   const text = JSON.stringify(message);
   for (const { ws } of players.values()) {
     if (ws.readyState === 1) ws.send(text);
+  }
+}
+
+/**
+ * P275: one ping per interval, and a seat that misses a whole interval is gone.
+ * `entry.alive` starts true so a fresh connection gets one full cycle to answer.
+ */
+function sweepSeats() {
+  for (const [id, entry] of players) {
+    const { ws } = entry;
+    if (entry.alive === false) {
+      players.delete(id);
+      try { ws.terminate(); } catch { /* already gone */ }
+      continue;
+    }
+    entry.alive = false;
+    if (ws.readyState === 1) {
+      try { ws.ping(); } catch { /* raced a close */ }
+    }
   }
 }
 
@@ -335,7 +381,16 @@ function switchWeapon(entry, type) {
   const saved = player.pools[type];
   player.ammo = saved ? Math.min(saved.ammo, w.mag) : w.mag;
   player.reserve = saved ? saved.reserve : w.reserve;
-  player.lastFire = tick / TICK_RATE - w.cooldown; // no free shot on swap
+  // P274: `lastFire` is stamped in SIMTIME seconds (see the trigger block) —
+  // never `tick / TICK_RATE`. Since P262 the authority advances `simTime` by the
+  // MEASURED interval and `tick` by one per tick, so the two clocks drift: on a
+  // server that has been up a few hours `tick / TICK_RATE` was 247 s AHEAD of
+  // simTime. Stamping lastFire from it put the cooldown gate into the FUTURE, so
+  // for the next ~4 minutes every shot was silently held (`simTime - lastFire`
+  // negative), while the client kept predicting muzzle flash, recoil and sound.
+  // The player reads exactly that as "my shots do no damage".
+  player.lastFire = simTime - w.cooldown; // no free shot on swap
+
   broadcast({ t: 'weapon', id: player.id, w: type });
   sendAmmo(entry);
 }
@@ -419,7 +474,11 @@ function fire(player) {
     distance: view.dist,
     breath: breathFactor(player.id),
   };
-  const firstRound = rounds.length;
+  // P275: hold the volley's FIRST round in a local, not `rounds[firstRound]`.
+  // The MAX_ROUNDS trim below splices from the front, which shifts every index;
+  // at the cap `rounds[firstRound]` is `undefined`, and `head.id` then threw
+  // inside the tick loop — an uncaught exception with the whole room attached.
+  let headRound = null;
   let headX = dx, headY = dy, headZ = dz;
   // P150m: every pellet's launched direction goes on the wire so remote
   // clients can fan the tracer volley out exactly where the authority flies.
@@ -453,13 +512,16 @@ function fire(player) {
       target0: view.target,
       head0: view.head ? 1 : 0,
     };
+    if (p === 0) headRound = round;
     rounds.push(round);
   }
   if (rounds.length > MAX_ROUNDS) rounds.splice(0, rounds.length - MAX_ROUNDS);
+  // `pellets >= 1` always, so this only guards a future edit that stops pushing.
+  if (!headRound) return;
 
   // Launch event only. Clients replay the same integration from their own hand
   // bone, so no position stream is needed for anyone to see the round fly.
-  const head = rounds[firstRound];
+  const head = headRound;
   broadcast({
     t: 'shot',
     id: player.id,
@@ -539,6 +601,11 @@ function stepRounds(dt) {
 function simulate(dt) {
   simTime += dt;
   tick++;
+
+  // P275: evict seats whose peer stopped answering BEFORE this tick's AI and
+  // spawn picker read the roster — otherwise a ghost is chosen as the nearest
+  // target for a whole extra interval.
+  if (tick % Math.round(HEARTBEAT_SECONDS * TICK_RATE) === 0) sweepSeats();
 
   // One authority for the sky. 0.5 s between broadcasts is plenty: the client
   // advances locally at the same rate and only needs a periodic correction.
@@ -689,8 +756,13 @@ function simulateEnemies(dt) {
       if (d < best) { best = d; target = p; }
     }
     stepEnemy(e, target, enemies.values(), dt, TICK_RATE);
-    // Claw at contact, on the mob's own cooldown.
-    if (target && best <= ENEMY_ATTACK_RANGE && tick >= e.nextAttack) {
+    // Claw at contact, on the mob's own cooldown. P275: the height gate is not
+    // decoration — `best` is planar, and mobs are pinned to the terrain, so
+    // without it a mob under a ledge or across a river bank damages a player
+    // standing 10 m above the only place its arms could reach.
+    if (target && best <= ENEMY_ATTACK_RANGE
+      && Math.abs(target.y - e.y) <= ENEMY_ATTACK_HEIGHT
+      && tick >= e.nextAttack) {
       e.nextAttack = tick + Math.round(ENEMY_ATTACK_COOLDOWN * TICK_RATE);
       damagePlayer(target, ENEMY_ATTACK_DAMAGE, e.id);
       broadcast({ t: 'mobAttack', id: e.id, by: target.id });
@@ -752,9 +824,13 @@ const handler = async (req, res) => {
     if (url.pathname === '/tp') {
       // Dev helper: /tp?id=2&x=10&z=-4 puts a player somewhere (tests, screenshots).
       const entry = players.get(Number(url.searchParams.get('id')));
-      if (entry) {
-        const x = Number(url.searchParams.get('x') ?? 0);
-        const z = Number(url.searchParams.get('z') ?? 0);
+      // P275: a non-numeric x/z used to write NaN straight into the body, which
+      // nothing can ever recover from (see finiteNum). Refuse instead of moving
+      // the player to a bogus spot.
+      const x = finiteNum(url.searchParams.get('x'), NaN);
+      const z = finiteNum(url.searchParams.get('z'), NaN);
+      const moved = !!entry && Number.isFinite(x) && Number.isFinite(z);
+      if (moved) {
         entry.player.x = x;
         entry.player.z = z;
         entry.player.y = terrainHeight(x, z);
@@ -762,7 +838,7 @@ const handler = async (req, res) => {
         entry.player.vz = 0;
       }
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: !!entry, roster: [...players.values()].map(({ player }) => [player.id, player.x, player.z]) }));
+      res.end(JSON.stringify({ ok: moved, roster: [...players.values()].map(({ player }) => [player.id, player.x, player.z]) }));
       return;
     }
 
@@ -830,6 +906,9 @@ const server = createServer(handler);
 // 8443) — a https:// page gives browsers the "secure context" they require
 // before handing out WebGPU, which plain http://<lan-ip> never gets.
 const wss = new WebSocketServer({ noServer: true });
+// P275: a server-level 'error' with no listener is also fatal — same trap as the
+// per-socket one. There is nothing to recover, only to report.
+wss.on('error', (err) => logThrottled('wss', err));
 
 // TLS is enabled only when certs/key.pem + cert.pem exist (see certs/README).
 let tlsOpts = null;
@@ -851,14 +930,123 @@ for (const srv of [server, ...(httpsServer ? [httpsServer] : [])]) {
   });
 }
 
+/**
+ * P275: every client packet funnels through here, and it is the only place that
+ * writes `input`. Split out of the socket callback so one malformed message is
+ * a logged failure instead of an uncaught throw on the event loop.
+ */
+function handlePacket(entry, id, raw) {
+  const { ws, input } = entry;
+  let msg;
+  try {
+    msg = JSON.parse(raw.toString());
+  } catch {
+    return;
+  }
+  if (msg.t === 'input') {
+    // P275: coerce through Number.isFinite, NOT `|| 0`. `Math.min(1, 'abc')` is
+    // NaN and `Math.max(-1, NaN)` keeps it, so a non-numeric string walked
+    // straight into `player.x` — a body that never recovers and ships `null`
+    // position to every client in the snapshot.
+    input.mx = Math.max(-1, Math.min(1, finiteNum(msg.mx)));
+    input.mz = Math.max(-1, Math.min(1, finiteNum(msg.mz)));
+    input.yaw = finiteNum(msg.yaw);
+    input.pitch = Math.max(-1.4, Math.min(1.2, finiteNum(msg.pitch)));
+    input.sprint = !!msg.sprint;
+    input.fire = !!msg.fire;
+    // P256: the client reports each PREDICTED shot as a count (`shot: N`),
+    // not just a held-trigger level. The authority drains this queue one
+    // round per tick against its own cooldown/ammo. A level alone let two
+    // independent metronomes (client frame clock vs authority tick clock)
+    // drift apart — players heard shots the authority never accepted and
+    // watched the mag snap around. The queue keeps the two ledgers 1:1.
+    // P275: floored at 0. A negative report (or a `shot: 0` after a drop) used
+    // to be able to drive the queue below zero, and a negative queue swallows
+    // every later shot until enough positives cancel it — the same "trigger
+    // silently held" symptom as P274, from the other direction.
+    input.shotQueue = Math.max(0, Math.min(4, (input.shotQueue || 0) + finiteNum(msg.shot)));
+    // A level, not an edge: `startReload` debounces by refusing no-op reloads,
+    // so a client that keeps R held costs nothing per tick.
+    input.reload = !!msg.reload;
+    input.aiming = !!msg.aiming;
+    // P146: flashlight is cosmetic — the server only echoes the level into
+    // the snapshot, it never gates combat on it.
+    input.torch = !!msg.torch;
+    // P218: millimetre-rounded world crown from the client's live hand bone.
+    // Only shape is checked here; the authority gates it against the body's
+    // own fixed offset at the moment of firing.
+    const live = msg.muzzle;
+    input.muzzle = Array.isArray(live) && live.length === 3 && live.every((v) => Number.isFinite(Number(v)))
+      ? [Number(live[0]), Number(live[1]), Number(live[2])]
+      : null;
+  } else if (msg.t === 'switch') {
+    switchWeapon(players.get(id), String(msg.w || ''));
+  } else if (msg.t === 'muzzle') {
+    // Debug-panel tuning: the client measures the rifle on screen, the server
+    // fires from the same point. Clamped in setMuzzleOffset, so a hostile
+    // message can only nudge the origin, not rewrite it.
+    setMuzzleOffset(Number(msg.r), Number(msg.f), Number(msg.u));
+  } else if (msg.t === 'shoulder') {
+    // Framing offset for the boom. Not cosmetic: `viewPoint` starts here, so
+    // the authoritative crosshair has to move with the client's slides.
+    setShoulderOffset(Number(msg.r), Number(msg.u));
+  } else if (msg.t === 'bloom') {
+    // P213g: F1 quick-fire bloom tuning. The client computes the same cone
+    // for its reticle, so the authority must ride the same slider or the
+    // drawn circle and the real spread part company. Clamped inside
+    // setBloomPerRecoil, so a hostile message cannot hose the spread.
+    setBloomPerRecoil(Number(msg.v));
+  } else if (msg.t === 'timeSet') {
+    // F1 时刻/速度/纬度/季节/循环/手动太阳 sliders write the server clock.
+    // The sender does NOT get a private reply: the broadcast goes to every
+    // client, so a room never ends up with two different skies.
+    const patch = sanitizeTimePatch(msg);
+    for (const [key, value] of Object.entries(patch)) timeState[key] = value;
+    if (Object.keys(patch).length) broadcastTime();
+  } else if (msg.t === 'ping') {
+    ws.send(JSON.stringify({ t: 'pong', c: msg.c }));
+  }
+}
+
+/**
+ * P275: failures must be visible without letting a hostile client flood the
+ * console — one line per 5 s, with the count of what was folded away.
+ */
+let logWindowAt = 0;
+let logFolded = 0;
+function logThrottled(where, err) {
+  const now = performance.now();
+  if (now - logWindowAt < 5000) { logFolded++; return; }
+  const folded = logFolded;
+  logWindowAt = now;
+  logFolded = 0;
+  console.error(`[room] ${where} failed:`, err, folded ? `(+${folded} more suppressed)` : '');
+}
+
 wss.on('connection', (ws, req) => {
   const id = nextId++;
   const [sx, sz] = spawnPoint();
   const name = `ranger-${id}`;
   const player = makePlayer(id, name, sx, sz);
   const input = { mx: 0, mz: 0, yaw: 0, pitch: 0, sprint: false, fire: false, reload: false, aiming: false, torch: false, muzzle: null };
-  const entry = { ws, player, input };
+  const entry = { ws, player, input, alive: true };
   players.set(id, entry);
+
+  /**
+   * P275: `ws` re-emits protocol violations on this object
+   * (receiverOnError → `websocket.emit('error', err)`), and the throw lands
+   * inside the socket's 'data' handler: an uncaught exception, not a rejected
+   * promise. With no listener the process exits — reproduced by sending one
+   * text frame with RSV1 set (`tools/probe-server-badframe.mjs`), which dropped
+   * every player in the room. ws has already queued a close(1002) by the time
+   * this runs, so the only job here is to not die and to free the seat now.
+   */
+  ws.on('error', () => {
+    players.delete(id);
+  });
+  // P275: the other half of `sweepSeats()`. A browser answers protocol pings
+  // from its network stack, so this arrives even when the tab is throttled.
+  ws.on('pong', () => { entry.alive = true; });
 
   ws.send(JSON.stringify({ t: 'welcome', id, tick, spawn: [sx, player.y, sz], players: players.size }));
   // Seed the clock BEFORE the first render: without this a fresh client would
@@ -871,66 +1059,12 @@ wss.on('connection', (ws, req) => {
   sendAmmo(entry);
 
   ws.on('message', (raw) => {
-    let msg;
+    // P275: a packet is untrusted input and one exception here used to be able
+    // to take the room down (switchWeapon(undefined) destructures, etc.).
     try {
-      msg = JSON.parse(raw.toString());
-    } catch {
-      return;
-    }
-    if (msg.t === 'input') {
-      input.mx = Math.max(-1, Math.min(1, msg.mx || 0));
-      input.mz = Math.max(-1, Math.min(1, msg.mz || 0));
-      input.yaw = Number(msg.yaw) || 0;
-      input.pitch = Math.max(-1.4, Math.min(1.2, Number(msg.pitch) || 0));
-      input.sprint = !!msg.sprint;
-      input.fire = !!msg.fire;
-      // P256: the client reports each PREDICTED shot as a count (`shot: N`),
-      // not just a held-trigger level. The authority drains this queue one
-      // round per tick against its own cooldown/ammo. A level alone let two
-      // independent metronomes (client frame clock vs authority tick clock)
-      // drift apart — players heard shots the authority never accepted and
-      // watched the mag snap around. The queue keeps the two ledgers 1:1.
-      input.shotQueue = Math.min(4, (input.shotQueue || 0) + (Number(msg.shot) || 0));
-      // A level, not an edge: `startReload` debounces by refusing no-op reloads,
-      // so a client that keeps R held costs nothing per tick.
-      input.reload = !!msg.reload;
-      input.aiming = !!msg.aiming;
-      // P146: flashlight is cosmetic — the server only echoes the level into
-      // the snapshot, it never gates combat on it.
-      input.torch = !!msg.torch;
-      // P218: millimetre-rounded world crown from the client's live hand bone.
-      // Only shape is checked here; the authority gates it against the body's
-      // own fixed offset at the moment of firing.
-      const live = msg.muzzle;
-      input.muzzle = Array.isArray(live) && live.length === 3 && live.every((v) => Number.isFinite(Number(v)))
-        ? [Number(live[0]), Number(live[1]), Number(live[2])]
-        : null;
-    } else if (msg.t === 'switch') {
-      switchWeapon(players.get(id), String(msg.w || ''));
-    } else if (msg.t === 'muzzle') {
-      // Debug-panel tuning: the client measures the rifle on screen, the server
-      // fires from the same point. Clamped in setMuzzleOffset, so a hostile
-      // message can only nudge the origin, not rewrite it.
-      setMuzzleOffset(Number(msg.r), Number(msg.f), Number(msg.u));
-    } else if (msg.t === 'shoulder') {
-      // Framing offset for the boom. Not cosmetic: `viewPoint` starts here, so
-      // the authoritative crosshair has to move with the client's slides.
-      setShoulderOffset(Number(msg.r), Number(msg.u));
-    } else if (msg.t === 'bloom') {
-      // P213g: F1 quick-fire bloom tuning. The client computes the same cone
-      // for its reticle, so the authority must ride the same slider or the
-      // drawn circle and the real spread part company. Clamped inside
-      // setBloomPerRecoil, so a hostile message cannot hose the spread.
-      setBloomPerRecoil(Number(msg.v));
-    } else if (msg.t === 'timeSet') {
-      // F1 时刻/速度/纬度/季节/循环/手动太阳 sliders write the server clock.
-      // The sender does NOT get a private reply: the broadcast goes to every
-      // client, so a room never ends up with two different skies.
-      const patch = sanitizeTimePatch(msg);
-      for (const [key, value] of Object.entries(patch)) timeState[key] = value;
-      if (Object.keys(patch).length) broadcastTime();
-    } else if (msg.t === 'ping') {
-      ws.send(JSON.stringify({ t: 'pong', c: msg.c }));
+      handlePacket(entry, id, raw);
+    } catch (err) {
+      logThrottled('packet', err);
     }
   });
 
@@ -948,7 +1082,15 @@ setInterval(() => {
   const elapsed = now - lastTick;
   if (elapsed < TICK_MS - 1) return;
   lastTick = now;
-  simulate(Math.min(0.05, Math.max(0.02, elapsed / 1000)));
+  // P275: the tick used to run unguarded, so any throw in movement, ballistics
+  // or the AI was an uncaught exception and every player in the room lost the
+  // server. A tick that fails now costs one tick; the next one starts clean and
+  // the fault is logged (rate-limited) instead of being invisible.
+  try {
+    simulate(Math.min(0.05, Math.max(0.02, elapsed / 1000)));
+  } catch (err) {
+    logThrottled('tick', err);
+  }
   broadcast(snapshot());
 }, 1);
 

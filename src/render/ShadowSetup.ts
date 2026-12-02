@@ -76,11 +76,23 @@ export const pcssFilter = Fn((inputs: unknown) => {
   }
 
   const result = float(1).toVar();
-  If(blockerCount.greaterThan(0.5), () => {
-    const avgBlocker = blockerSum.div(blockerCount);
-    // sun-disk penumbra: world gap × tan(sun radius), clamped in METERS,
-    // then to uv via the cascade span — consistent blur across cascades
-    const gapM = receiver.sub(avgBlocker).mul(depthRange);
+  const avgBlocker = blockerSum.div(blockerCount);
+  // sun-disk penumbra: world gap × tan(sun radius), clamped in METERS,
+  // then to uv via the cascade span — consistent blur across cascades
+  const gapM = receiver.sub(avgBlocker).mul(depthRange);
+  // P268: the raw-depth blocker test (`d < receiver - 1e-4`) also matches the
+  // RECEIVER'S OWN shadow texel at grazing angles — its depth differs by far
+  // less than one cascade texel. PCSS then treats that self-hit as an occluder
+  // and its 9-tap PCF paints ragged PURE-BLACK patches on curved surfaces
+  // (soldier armour, green mob capsules, dusk tree crowns). The hardware
+  // compare handles sub-texel self-shadow via bias; a genuine occluder is at
+  // least a few millimetres of world depth away. Reject the self-hit case.
+  // `?pcssnoguard=1` restores the old behaviour for A/B.
+  const noguard = new URLSearchParams(location.search).get('pcssnoguard') === '1';
+  const validBlocker = noguard
+    ? blockerCount.greaterThan(0.5)
+    : blockerCount.greaterThan(0.5).and(gapM.greaterThan(0.012));
+  If(validBlocker, () => {
     const penumbraM = gapM.mul(SUN_TAN).clamp(MIN_PENUMBRA_M, MAX_PENUMBRA_M);
     const penumbra = penumbraM
       .div(span)

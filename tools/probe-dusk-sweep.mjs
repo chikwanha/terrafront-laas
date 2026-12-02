@@ -34,8 +34,10 @@ try {
     window.terrafront.teleport(x, z);
   }, { x, y, z, day: DAY });
   await page.evaluate(async ({ h, hemi }) => {
-    if (hemi > 0) window.__laasDbg.sunSky.qaHemiScale = hemi;
     await window.__laas.setTimeOfDay(h);
+    // NOTE: must be set AFTER setTimeOfDay — the clock path re-applies the
+    // saved panel values and would wipe an earlier qaHemiScale.
+    if (hemi > 0) window.__laasDbg.sunSky.qaHemiScale = hemi;
     await window.__laas.settle?.(30);
   }, { h: HOUR, hemi: Number(process.env.HEMI ?? 0) });
 

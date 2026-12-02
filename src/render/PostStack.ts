@@ -261,7 +261,7 @@ export class PostStack {
       const isSky = d.lessThanEqual(1e-7).or(d.greaterThanEqual(0.9999999));
       // froxel volumetrics first (local shafts/valley fog ≤ ~480 m), the
       // km-scale Hillaire haze integrates on top of the fogged radiance
-      if (froxels) {
+      if (froxels && !ablate.has('froxels')) {
         const fogDist = isSky.select(float(1e5), dist);
         col.assign(froxels.apply(col, fogDist, screenUV));
       }
@@ -594,6 +594,14 @@ export class PostStack {
       c = mix(c, c.mul(vec3(uHighlightTint)), hiMask);
       // saturation + gentle contrast around mid-gray
       c = mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, float(uSat));
+      // P272 (the bug behind the dusk "black ribbon"): the saturation lift
+      // drives a channel of the MOST SATURATED pixels a hair below zero — that
+      // is exactly the sun's horizon glow, the brightest part of the frame.
+      // pow() of a non-positive base is undefined in WGSL; here it produced
+      // NaN, and the tonemapper prints NaN as pure black, so a black lens was
+      // painted over the brightest region of the sky. Radiance cannot be
+      // negative, so clamp the HDR signal before the contrast curve.
+      c = c.max(0);
       c = c.div(0.18).pow(vec3(float(uContrast))).mul(0.18);
       // restrained vignette + static grain (freeze-deterministic)
       const v = screenUV.sub(0.5);

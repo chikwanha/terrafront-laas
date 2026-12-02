@@ -84,12 +84,16 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
   let clockSpeed = 6;
   let clockLat = 30;
   let clockDay = 172;
+  /** P276: mirrors a broadcast from ANOTHER client's panel into the slider
+   *  rows — assigned once the bindings exist, null before that. */
+  let mirrorClockRows: (() => void) | null = null;
   const prevOnTime = net.onTime;
   net.onTime = (m) => {
     clockHour = m.h;
     if (Number.isFinite(m.s)) clockSpeed = m.s;
     if (Number.isFinite(m.lat)) clockLat = m.lat;
     if (Number.isFinite(m.d)) clockDay = m.d;
+    mirrorClockRows?.();
     prevOnTime?.(m);
   };
 
@@ -386,10 +390,35 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
   };
   syncValues();
 
+  // P276: the clock is server-authoritative and shared by every client, so a
+  // packet can carry a value the local player never dragged. Write it back into
+  // the rows or the panel keeps showing the old hour while the sky has already
+  // moved. The row the user is currently dragging is skipped (a broadcast
+  // landing mid-drag would yank the thumb out from under the cursor).
+  const CLOCK_ROWS = ['dn.hours', 'dn.speed', 'dn.latitude', 'dn.day'];
+  let visible = false;
+  let lastEditKey = '';
+  let lastEditAt = 0;
+  mirrorClockRows = (): void => {
+    if (!visible) return;
+    for (const key of CLOCK_ROWS) {
+      if (key === lastEditKey && performance.now() - lastEditAt < 1200) continue;
+      const b = bindings.find((x) => x.key === key);
+      if (!b) continue;
+      const input = rangeOf(key);
+      const val = valOf(key);
+      const v = b.get();
+      if (input) input.value = String(v);
+      if (val) val.textContent = fmt(v, b.step);
+    }
+  };
+
   for (const b of bindings) {
     rangeOf(b.key)?.addEventListener('input', (e) => {
       const v = Number((e.target as HTMLInputElement).value);
       b.set(v);
+      lastEditKey = b.key;
+      lastEditAt = performance.now();
       const val = valOf(b.key);
       if (val) val.textContent = fmt(v, b.step);
       if (b.key === 'dn.hours') clockHour = v;
@@ -410,7 +439,6 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     if (gradeLock.checked) laas.post.refreshGrade();
   });
 
-  let visible = false;
   const setVisible = (v: boolean): void => {
     visible = v;
     panel.classList.toggle('hidden', !v);

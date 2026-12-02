@@ -19,6 +19,14 @@ export const ENEMY_SPEED = 1.15;
 export const ENEMY_HP = 80;
 /** Centre-to-centre distance at which the mob starts clawing. */
 export const ENEMY_ATTACK_RANGE = 1.7;
+/**
+ * P275: vertical tolerance for the claw. `ENEMY_ATTACK_RANGE` is a PLANAR test
+ * (x/z only) and enemies are pinned to `terrainHeight`, so a mob in the riverbed
+ * or at the foot of a cliff used to claw a player standing metres above it —
+ * damage arriving from a body the victim cannot see or reach. One body height
+ * covers every slope a mob can actually stand on and nothing else.
+ */
+export const ENEMY_ATTACK_HEIGHT = 1.8;
 export const ENEMY_ATTACK_DAMAGE = 12;
 export const ENEMY_ATTACK_COOLDOWN = 1.2;
 /** Keep mobs from stacking into one super-zombie (the upstream Z3D repulse). */
