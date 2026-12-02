@@ -119,6 +119,21 @@ const MAIN_GROUPS = 170;
  */
 const CASC_LOCALS = 142;
 const CASCADES = 4;
+/**
+ * Cascades that actually receive vegetation casters (`?vegcast=N`, 1..4).
+ *
+ * Every crop of vegetation a cascade sees costs one draw call per
+ * (pool, ring, cascade) — and this build submits ~1100 draws/frame, of which
+ * the shadow siblings are the majority. The far cascades cover 100s of metres
+ * with 0.5–21 m texels: a tree there is one or two texels of half-transparent
+ * PCSS blur that sits behind the terrain proxy's own shadow, i.e. invisible.
+ * Dropping them is the cheapest frame time in the whole pipeline. 4 keeps the
+ * upstream look; 2 is the "shadows near me only" gaming default.
+ */
+const CAST_CASCADES = (() => {
+  const raw = Number(new URLSearchParams(window.location.search).get('vegcast'));
+  return Number.isFinite(raw) && raw >= 1 ? Math.min(CASCADES, Math.floor(raw)) : CASCADES;
+})();
 const GROUPS = MAIN_GROUPS + CASCADES * CASC_LOCALS;
 /** crown-proxy shadows fade out across this band (m from camera) */
 const IMP_CAST_FADE0 = 620;
@@ -262,6 +277,10 @@ export class Forests {
   private prepassGroup = new Group();
 
   private compact!: StorageBufferNode<'uint'>;
+  /** caster meshes bucketed by the cascade they feed (index = cascade),
+   *  so the shadow budget can be changed without a rebuild — see
+   *  setCasterCascades(). */
+  private casters: Mesh[][] = [];
   private counters!: ReturnType<StorageBufferNode<'uint'>['toAtomic']>;
   private kernels: object[] = [];
   private camU = uniform(new Vector3());
@@ -280,6 +299,15 @@ export class Forests {
   private indirectAttr!: IndirectStorageBufferAttribute;
   private groupTris = new Float32Array(GROUPS);
   private groupCaps = new Uint32Array(GROUPS);
+  /** draw slot → group index + mesh, for zero-count draw skipping (P265) */
+  private drawGroups: Uint32Array | null = null;
+  private drawMeshes: Mesh[] = [];
+  /** alphaTest draws carry a depth-prepass twin that must hide with them */
+  private drawTwins: (Mesh | null)[] = [];
+  /** draw slot → cascade index for casters (null = main-view draw) */
+  private meshCascade: (number | null)[] = [];
+  /** current shadow budget — zero-hide must never re-show beyond it */
+  private castBudget = CAST_CASCADES;
   private reading = false;
   private frame = 0;
   private hud: Record<string, number> = {};
@@ -403,8 +431,15 @@ export class Forests {
         mesh.castShadow = true;
         mesh.receiveShadow = false;
         mesh.layers.set(shadowLayer);
+        (this.casters[shadowLayer - 2] ??= []).push(mesh);
       }
       meshes.push(mesh);
+      this.meshCascade[meshes.length - 1] =
+        shadowLayer === null ? null : shadowLayer - 2;
+      this.drawTwins[meshes.length - 1] =
+        (shadowLayer === null && !noPrepass && mat.alphaTest > 0)
+          ? (this.prepassGroup.children[this.prepassGroup.children.length - 1] as Mesh)
+          : null;
       this.group.add(mesh);
     };
 
@@ -574,8 +609,10 @@ export class Forests {
           // buys nothing there; the crown proxies (added below for rings
           // 1+2 in EVERY cascade) own the far shadow. Ring-1 real casters
           // only feed the two near cascades (~15 ms → ~7 ms caster raster).
-          const cascadeMax =
-            pool.cls < 6 && ring === 1 && crownDensity > 0 ? 2 : CASCADES;
+          const cascadeMax = Math.min(
+            CAST_CASCADES,
+            pool.cls < 6 && ring === 1 && crownDensity > 0 ? 2 : CASCADES,
+          );
           if (part.castShadow && ringCasts && !proxyOwnsRing) {
             for (let c = 0; c < cascadeMax; c++) {
               const cg = casterGroupOf(c, pool.cls, pool.variant, ring);
@@ -598,7 +635,7 @@ export class Forests {
         // pools only survive at TRUE crown gaps
         if (ring > 0 && ringCasts && crownDensity > 0 && poolDims) {
           const proxyGeo = crownProxyGeometry(poolDims);
-          for (let c = 0; c < CASCADES; c++) {
+          for (let c = 0; c < CAST_CASCADES; c++) {
             const cg = casterGroupOf(c, pool.cls, pool.variant, ring);
             const pmat = proxyCasterMat(
               {
@@ -616,7 +653,7 @@ export class Forests {
           }
           // impostor band (variant 0 carries it: one caster group per cls)
           if (ring === 2 && pool.variant === 0) {
-            for (let c = 0; c < CASCADES; c++) {
+            for (let c = 0; c < CAST_CASCADES; c++) {
               const cg = casterGroupOf(c, pool.cls, 0, 3);
               const pmat = proxyCasterMat(
                 {
@@ -660,6 +697,13 @@ export class Forests {
       indirectData[d * 5] = spec.indexCount;
       drawGroups[d] = spec.group;
     }
+    // P265: remember slot→group/mesh so the periodic counter readback can
+    // hide draws whose group accumulated zero instances — an empty indirect
+    // draw still costs a full CPU encode + node-material frame update
+    // (~30 µs/draw measured), and empty groups are the majority of the
+    // ~740 structural draws at any viewpoint.
+    this.drawGroups = drawGroups;
+    this.drawMeshes = meshes;
     this.indirectAttr = new IndirectStorageBufferAttribute(indirectData, 5);
     for (let d = 0; d < D; d++) {
       (meshes[d] as Mesh).geometry.setIndirect(this.indirectAttr, d * 20);
@@ -911,6 +955,25 @@ export class Forests {
     this.csm = csm;
   }
 
+  /**
+   * Runtime shadow budget: vegetation casts into cascades 0..n-1 only
+   * (n = 4 restores the full upstream behaviour, n = 1 keeps just the nearest).
+   * Same result as `?vegcast=N` but without a reload, so the F1 panel (and the
+   * perf probe) can A/B it on one fixed viewpoint. Returns meshes hidden.
+   */
+  setCasterCascades(n: number): number {
+    this.castBudget = Math.max(1, Math.min(CASCADES, Math.floor(n)));
+    let hidden = 0;
+    for (let c = 0; c < this.casters.length; c++) {
+      const on = c < n;
+      for (const m of this.casters[c] ?? []) {
+        m.visible = on;
+        if (!on) hidden++;
+      }
+    }
+    return hidden;
+  }
+
   /** per-frame: update frustum/camera uniforms, run cull+indirect computes */
   update(renderer: Renderer, camera: PerspectiveCamera): void {
     this.camU.value.copy(camera.position);
@@ -960,7 +1023,10 @@ export class Forests {
       renderer.compute(k as Parameters<Renderer['compute']>[0]);
     }
     this.frame++;
-    if (this.frame % 90 === 0 && !this.reading) {
+    // P265: readback cadence 20 frames (~0.3-0.5 s) — hidden groups reappear
+    // within that window when the camera turns; hero ring (146-169) stays
+    // always-visible so near trees can never pop.
+    if (this.frame % 20 === 0 && !this.reading) {
       this.reading = true;
       void this.readStats(renderer);
     }
@@ -986,6 +1052,33 @@ export class Forests {
       let extras = 0;
       let cast = 0;
       let tris = 0;
+      // P265: hide draws whose group got zero instances this readback.
+      // Exempt the near field (hero ring, R1 trees ≤150 m, understory
+      // ≤150 m): a hidden group reappears only at the next readback
+      // (~0.3-0.5 s) and near pop-in on fast flicks is unacceptable — far
+      // rings/impostors/extras read as LOD load. Visible=false skips
+      // traversal + matrix update + node-material frame update + the
+      // encoded draw itself (~30 µs/draw), so empty groups cost nothing.
+      if (this.drawGroups && this.drawMeshes.length === this.drawGroups.length) {
+        for (let d = 0; d < this.drawMeshes.length; d++) {
+          const g = this.drawGroups[d];
+          const near =
+            g >= 146 ||
+            (g < 48 && g % 2 === 0) ||
+            (g >= 54 && g < 82);
+          if (near) continue;
+          const casc = this.meshCascade[d];
+          // beyond the shadow budget the runtime knob owns visibility —
+          // the cull kernels still append instances for every cascade, so
+          // an unguarded toggle would re-show budgeted-out casters
+          if (casc !== null && casc >= this.castBudget) continue;
+          const mesh = this.drawMeshes[d];
+          const empty = Math.min(counts[g] ?? 0, this.groupCaps[g] ?? 0) === 0;
+          if (mesh.visible !== !empty) mesh.visible = !empty;
+          const twin = this.drawTwins[d];
+          if (twin && twin.visible !== !empty) twin.visible = !empty;
+        }
+      }
       for (let g = 0; g < GROUPS; g++) {
         const n = Math.min(counts[g] ?? 0, this.groupCaps[g] ?? 0);
         tris += n * (this.groupTris[g] ?? 0);

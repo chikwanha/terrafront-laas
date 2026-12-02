@@ -96,6 +96,16 @@ export class ProbeGI {
   private rot = uniform(0);
   /** frames of boosted blend after a ToD jump */
   private boost = 0;
+  /**
+   * Global gain applied when a gathered SH is PUBLISHED, i.e. to what the
+   * materials sample. The field is a 65 k-probe IIR (one lap ≈ 1.4 s, each lap
+   * only moves 22 %), so without this a sunset→night transition would keep a
+   * daylight-grade bounce light for ten seconds — which is exactly the "night
+   * mountains still glow white" artifact. Written every frame from
+   * `SunSky.skyLevel`; it is a pure scalar on an SH-L1, so it cannot distort
+   * the directional distribution.
+   */
+  readonly lightScale = uniform(1);
 
   constructor(
     private hf: Heightfield,
@@ -188,12 +198,17 @@ export class ProbeGI {
         cov.mul(float(CAN_TOP - CAN_BOT).div(clamp(sunDir.y, 0.25, 1))),
       );
       const ndl = clamp(dot(nrm, sunDir), 0, 1);
+      // clamp mu to 0: a negative mu lands in the transmittance LUT's grazing
+      // column (deep red), and the sVis march below only covers terrain, not
+      // the sky dome — night probes would keep a red bounce term.
+      const sunUpG = smoothstep(-0.02, 0.01, sunDir.y);
       const sun = this.atmosphere
-        .sampleTransmittance(float(6360.35), clamp(sunDir.y, -1, 1))
+        .sampleTransmittance(float(6360.35), clamp(sunDir.y, 0, 1))
         .mul(SUN_E)
         .mul(ndl)
         .mul(sVis)
         .mul(sunSlab)
+        .mul(sunUpG)
         .div(Math.PI);
       // skylight on the hit (cheap: zenith sky × upness) — second bounce fudge
       const skyUp = this.atmosphere
@@ -208,11 +223,15 @@ export class ProbeGI {
       If(i.greaterThanEqual(PROBES_PER_FRAME), () => {
         Return();
       });
-      // ground-level sun color (transmittance × irradiance) for crown glow
+      // ground-level sun color (transmittance × irradiance) for crown glow.
+      // The below-horizon gate is not optional: this term is NOT shadowed by
+      // the probe's visibility march, so a red grazing transmittance lit every
+      // tree crown red all night.
       const sunCol = this.atmosphere
-        .sampleTransmittance(float(6360.35), clamp(sunDir.y, -1, 1))
+        .sampleTransmittance(float(6360.35), clamp(sunDir.y, 0, 1))
         .mul(SUN_E)
-        .div(Math.PI);
+        .div(Math.PI)
+        .mul(smoothstep(-0.02, 0.01, sunDir.y));
       const pid = float(this.frameBase).add(float(i)).mod(TOTAL).toInt();
       const lay = pid.div(PROBE_XZ * PROBE_XZ);
       const rem = pid.mod(PROBE_XZ * PROBE_XZ);
@@ -303,9 +322,9 @@ export class ProbeGI {
       const px = rem.mod(PROBE_XZ);
       const pz = rem.div(PROBE_XZ);
       const xyz = uvec3(px.toUint(), pz.toUint(), lay.toUint());
-      textureStore(this.texR, xyz, this.shR.element(pid)).toWriteOnly();
-      textureStore(this.texG, xyz, this.shG.element(pid)).toWriteOnly();
-      textureStore(this.texB, xyz, this.shB.element(pid)).toWriteOnly();
+      textureStore(this.texR, xyz, this.shR.element(pid).mul(this.lightScale as unknown as NF)).toWriteOnly();
+      textureStore(this.texG, xyz, this.shG.element(pid).mul(this.lightScale as unknown as NF)).toWriteOnly();
+      textureStore(this.texB, xyz, this.shB.element(pid).mul(this.lightScale as unknown as NF)).toWriteOnly();
     })().compute(PROBES_PER_FRAME);
     this.publishK.setName('probePublish');
 

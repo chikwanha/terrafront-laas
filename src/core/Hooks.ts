@@ -37,6 +37,11 @@ export interface GpuDiagnostics {
   limits: Record<string, number>;
 }
 
+/** Wire shape of the room's `t:time` broadcast (see shared/time.js). */
+export interface ServerTimeMsg {
+  h: number; s: number; lat: number; d: number; a: number; az: number; el: number;
+}
+
 export interface LaasHooks {
   /** true once the first frames have rendered and the GPU pipeline is verified */
   ready: boolean;
@@ -59,6 +64,12 @@ export interface LaasHooks {
   /** terrain/water heights at (x, z) — walk mode + fly soft collision */
   groundProbe: ((x: number, z: number) => { ground: number; water: number }) | null;
   setTimeOfDay: ((t: number) => void) | null;
+  /**
+   * Authoritative time packet (`t:time`). The world scene turns this into a
+   * clock correction — it must NOT re-bake the sky: the client predicts the
+   * clock every frame (see sky/dayNight.ts), packets only pull it back.
+   */
+  onTimePacket: ((msg: ServerTimeMsg) => void) | null;
   /** settle frames (TAA/temporal effects) then resolve — call before screenshots */
   settle: ((frames?: number) => Promise<void>) | null;
   /** enable/disable fly-camera input (flythrough takes the wheel) */
@@ -85,6 +96,7 @@ export function initHooks(): LaasHooks {
     initialPoseMode: null,
     groundProbe: null,
     setTimeOfDay: null,
+    onTimePacket: null,
     settle: null,
     flyCamEnabled: null,
   };

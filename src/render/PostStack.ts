@@ -57,7 +57,16 @@ import { HalfResMrtNode, type HalfResEntry } from './HalfResMrt';
 
 export class PostStack {
   readonly post: RenderPipeline;
-  private grade = new GradeUniforms();
+  /** Live grade targets — the QA panel edits these and calls refreshGrade(). */
+  readonly grade = new GradeUniforms();
+  /**
+   * Ceiling on the metered gain. The meter normalises to mid-grey, which is
+   * right in daylight but wrong at night: a moonless night has almost no light,
+   * and metering it up to ×4 turned "dark" into "dim daylight" — the single
+   * reason the night never read as night. The scene writes
+   * `mix(1.35, 4.0, SunSky.skyLevel)` here every frame.
+   */
+  readonly exposureCap = runiform(4.0);
   private exposureBuf: StorageBufferNode<'float'>;
   private exposureKernel: Parameters<Renderer['compute']>[0];
 
@@ -554,7 +563,7 @@ export class PostStack {
       // dark frame (scene1 value structure: dark frame → lit mid → bright
       // bg) — at ×7 the meter dragged it to pastel mid-gray and noon
       // interiors read overcast.
-      const target = clamp(float(0.1).div(avgLum), 0.18, 4.0);
+      const target = clamp(float(0.1).div(avgLum), 0.18, this.exposureCap as unknown as NF);
       const prev = this.exposureBuf.element(0);
       this.exposureBuf.element(0).assign(mix(prev, target, 0.07));
     })().compute(1);
@@ -636,7 +645,20 @@ export class PostStack {
   private lockExposure = new URLSearchParams(window.location.search).get('lockexp') === '1';
 
   setTimeOfDay(tod: number): void {
-    this.grade.apply(gradeParamsAt(tod));
+    // QA panel locks the grade while it tunes; the clock still advances.
+    if (!this.gradeLocked) this.grade.apply(gradeParamsAt(tod));
+    this.uniformsRefresh();
+  }
+
+  /** QA: hold the current grade values when the server clock rebakes the sky. */
+  gradeLocked = false;
+
+  /**
+   * Push the current `grade` values into the shader uniforms after a live edit.
+   * `whiteBalance`/`shadowTint`/`highlightTint` are direct Vector3 references and
+   * need no refresh; the four scalars do.
+   */
+  refreshGrade(): void {
     this.uniformsRefresh();
   }
 

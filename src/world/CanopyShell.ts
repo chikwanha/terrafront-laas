@@ -34,6 +34,7 @@ import { fbm3 } from '../gpu/noise/NoiseTSL';
 import { grassTranslucency } from '../render/VegMaterials';
 import type { NF, NV2, NV3 } from '../gpu/TSLTypes';
 import type { Heightfield } from './Heightfield';
+import { terrainSpec } from './TerrainSpec';
 import { WORLD_SIZE } from './WorldConst';
 
 const GRID = 512;
@@ -75,6 +76,8 @@ export function buildCanopyShell(
   // glancing sun exactly like the cards (user feedback batch 2 item 11)
   const mat = new MeshPhysicalNodeMaterial();
   mat.specularIntensity = 0.2;
+  terrainSpec.mats.push({ mat, base: 0.2 });
+  terrainSpec.apply();
 
   /** canopy-top height field: terrain + coverage lift + crown bumps */
   const shellY = (p: NV2): NF => {

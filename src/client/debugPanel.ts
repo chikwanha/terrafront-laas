@@ -1,0 +1,558 @@
+/**
+ * In-game QA panel (F1) for the LAAS derivative.
+ *
+ * The upstream panel is tied to terraform's grass/tree/cloud systems, which do
+ * not exist here. This version keeps only the controls that drive live state in
+ * this build: camera, muzzle/shoulder, bloom, torch, clock, weapon rigs and a
+ * few QA shortcuts. Settings are merged into the same debug-settings.json the
+ * server exposes at /api/debug-settings.
+ */
+import type { Engine } from '../core/Engine';
+import type { TerrafrontGame } from '../game/TerrafrontGame';
+import {
+  MUZZLE_FWD, MUZZLE_RIGHT, MUZZLE_UP, muzzleOffset, setMuzzleOffset,
+  setShoulderOffset, shoulderOffset,
+} from '../shared/combat.js';
+import { setBloomPerRecoil, weaponTuning } from '../shared/weapons.js';
+import { cameraSettings, DEFAULT_CAMERA, resetCameraSettings } from '../shared/camera.js';
+import {
+  resetTorchMount, setTorchAdaptTest, torchAngle, torchFlareDayFloor,
+  torchMount, torchRange, touchTorchMount,
+} from './player.js';
+import {
+  resetWeaponRig, rigFor, touchWeaponRig, WEAPON_RIG_DEFAULTS,
+  WEAPON_TYPES, type WeaponRigType,
+} from './weaponRig.js';
+import { windU } from '../render/Wind.js';
+import { audio } from './audio.js';
+
+export interface DebugPanelApi {
+  setVisible(v: boolean): void;
+  readonly visible: boolean;
+  save(): Promise<void>;
+  load(): Promise<void>;
+}
+
+type NumBinding = {
+  key: string; label: string; min: number; max: number; step: number;
+  get(): number; set(v: number): void;
+  /** LAAS render tuning is session-only — never written to debug-settings.json. */
+  persist?: boolean;
+};
+
+const fmt = (v: number, step: number): string =>
+  step >= 1 ? String(Math.round(v)) : v.toFixed(step >= 0.1 ? 2 : 3).replace(/0+$/, '').replace(/\.$/, '');
+
+const CSS = `
+#qa-panel{position:fixed;top:0;right:0;width:328px;max-height:100vh;overflow-y:auto;overflow-x:hidden;
+  background:rgba(12,16,22,.94);color:#d8e2ee;font:12px/1.45 ui-monospace,Consolas,monospace;
+  border-left:1px solid #334158;z-index:9000;padding:10px 12px 26px;box-shadow:-8px 0 28px rgba(0,0,0,.45)}
+#qa-panel.hidden{display:none}
+#qa-panel h3{margin:2px 0 8px;font-size:12px;letter-spacing:.08em;color:#8fb6e8;text-transform:uppercase}
+#qa-panel .grp{border-top:1px solid #263345;padding:8px 0 4px;margin-top:6px}
+#qa-panel .row{display:flex;align-items:center;gap:6px;margin:3px 0}
+#qa-panel .row label{flex:0 0 112px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#a9bad0}
+#qa-panel .row input[type=range]{flex:1;min-width:0;accent-color:#5ea0e8}
+#qa-panel .row .val{flex:0 0 48px;text-align:right;color:#f0d68a}
+#qa-panel .row input[type=checkbox]{accent-color:#5ea0e8}
+#qa-panel .btn{background:#24354a;color:#dbe8f7;border:1px solid #3d5470;border-radius:3px;
+  padding:3px 8px;cursor:pointer;font:inherit;margin:2px 4px 2px 0}
+#qa-panel .btn:hover{background:#335075}
+#qa-panel select{background:#1a2534;color:#d8e2ee;border:1px solid #3d5470;font:inherit;padding:2px 4px;max-width:170px}
+#qa-panel .stat{color:#8de0a8;white-space:pre-wrap}
+#qa-panel .hint{color:#6b8099;font-size:11px}
+#qa-tab{position:fixed;right:0;top:42%;z-index:9001;background:#24354a;color:#cfe0f4;
+  border:1px solid #3d5470;border-right:none;border-radius:5px 0 0 5px;padding:8px 5px;
+  cursor:pointer;font:11px ui-monospace,monospace;writing-mode:vertical-rl}
+`;
+
+export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanelApi {
+  const controls = game.refs.controls as { setPanelMode(on: boolean): void };
+  const net = game.refs.net as {
+    id: number;
+    players: Map<number, { weapon?: string; a?: number }>;
+    sendMuzzle(r: number, f: number, u: number): void;
+    sendShoulder(r: number, u: number): void;
+    sendBloom(v: number): void;
+    sendTime(p: { h?: number; s?: number; lat?: number; d?: number }): void;
+    onTime?: (m: { h: number; s?: number; lat?: number; d?: number }) => void;
+  };
+  const me = game.refs.me as { x: number; y: number; z: number };
+
+  // Mirror the authoritative clock without replacing the game's own handler.
+  let clockHour = 10.5;
+  let clockSpeed = 6;
+  let clockLat = 30;
+  let clockDay = 172;
+  const prevOnTime = net.onTime;
+  net.onTime = (m) => {
+    clockHour = m.h;
+    if (Number.isFinite(m.s)) clockSpeed = m.s;
+    if (Number.isFinite(m.lat)) clockLat = m.lat;
+    if (Number.isFinite(m.d)) clockDay = m.d;
+    prevOnTime?.(m);
+  };
+
+  let weaponType: WeaponRigType = 'carbine';
+  const bindings: NumBinding[] = [];
+  const add = (b: NumBinding): void => { bindings.push(b); };
+
+  // --- camera ----------------------------------------------------------------
+  (['hipBoom', 'adsBoom', 'fov', 'adsFov', 'sprintFov', 'kick', 'kickRate', 'kickRoll', 'bob', 'bobRate', 'bobRoll'] as const)
+    .forEach((k) => {
+      const def = DEFAULT_CAMERA[k];
+      const range: [number, number] = k === 'fov' ? [45, 90]
+        : k === 'adsFov' ? [20, 70]
+          : k === 'sprintFov' ? [0, 20]
+            : k.includes('Boom') ? [0.5, 8] : [0, 3];
+      add({
+        key: `cam.${k}`, label: k, min: range[0], max: range[1],
+        step: Number.isInteger(def) ? 1 : 0.05,
+        get: () => cameraSettings[k],
+        set: (v) => { cameraSettings[k] = v; },
+      });
+    });
+
+  // --- ballistics / mount ----------------------------------------------------
+  add({ key: 'wp.bloom', label: 'bloom 常数', min: 0, max: 1, step: 0.005,
+    get: () => weaponTuning.bloomPerRecoil,
+    set: (v) => { setBloomPerRecoil(v); net.sendBloom(v); } });
+  add({ key: 'muzzle.right', label: '枪口 右向 (m)', min: -1.2, max: 1.2, step: 0.01,
+    get: () => muzzleOffset.right,
+    set: (v) => { setMuzzleOffset(v, muzzleOffset.fwd, muzzleOffset.up); net.sendMuzzle(muzzleOffset.right, muzzleOffset.fwd, muzzleOffset.up); } });
+  add({ key: 'muzzle.fwd', label: '枪口 前向 (m)', min: -1.2, max: 1.2, step: 0.01,
+    get: () => muzzleOffset.fwd,
+    set: (v) => { setMuzzleOffset(muzzleOffset.right, v, muzzleOffset.up); net.sendMuzzle(muzzleOffset.right, muzzleOffset.fwd, muzzleOffset.up); } });
+  add({ key: 'muzzle.up', label: '枪口 高度 (m)', min: 0, max: 2.5, step: 0.01,
+    get: () => muzzleOffset.up,
+    set: (v) => { setMuzzleOffset(muzzleOffset.right, muzzleOffset.fwd, v); net.sendMuzzle(muzzleOffset.right, muzzleOffset.fwd, muzzleOffset.up); } });
+  add({ key: 'cam.shoulderRight', label: '准星 右偏 (m)', min: -1, max: 1, step: 0.01,
+    get: () => shoulderOffset.right,
+    set: (v) => { setShoulderOffset(v, shoulderOffset.up); net.sendShoulder(shoulderOffset.right, shoulderOffset.up); } });
+  add({ key: 'cam.shoulderUp', label: '准星 上偏 (m)', min: -0.6, max: 0.8, step: 0.01,
+    get: () => shoulderOffset.up,
+    set: (v) => { setShoulderOffset(shoulderOffset.right, v); net.sendShoulder(shoulderOffset.right, shoulderOffset.up); } });
+
+  // --- torch -----------------------------------------------------------------
+  add({ key: 'torch.range', label: '手电射程 (m)', min: 8, max: 40, step: 0.5,
+    get: () => Number(torchRange.value), set: (v) => { torchRange.value = v; } });
+  add({ key: 'torch.angle', label: '手电半角 (°)', min: 5, max: 30, step: 0.1,
+    get: () => Number(torchAngle.value) * 180 / Math.PI,
+    set: (v) => { torchAngle.value = v * Math.PI / 180; } });
+  add({ key: 'torch.flareDay', label: '白天炫光下限', min: 0, max: 0.6, step: 0.01,
+    get: () => Number(torchFlareDayFloor.value), set: (v) => { torchFlareDayFloor.value = v; } });
+  (['x', 'y', 'z'] as const).forEach((k) => {
+    add({ key: `torch.${k}`, label: `手电挂点 ${k}`, min: k === 'y' ? 0 : -1, max: k === 'y' ? 2.5 : 1, step: 0.005,
+      get: () => torchMount[k], set: (v) => { torchMount[k] = v; touchTorchMount(); } });
+  });
+
+  // --- clock -----------------------------------------------------------------
+  // The room owns the clock, so every row here writes through `sendTime` and
+  // waits for the broadcast — EXCEPT that the panel also feeds the reply into
+  // the client's predicted clock immediately, so dragging feels instant instead
+  // of waiting a round trip.
+  const optimistic = (patch: { h?: number; s?: number; lat?: number; d?: number }): void => {
+    net.sendTime(patch);
+    window.__laas.onTimePacket?.({
+      h: patch.h ?? Number.NaN,
+      s: patch.s ?? Number.NaN,
+      lat: patch.lat ?? Number.NaN,
+      d: patch.d ?? Number.NaN,
+      a: Number.NaN,
+      az: Number.NaN,
+      el: Number.NaN,
+    });
+  };
+  add({ key: 'dn.hours', label: '时间 (h)', min: 0, max: 24, step: 0.1,
+    get: () => clockHour, set: (v) => { clockHour = v; optimistic({ h: v }); } });
+  add({ key: 'dn.speed', label: '时间流速 ×', min: 0, max: 60, step: 0.5,
+    get: () => clockSpeed, set: (v) => { clockSpeed = v; optimistic({ s: v }); } });
+  add({ key: 'dn.latitude', label: '纬度 (°)', min: -60, max: 66, step: 0.5,
+    get: () => clockLat, set: (v) => { clockLat = v; optimistic({ lat: v }); } });
+  add({ key: 'dn.day', label: '一年中的第几天', min: 1, max: 365, step: 1,
+    get: () => clockDay, set: (v) => { clockDay = v; optimistic({ d: v }); } });
+
+  // --- LAAS render tuning (session only, never persisted) --------------------
+  // Handles are published by TerrainScene into window.__laasDbg after build.
+  type LaasDbg = {
+    sunSky?: unknown;
+    clouds?: {
+      coverage: { value: number };
+      density: { value: number };
+      refreshShadow(r: unknown): Promise<void>;
+    };
+    froxels?: { fogK: { value: number } } | null;
+    terrainSpec?: { scale: number; apply(): void } | null;
+    canopyShell?: { visible: boolean } | null;
+    terrainFarShell?: { visible: boolean } | null;
+    forests?: { setCasterCascades(n: number): number } | null;
+    post?: {
+      grade: { saturation: number; contrast: number; shadowAmt: number; highlightAmt: number };
+      refreshGrade(): void;
+      gradeLocked?: boolean;
+    };
+  };
+  const laas = (window as unknown as { __laasDbg?: LaasDbg }).__laasDbg;
+
+  // --- sky / night -------------------------------------------------------------
+  // The moon/night rig lives on SunSky (applyLight overwrites sun.intensity and
+  // hemi.intensity every tick, so panels must write the SCALES, not the lights).
+  // All three persist to debug-settings.json and survive reloads.
+  type SunSkyDbg = {
+    /** moonlight multiplier — terrafront's 月光照明 equivalent (1 = physical) */
+    qaMoonScale: number;
+    qaHemiScale: number;
+    /** night-side exposure-ceiling scale (daylight is gated out, see TerrainScene) */
+    expCapScale: number;
+    /** night hemisphere-ambient scale (backlit-face brightness) */
+    nightAmbScale: number;
+    /** global gain on the probe-GI bounce field (shadow fill brightness) */
+    giScale: number;
+    atmosphere: { starGain: { value: number }; nightHaze: { value: number } };
+  };
+  const sunSky = laas?.sunSky as unknown as SunSkyDbg | undefined;
+  if (sunSky) {
+    add({ key: 'sky.moonLight', label: '月光照明', min: 0, max: 3, step: 0.05,
+      get: () => sunSky.qaMoonScale, set: (v) => { sunSky.qaMoonScale = v; } });
+    add({ key: 'sky.expCapScale', label: '夜间曝光倍率', min: 0.3, max: 1.5, step: 0.01,
+      get: () => sunSky.expCapScale, set: (v) => { sunSky.expCapScale = v; } });
+    add({ key: 'sky.nightAmbient', label: '夜间环境光', min: 0.2, max: 2, step: 0.05,
+      get: () => sunSky.nightAmbScale, set: (v) => { sunSky.nightAmbScale = v; } });
+    add({ key: 'sky.giScale', label: 'GI 反弹光强度', min: 0, max: 2, step: 0.05,
+      get: () => sunSky.giScale, set: (v) => { sunSky.giScale = v; } });
+    add({ key: 'sky.starGain', label: '星空亮度', min: 0, max: 2, step: 0.01,
+      get: () => Number(sunSky.atmosphere.starGain.value),
+      set: (v) => { sunSky.atmosphere.starGain.value = v; } });
+    add({ key: 'sky.nightHaze', label: '夜间空气透视', min: 0, max: 1.5, step: 0.05,
+      get: () => Number(sunSky.atmosphere.nightHaze.value),
+      set: (v) => { sunSky.atmosphere.nightHaze.value = v; } });
+  }
+
+  // --- terrain specular --------------------------------------------------------
+  // Scales every terrain material's specularIntensity (authored 0.35 for both
+  // the CDLOD tiles and the far shell). Persists like the sky knobs.
+  const tspec = laas?.terrainSpec;
+  if (tspec) {
+    add({ key: 'terrain.specular', label: '地形/植被反光', min: 0, max: 1.5, step: 0.05,
+      get: () => tspec.scale,
+      set: (v) => { tspec.scale = v; tspec.apply(); } });
+  }
+
+  // canopy far-forest shell on/off (P252e: its dither-fade band reads as a
+  // black hole-punched blob at dusk when backlit — user A/B toggle)
+  const cshell = laas?.canopyShell;
+  if (cshell) {
+    add({ key: 'terrain.canopyShell', label: '远景森林壳(0关1开)', min: 0, max: 1, step: 1,
+      get: () => (cshell.visible ? 1 : 0),
+      set: (v) => { cshell.visible = v > 0.5; } });
+  }
+  // terrain far shell (world-edge ring to the horizon) on/off
+  const fshell = laas?.terrainFarShell;
+  if (fshell) {
+    add({ key: 'terrain.farShell', label: '地形远景壳(0关1开)', min: 0, max: 1, step: 1,
+      get: () => (fshell.visible ? 1 : 0),
+      set: (v) => { fshell.visible = v > 0.5; } });
+  }
+
+  let shadowTimer = 0;
+  const rebakeClouds = (): void => {
+    if (shadowTimer !== 0) return;
+    shadowTimer = window.setTimeout(() => {
+      shadowTimer = 0;
+      void laas?.clouds?.refreshShadow(engine.renderer);
+    }, 180);
+  };
+
+  if (laas?.clouds) {
+    const c = laas.clouds;
+    add({ key: 'cloud.coverage', label: '云 覆盖率', min: 0, max: 1, step: 0.01, persist: false,
+      get: () => Number(c.coverage.value), set: (v) => { c.coverage.value = v; rebakeClouds(); } });
+    add({ key: 'cloud.density', label: '云 密度', min: 0, max: 2, step: 0.01, persist: false,
+      get: () => Number(c.density.value), set: (v) => { c.density.value = v; rebakeClouds(); } });
+  }
+  if (laas?.froxels) {
+    const f = laas.froxels;
+    add({ key: 'fog.k', label: '谷雾浓度', min: 0, max: 1, step: 0.005, persist: false,
+      get: () => Number(f.fogK.value), set: (v) => { f.fogK.value = v; } });
+  }
+  if (laas?.post) {
+    const p = laas.post;
+    add({ key: 'grade.saturation', label: '调色 饱和度', min: 0.4, max: 1.8, step: 0.01, persist: false,
+      get: () => p.grade.saturation, set: (v) => { p.grade.saturation = v; p.refreshGrade(); } });
+    add({ key: 'grade.contrast', label: '调色 对比度', min: 0.7, max: 1.5, step: 0.005, persist: false,
+      get: () => p.grade.contrast, set: (v) => { p.grade.contrast = v; p.refreshGrade(); } });
+    add({ key: 'grade.shadowAmt', label: '暗部染色', min: 0, max: 1, step: 0.01, persist: false,
+      get: () => p.grade.shadowAmt, set: (v) => { p.grade.shadowAmt = v; p.refreshGrade(); } });
+    add({ key: 'grade.highlightAmt', label: '高光染色', min: 0, max: 1, step: 0.01, persist: false,
+      get: () => p.grade.highlightAmt, set: (v) => { p.grade.highlightAmt = v; p.refreshGrade(); } });
+  }
+  add({ key: 'wind.strength', label: '风 强度', min: 0, max: 2, step: 0.01, persist: false,
+    get: () => Number(windU.strength.value), set: (v) => { windU.strength.value = v; } });
+  add({ key: 'render.dpr', label: '像素比 (dpr)', min: 0.5, max: 2, step: 0.05, persist: false,
+    get: () => engine.renderer.getPixelRatio(),
+    set: (v) => { engine.renderer.setPixelRatio(v); engine.renderer.setSize(window.innerWidth, window.innerHeight); } });
+  // Speed-of-sound delay ceiling: 0 = every shot instant, 3 s = full realism
+  // (343 m/s, uncapped across the 940 m map).
+  add({ key: 'snd.maxDelay', label: '声音延迟上限 (s)', min: 0, max: 3, step: 0.05, persist: false,
+    get: () => audio.info().maxDelayMs / 1000,
+    set: (v) => { audio.setMaxDelay(v); } });
+  // Trigger-to-first-round posture gate. Upstream shipped 220 ms (this port
+  // measured 213 ms of dead trigger travel on every pull from the sling);
+  // 0.07 s is snappy without looking like the rifle fires from the hip.
+  add({ key: 'fire.raiseMs', label: '抬枪到可开火 (ms)', min: 20, max: 400, step: 5, persist: false,
+    get: () => game.raiseReadyMs(),
+    set: (v) => { game.setRaiseReady(v / 1000); } });
+  // Vegetation shadow budget — the single biggest frame-time knob in the build
+  // (each cascade crop is one draw call per pool/ring, and shadows were ~2/3 of
+  // the 1100 draws/frame). 1 = nearest cascade only, 4 = upstream look.
+  let castCascades = Number(new URLSearchParams(location.search).get('vegcast')) || 4;
+  if (laas?.forests) {
+    const f = laas.forests;
+    add({ key: 'veg.castCascades', label: '植被投影级联', min: 1, max: 4, step: 1, persist: false,
+      get: () => castCascades,
+      set: (v) => { castCascades = Math.round(v); f.setCasterCascades(castCascades); } });
+  }
+
+  // --- weapon rig ------------------------------------------------------------
+  (['px', 'py', 'pz', 'rx', 'ry', 'rz', 'scale', 'mtx', 'mty', 'mtz'] as const).forEach((k) => {
+    add({
+      key: `weapon.${k}`, label: `枪模 ${k}`, min: -40, max: 40, step: k === 'scale' ? 0.01 : 0.05,
+      get: () => (rigFor(weaponType) as unknown as Record<string, number>)[k] ?? 0,
+      set: (v) => {
+        (rigFor(weaponType) as unknown as Record<string, number>)[k] = v;
+        touchWeaponRig(weaponType);
+      },
+    });
+  });
+
+  // --- DOM -------------------------------------------------------------------
+  const style = document.createElement('style');
+  style.textContent = CSS;
+  document.head.appendChild(style);
+
+  const panel = document.createElement('div');
+  panel.id = 'qa-panel';
+  panel.className = 'hidden';
+  const rowHtml = (b: NumBinding): string =>
+    `<div class="row" data-row="${b.key}"><label title="${b.key}">${b.label}</label>` +
+    `<input type="range" data-key="${b.key}" min="${b.min}" max="${b.max}" step="${b.step}" value="${b.get()}">` +
+    `<span class="val" data-val="${b.key}"></span></div>`;
+  panel.innerHTML = `
+    <h3>QA 面板 · F1</h3>
+    <div class="grp"><div class="stat" id="qa-stat"></div></div>
+    <div class="grp"><h3>相机</h3>${bindings.filter((b) => b.key.startsWith('cam.') && !b.key.includes('shoulder')).map(rowHtml).join('')}
+      <button class="btn" data-act="cam-reset">复位相机</button></div>
+    <div class="grp"><h3>弹道 / 挂点</h3>${bindings.filter((b) => b.key.startsWith('wp.') || b.key.startsWith('muzzle.') || b.key.includes('shoulder')).map(rowHtml).join('')}</div>
+    <div class="grp"><h3>手电</h3>${bindings.filter((b) => b.key.startsWith('torch.')).map(rowHtml).join('')}
+      <label><input type="checkbox" id="qa-adapt"> 白天可用手电 (adapt test)</label></div>
+    <div class="grp"><h3>时间</h3>${bindings.filter((b) => b.key.startsWith('dn.')).map(rowHtml).join('')}</div>
+    <div class="grp"><h3>天空 / 夜景</h3>${bindings.filter((b) => b.key.startsWith('sky.')).map(rowHtml).join('')}
+      <label class="hint">改动 1 s 后自动保存到 debug-settings.json</label></div>
+    <div class="grp"><h3>地形</h3>${bindings.filter((b) => b.key.startsWith('terrain.')).map(rowHtml).join('')}</div>
+    <div class="grp"><h3>LAAS 渲染 / 音频（仅本次会话）</h3>${bindings.filter((b) => b.persist === false).map(rowHtml).join('')}
+      <label><input type="checkbox" id="qa-grade-lock"> 锁定调色（不被时钟覆盖）</label></div>
+    <div class="grp"><h3>枪模挂点</h3>
+      <select id="qa-weapon">${WEAPON_TYPES.map((w) => `<option value="${w}">${w}</option>`).join('')}</select>
+      ${bindings.filter((b) => b.key.startsWith('weapon.')).map(rowHtml).join('')}
+      <button class="btn" data-act="rig-reset">复位当前枪</button></div>
+    <div class="grp"><h3>QA</h3>
+      <label><input type="checkbox" id="qa-lowcarry"> 钉住低姿收枪</label>
+      <div><button class="btn" data-act="spawn">回到出生点</button><button class="btn" data-act="origin">传送到 (0,0)</button></div>
+      <div><button class="btn" data-act="save">保存设置</button><button class="btn" data-act="load">读取设置</button>
+      <button class="btn" data-act="export">导出参数</button></div>
+      <div id="qa-msg" class="stat"></div></div>`;
+  document.body.appendChild(panel);
+  const tab = document.createElement('button');
+  tab.id = 'qa-tab';
+  tab.textContent = 'QA';
+  tab.title = 'F1 切换调试面板';
+  document.body.appendChild(tab);
+
+  const msg = panel.querySelector('#qa-msg') as HTMLDivElement;
+  const stat = panel.querySelector('#qa-stat') as HTMLDivElement;
+  const adapt = panel.querySelector('#qa-adapt') as HTMLInputElement;
+  const lowCarry = panel.querySelector('#qa-lowcarry') as HTMLInputElement;
+  const weaponSel = panel.querySelector('#qa-weapon') as HTMLSelectElement;
+  const rangeOf = (key: string): HTMLInputElement | null => panel.querySelector(`input[data-key="${key}"]`);
+  const valOf = (key: string): HTMLSpanElement | null => panel.querySelector(`span[data-val="${key}"]`);
+  const syncValues = (): void => {
+    for (const b of bindings) {
+      const input = rangeOf(b.key);
+      const val = valOf(b.key);
+      const v = b.get();
+      if (input) input.value = String(v);
+      if (val) val.textContent = fmt(v, b.step);
+    }
+  };
+  syncValues();
+
+  for (const b of bindings) {
+    rangeOf(b.key)?.addEventListener('input', (e) => {
+      const v = Number((e.target as HTMLInputElement).value);
+      b.set(v);
+      const val = valOf(b.key);
+      if (val) val.textContent = fmt(v, b.step);
+      if (b.key === 'dn.hours') clockHour = v;
+      // auto-persist tuned values 1 s after the last drag (P251 request)
+      if (b.persist !== false) queueAutosave();
+    });
+  }
+  weaponSel.addEventListener('change', () => {
+    weaponType = weaponSel.value as WeaponRigType;
+    syncValues();
+  });
+  adapt.addEventListener('change', () => setTorchAdaptTest(adapt.checked));
+
+  const gradeLock = panel.querySelector('#qa-grade-lock') as HTMLInputElement;
+  gradeLock.addEventListener('change', () => {
+    if (!laas?.post) return;
+    laas.post.gradeLocked = gradeLock.checked;
+    if (gradeLock.checked) laas.post.refreshGrade();
+  });
+
+  let visible = false;
+  const setVisible = (v: boolean): void => {
+    visible = v;
+    panel.classList.toggle('hidden', !v);
+    tab.style.display = v ? 'none' : '';
+    controls.setPanelMode(v);
+    if (v) {
+      syncValues();
+      gradeLock.checked = laas?.post?.gradeLocked === true;
+    }
+  };
+  tab.addEventListener('click', () => setVisible(true));
+  window.addEventListener('keydown', (e) => {
+    if (e.code !== 'F1') return;
+    // Ignore when typing into one of the panel's own text inputs.
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag === 'INPUT' && (e.target as HTMLInputElement).type !== 'range') return;
+    e.preventDefault();
+    setVisible(!visible);
+  });
+
+  const act = (name: string, fn: () => void | Promise<void>): void => {
+    panel.querySelector(`[data-act="${name}"]`)?.addEventListener('click', () => {
+      void Promise.resolve(fn()).then(() => syncValues()).catch((err: unknown) => {
+        msg.textContent = `错误: ${err instanceof Error ? err.message : String(err)}`;
+      });
+    });
+  };
+  act('cam-reset', () => { resetCameraSettings(); msg.textContent = '相机已复位'; });
+  act('rig-reset', () => { resetWeaponRig(weaponType); touchWeaponRig(weaponType); msg.textContent = `${weaponType} 挂点已复位`; });
+  act('spawn', () => { game.setPose([0, 0, 0]); msg.textContent = '已回到出生点'; });
+  act('origin', () => { game.setPose([0, 0, 0]); msg.textContent = '已传送到 (0,0)'; });
+  lowCarry.addEventListener('change', () => {
+    game.lowCarry(lowCarry.checked);
+    msg.textContent = lowCarry.checked ? '低姿收枪已钉住' : '低姿收枪已解除';
+  });
+
+  const collect = (): Record<string, number> => {
+    const out: Record<string, number> = {};
+    for (const b of bindings) {
+      if (b.persist === false) continue;
+      out[b.key] = Number(b.get().toFixed(5));
+    }
+    return out;
+  };
+  const save = async (): Promise<void> => {
+    const old = await fetch('/api/debug-settings').then((r) => (r.ok ? r.json() : {})).catch(() => ({}));
+    const body = { ...old, ...collect(), savedAt: new Date().toISOString() };
+    await fetch('/api/debug-settings', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    msg.textContent = '已保存到 debug-settings.json';
+  };
+  const load = async (): Promise<void> => {
+    const data = await fetch('/api/debug-settings').then((r) => (r.ok ? r.json() : {})).catch(() => ({}));
+    let applied = 0;
+    for (const b of bindings) {
+      if (b.persist === false) continue;
+      const raw = data[b.key];
+      if (typeof raw === 'number' && Number.isFinite(raw)) { b.set(raw); applied++; }
+    }
+    syncValues();
+    msg.textContent = `已读取 ${applied} 项`;
+  };
+  act('save', save);
+  act('load', load);
+
+  // Debounced auto-save for the persisted bindings (fires 1 s after the last
+  // slider drag). Session-only bindings (persist:false) are excluded — they
+  // are rebuild-specific and would pollute the shared snapshot.
+  let autosaveTimer = 0;
+  function queueAutosave(): void {
+    if (autosaveTimer) window.clearTimeout(autosaveTimer);
+    autosaveTimer = window.setTimeout(() => {
+      autosaveTimer = 0;
+      void save().then(() => { if (visible) msg.textContent = '已自动保存'; });
+    }, 1000);
+  }
+
+  // Boot restore: re-apply the saved snapshot so tuned values survive reloads.
+  // `dn.*` is deliberately skipped — the SERVER seeds its clock from the same
+  // file at boot, and a client re-send would snap the clock backwards.
+  void (async () => {
+    const data = await fetch('/api/debug-settings').then((r) => (r.ok ? r.json() : {})).catch(() => ({}));
+    let applied = 0;
+    for (const b of bindings) {
+      if (b.persist === false || b.key.startsWith('dn.')) continue;
+      const raw = data[b.key];
+      if (typeof raw === 'number' && Number.isFinite(raw)) { b.set(raw); applied++; }
+    }
+    if (applied > 0) syncValues();
+  })();
+
+  // Export: every live binding (including session-only ones) as JSON — copy to
+  // the clipboard, fall back to a download when the clipboard is unavailable.
+  // The blob is what you hand to an agent to bake values into the source.
+  act('export', async () => {
+    const out: Record<string, number> = {};
+    for (const b of bindings) out[b.key] = Number(b.get().toFixed(5));
+    const text = JSON.stringify({ ...out, exportedAt: new Date().toISOString() }, null, 2);
+    try {
+      await navigator.clipboard.writeText(text);
+      msg.textContent = `已复制 ${Object.keys(out).length} 项参数到剪贴板`;
+    } catch {
+      const blob = new Blob([text], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'debug-settings-export.json';
+      a.click();
+      URL.revokeObjectURL(a.href);
+      msg.textContent = '剪贴板不可用，已下载 debug-settings-export.json';
+    }
+  });
+
+  // Live stats, throttled; only while open.
+  window.setInterval(() => {
+    if (!visible) return;
+    const p = game.getPose().p;
+    const self = net.players?.get(net.id);
+    const mag = document.getElementById('ammo-mag')?.textContent ?? '-';
+    const a = audio.info();
+    // Collision table is installed by main.ts before this panel exists; read it
+    // off the global rather than importing the module (Vite's HMR query strings
+    // give each importer its own module instance, so an import here can see an
+    // un-installed copy).
+    const obs = (window as unknown as { __obstacles?: { trunks: number; rocks: number } }).__obstacles;
+    const collision = obs ? `${obs.trunks} trunks / ${obs.rocks} rocks` : 'not installed';
+    stat.textContent =
+      `FPS       ${engine.stats.fps.toFixed(0)}\n` +
+      `frame     ${engine.stats.frameMs.toFixed(1)} ms (p95 ${engine.stats.frameMsP95.toFixed(0)})\n` +
+      `cpu       upd ${(engine.stats.counters['cpu.updateMs100'] / 100).toFixed(2)} / sub ${(engine.stats.counters['cpu.submitMs100'] / 100).toFixed(2)} ms\n` +
+      `gpu       ${Object.entries(engine.stats.gpuPasses).sort((x, y) => Number(y[1]) - Number(x[1])).slice(0, 3).map(([k, v]) => `${k} ${Number(v).toFixed(1)}`).join(' ') || '-'}\n` +
+      `audio     ${a.state} ${a.rate}Hz  base ${a.baseMs} / out ${a.outMs} ms\n` +
+      `pos       ${p[0].toFixed(1)} / ${p[1].toFixed(1)} / ${p[2].toFixed(1)}\n` +
+      `weapon    ${self?.weapon ?? '-'}\n` +
+      `ammo      ${mag}\n` +
+      `collide   ${collision}`;
+  }, 250);
+
+  return {
+    setVisible,
+    get visible() { return visible; },
+    save,
+    load,
+  };
+}

@@ -30,6 +30,9 @@ export function buildRequiredLimits(d: GpuDiagnostics): Record<string, number> {
   const want: Record<string, number> = {
     maxStorageBuffersPerShaderStage: 16,
     maxStorageTexturesPerShaderStage: 8,
+    // The ported soldier/weapon node materials bind 17 fragment textures;
+    // WebGPU's default per-stage cap is 16 even when the adapter allows more.
+    maxSampledTexturesPerShaderStage: 48,
     maxBufferSize: 1 << 30,
     maxStorageBufferBindingSize: 1 << 30,
   };
@@ -53,6 +56,10 @@ export async function probeWebGPU(): Promise<GpuDiagnostics> {
   let adapter: GPUAdapter | null = null;
   try {
     adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    // Headless CI on this machine exposes only SwiftShader as a fallback
+    // adapter; powerPreference:'high-performance' filters it out and returns
+    // null. Retry without the preference so software-GPU verification works.
+    if (!adapter) adapter = await navigator.gpu.requestAdapter();
   } catch (e) {
     return {
       ok: false,

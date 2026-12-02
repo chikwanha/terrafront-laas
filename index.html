@@ -1,74 +1,256 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>LAAS</title>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Terrafront</title>
     <style>
-      html, body {
-        margin: 0;
-        padding: 0;
-        width: 100%;
-        height: 100%;
-        overflow: hidden;
-        background: #06080a;
-        font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+      :root {
+        --ink: #eef4f8;
+        --dim: #93a6b4;
+        --accent: #ffcf6b;
+        --bad: #ff5d5d;
+        font-family: ui-sans-serif, system-ui, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
       }
-      #app {
-        position: fixed;
-        inset: 0;
+      * { box-sizing: border-box; }
+      html, body { margin: 0; height: 100%; overflow: hidden; background: #0b1116; color: var(--ink); }
+      #app { position: fixed; inset: 0; width: 100%; height: 100%; outline: none; }
+      #app canvas { display: block; width: 100%; height: 100%; }
+      .hidden { display: none !important; }
+
+      #overlay {
+        position: fixed; inset: 0; display: grid; place-items: center;
+        background: radial-gradient(circle at 50% 40%, rgba(10, 18, 26, 0.55), rgba(6, 10, 14, 0.9));
+        backdrop-filter: blur(2px); z-index: 20;
       }
-      #app canvas {
-        display: block;
-        width: 100%;
-        height: 100%;
+      .card {
+        max-width: 460px; padding: 30px 32px; border-radius: 16px;
+        background: rgba(12, 19, 26, 0.86); border: 1px solid rgba(255, 207, 107, 0.22);
+        box-shadow: 0 30px 70px rgba(0, 0, 0, 0.55);
       }
-      #boot {
-        position: fixed;
-        inset: 0;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        color: #8aa39b;
-        font-size: 13px;
-        letter-spacing: 0.08em;
+      .card h1 { margin: 0 0 6px; font-size: 30px; letter-spacing: 0.16em; font-weight: 700; }
+      .card .sub { margin: 0 0 18px; color: var(--dim); font-size: 13px; letter-spacing: 0.05em; }
+      .card ul { margin: 0 0 22px; padding: 0; list-style: none; font-size: 14px; line-height: 1.9; color: #cfdbe4; }
+      .card b { color: var(--accent); font-weight: 600; }
+      #play {
+        width: 100%; padding: 12px 16px; font: inherit; font-weight: 600; letter-spacing: 0.08em;
+        color: #14181c; background: var(--accent); border: 0; border-radius: 10px; cursor: pointer;
+      }
+      #play:hover { filter: brightness(1.08); }
+
+      #hud { position: fixed; inset: 0; pointer-events: none; z-index: 10; }
+      #vitals { position: absolute; left: 18px; bottom: 18px; width: 240px; }
+      #vitals .hp-label { font-size: 11px; letter-spacing: 0.16em; color: var(--dim); margin-bottom: 5px; }
+      #hp-bar { height: 10px; border-radius: 5px; background: rgba(255, 255, 255, 0.14); overflow: hidden; }
+      #hp-fill { height: 100%; width: 100%; background: linear-gradient(90deg, #ff8a5c, var(--accent)); transition: width 120ms linear; }
+      #stats { position: absolute; right: 18px; top: 16px; text-align: right; font-size: 12px; color: var(--dim); line-height: 1.7; font-variant-numeric: tabular-nums; }
+      #stats b { color: var(--ink); }
+      #stats .gpu-why { display: inline-block; max-width: 240px; margin-top: 2px; color: #ff9c6e; font-size: 10px; line-height: 1.5; white-space: normal; text-align: right; }
+      /* Ammo counter, bottom right: the magazine is the big number, the reserve
+       * the small one. Colour drifts orange -> red as the mag runs out so a dry
+       * trigger is readable in the corner of the eye. */
+      #ammo { position: absolute; right: 18px; bottom: 18px; text-align: right; font-variant-numeric: tabular-nums; }
+      #ammo-name { font-size: 11px; letter-spacing: 2px; color: var(--dim); margin-bottom: 2px; }
+      #ammo .mag { font-size: 30px; font-weight: 700; line-height: 1; color: var(--ink); transition: color 120ms; }
+      #ammo .mag.low { color: #ff9c6e; }
+      #ammo .mag.empty { color: #ff5b5b; }
+      #ammo .res { font-size: 12px; color: var(--dim); }
+      #reload-bar { width: 120px; height: 4px; margin: 7px 0 0 auto; border-radius: 2px; background: rgba(255, 255, 255, 0.14); overflow: hidden; opacity: 0; transition: opacity 120ms; }
+      #reload-fill { height: 100%; width: 0%; background: var(--accent); }
+      /* Runtime error mirror. A WebGPU validation error is logged to the console and
+         nowhere else; when a frame's command buffer is rejected the scene simply stops
+         updating while the rest of the page keeps running. Put the text on screen so a
+         screenshot carries the cause. */
+      #errlog {
+        position: fixed; left: 18px; top: 16px; z-index: 30; max-width: 46vw; padding: 8px 10px;
+        background: rgba(20, 8, 8, 0.86); border: 1px solid rgba(255, 110, 80, 0.45); border-radius: 8px;
+        color: #ffb4a0; font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap;
+        pointer-events: none; display: none;
+      }
+      #errlog b { display: block; margin-bottom: 4px; color: #ff7a45; font: 600 11px/1.4 system-ui, sans-serif; letter-spacing: 0.06em; }
+
+      /* F9 in-game recorder badge. Lives outside #hud so it survives the menu. */
+      #rec-indicator {
+        position: fixed; left: 50%; top: 18px; transform: translateX(-50%); z-index: 40;
+        display: flex; align-items: center; gap: 8px; padding: 6px 12px;
+        border: 1px solid rgba(255, 93, 93, 0.55); border-radius: 999px;
+        background: rgba(12, 18, 24, 0.78); color: #ffb4a0;
+        font: 600 12px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+        letter-spacing: 0.08em; font-variant-numeric: tabular-nums; pointer-events: none;
+      }
+      #rec-indicator .dot {
+        width: 8px; height: 8px; border-radius: 50%; background: var(--bad);
+        box-shadow: 0 0 10px var(--bad); animation: rec-blink 1s steps(2) infinite;
+      }
+      @keyframes rec-blink { 50% { opacity: 0.25; } }
+
+      /* P136: the four ticks sit at the current angular shot cone; the faint
+       * ring is its boundary. main.ts sets --gap every frame from the SAME
+       * spreadRadius() the authority uses to launch the round, so ADS tightens
+       * it, movement/quick-fire/distance/breathing widen it, and no round can
+       * land outside the visible circle. */
+      #crosshair { position: absolute; left: 50%; top: 50%; width: 0; height: 0; --gap: 11px; }
+      #crosshair i { position: absolute; display: block; background: rgba(255, 255, 255, 0.88); box-shadow: 0 0 2px rgba(0, 0, 0, 0.85); }
+      #crosshair i:nth-child(1) { width: 1.5px; height: 7px; left: -0.75px; top: calc(-1 * var(--gap) - 7px); }
+      #crosshair i:nth-child(2) { width: 1.5px; height: 7px; left: -0.75px; top: var(--gap); }
+      #crosshair i:nth-child(3) { height: 1.5px; width: 7px; top: -0.75px; left: calc(-1 * var(--gap) - 7px); }
+      #crosshair i:nth-child(4) { height: 1.5px; width: 7px; top: -0.75px; left: var(--gap); }
+      #crosshair::before {
+        content: ""; position: absolute; left: calc(-1 * var(--gap)); top: calc(-1 * var(--gap));
+        width: calc(var(--gap) * 2); height: calc(var(--gap) * 2);
+        border: 1px solid rgba(255, 255, 255, 0.26); border-radius: 50%;
+      }
+      #crosshair::after {
+        content: ""; position: absolute; left: -1px; top: -1px; width: 2px; height: 2px;
+        background: #fff; border-radius: 50%;
+      }
+      /* Alt free-look (P106, restored): orbit only moves the camera, so the
+       * screen-centre crosshair no longer sits on the aim — bullets follow the
+       * FROZEN pre-Alt point. A visible crosshair would lie, so it hides. */
+      body.orbiting #crosshair { opacity: 0; }
+      #hitmark { position: absolute; left: 50%; top: 50%; width: 30px; height: 30px; transform: translate(-50%, -50%) rotate(45deg); opacity: 0; transition: opacity 90ms linear; }
+      #hitmark span { position: absolute; background: #fff; }
+      #hitmark span:nth-child(1) { left: 0; top: 50%; width: 10px; height: 2px; }
+      #hitmark span:nth-child(2) { right: 0; top: 50%; width: 10px; height: 2px; }
+      #hitmark span:nth-child(3) { top: 0; left: 50%; width: 2px; height: 10px; }
+      #hitmark span:nth-child(4) { bottom: 0; left: 50%; width: 2px; height: 10px; }
+
+      #dead { position: absolute; inset: 0; display: grid; place-items: center; background: rgba(120, 20, 20, 0.18); }
+      #dead div { font-size: 22px; letter-spacing: 0.2em; color: #ffd6d6; text-shadow: 0 4px 18px rgba(0, 0, 0, 0.6); }
+      #toast { position: absolute; left: 50%; top: 64px; transform: translateX(-50%); font-size: 12px; color: var(--dim); opacity: 0; transition: opacity 200ms; }
+
+      /* Touch controls: hidden by default, enabled by coarse pointer or ?touch=1. */
+      #touch-controls { position: absolute; inset: 0; pointer-events: none; }
+      .touch-pad {
+        position: absolute; bottom: calc(24px + env(safe-area-inset-bottom, 0px));
+        width: 116px; height: 116px; border-radius: 50%;
+        border: 2px solid rgba(238, 244, 248, 0.42);
+        background: radial-gradient(circle, rgba(238, 244, 248, 0.12) 0 24%, rgba(12, 19, 26, 0.3) 100%);
+        box-shadow: inset 0 0 18px rgba(0, 0, 0, 0.38);
+        pointer-events: auto; touch-action: none;
+        user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+      }
+      .touch-pad.active { border-color: var(--accent); }
+      #touch-move { left: calc(20px + env(safe-area-inset-left, 0px)); }
+      #touch-look { right: calc(20px + env(safe-area-inset-right, 0px)); }
+      .touch-pad::after {
+        content: ""; position: absolute; left: 50%; top: 50%; width: 6px; height: 6px;
+        margin: -3px 0 0 -3px; border-radius: 50%; background: rgba(238, 244, 248, 0.5);
         pointer-events: none;
-        transition: opacity 0.5s ease;
-        z-index: 10;
       }
-      #boot .title {
-        font-size: 22px;
-        color: #c8d8d0;
-        margin-bottom: 14px;
-        letter-spacing: 0.35em;
+      .touch-knob {
+        position: absolute; left: 50%; top: 50%; width: 48px; height: 48px; margin: -24px 0 0 -24px;
+        border-radius: 50%; background: rgba(238, 244, 248, 0.2);
+        border: 2px solid rgba(255, 207, 107, 0.8); box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+        pointer-events: none;
       }
-      #boot .bar {
-        width: 260px;
-        height: 2px;
-        background: #1a2420;
-        margin-top: 16px;
-        position: relative;
-        overflow: hidden;
+      .touch-btn {
+        position: absolute; width: 66px; height: 66px; border-radius: 50%; border: 0;
+        display: grid; place-items: center; font: inherit; font-size: 12px;
+        font-weight: 700; letter-spacing: 0.06em; cursor: pointer;
+        pointer-events: auto; touch-action: none;
+        user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
       }
-      #boot .bar > div {
-        position: absolute;
-        left: 0;
-        top: 0;
-        bottom: 0;
-        width: 0%;
-        background: #5fae8f;
-        transition: width 0.2s ease;
+      .touch-btn.active { filter: brightness(1.35); transform: scale(0.94); }
+      #touch-fire {
+        right: calc(42px + env(safe-area-inset-right, 0px)); bottom: calc(156px + env(safe-area-inset-bottom, 0px));
+        background: rgba(255, 143, 92, 0.88); color: #1a1110;
+      }
+      /* ADS sits left of the fire button, same thumb column, above reload. */
+      #touch-ads {
+        right: calc(104px + env(safe-area-inset-right, 0px)); bottom: calc(164px + env(safe-area-inset-bottom, 0px));
+        background: rgba(147, 166, 180, 0.62); color: var(--ink);
+        border: 1px solid rgba(238, 244, 248, 0.3); font-size: 11px;
+      }
+      /* Secondary controls, all LATCHES or edges rather than holds: they share
+         the thumbs with the sticks, so a press-and-hold would freeze movement
+         (or aiming) for as long as the button is down. Torch and sprint sit in
+         one row above the move stick, weapon swap pairs with reload. */
+      #touch-torch {
+        left: calc(40px + env(safe-area-inset-left, 0px)); bottom: calc(150px + env(safe-area-inset-bottom, 0px));
+      }
+      #touch-sprint {
+        left: calc(116px + env(safe-area-inset-left, 0px)); bottom: calc(150px + env(safe-area-inset-bottom, 0px));
+      }
+      #touch-torch, #touch-sprint, #touch-switch {
+        background: rgba(147, 166, 180, 0.62); color: var(--ink);
+        border: 1px solid rgba(238, 244, 248, 0.3); font-size: 11px;
+      }
+      /* Lit = the latch is on (sprint running, torch burning). */
+      #touch-torch.on, #touch-sprint.on {
+        background: rgba(255, 207, 107, 0.92); color: #241a06;
+        border-color: rgba(255, 207, 107, 0.9);
+      }
+      /* Reload sits above fire on the right thumb column: same gesture family,
+       * never under the look stick's sweep. */
+      #touch-reload {
+        right: calc(42px + env(safe-area-inset-right, 0px)); bottom: calc(232px + env(safe-area-inset-bottom, 0px));
+        background: rgba(147, 166, 180, 0.62); color: var(--ink);
+        border: 1px solid rgba(238, 244, 248, 0.3); font-size: 11px;
+      }
+      #touch-switch {
+        right: calc(112px + env(safe-area-inset-right, 0px)); bottom: calc(232px + env(safe-area-inset-bottom, 0px));
+      }
+      .touch-enabled #vitals { left: 50%; transform: translateX(-50%); bottom: calc(8px + env(safe-area-inset-bottom, 0px)); width: min(240px, 52vw); }
+      @media (max-height: 460px) {
+        .touch-pad { width: 96px; height: 96px; }
+        .touch-knob { width: 40px; height: 40px; margin: -20px 0 0 -20px; }
+        #touch-fire { bottom: calc(128px + env(safe-area-inset-bottom, 0px)); }
+        #touch-torch, #touch-sprint { bottom: calc(122px + env(safe-area-inset-bottom, 0px)); }
+        #touch-reload, #touch-switch { bottom: calc(196px + env(safe-area-inset-bottom, 0px)); }
+        #touch-ads { bottom: calc(136px + env(safe-area-inset-bottom, 0px)); }
       }
     </style>
   </head>
   <body>
-    <div id="app"></div>
-    <div id="boot">
-      <div class="title">L A A S</div>
-      <div id="boot-msg">initializing</div>
-      <div class="bar"><div id="boot-bar"></div></div>
+    <div id="app" tabindex="0"></div>
+
+    <div id="overlay">
+      <div class="card">
+        <h1>TERRAFRONT</h1>
+        <p class="sub">第三人称 · 双摇杆 · 程序化地形 · 多人</p>
+        <ul>
+          <li><b>左摇杆 / WASD</b> — 移动（相对镜头）</li>
+          <li><b>右摇杆 / 鼠标</b> — 瞄准并转向（点画面锁定鼠标）</li>
+          <li><b>左键 / RT</b> — 射击　<b>R / X</b> — 换弹　<b>Shift</b> — 冲刺　<b>F</b> — 手电筒　<b>F9</b> — 录制 / 停止（自动下载 MP4）</li>
+          <li><b>手柄</b> — 左摇杆走、右摇杆瞄、RT 开火、X 换弹</li>
+          <li><b>触屏</b> — 左虚拟摇杆移动、右虚拟摇杆瞄准、按钮开火/机瞄/换弹/换枪/手电/冲刺</li>
+        </ul>
+        <button id="play">进入战场</button>
+      </div>
     </div>
+
+    <div id="errlog"></div>
+
+    <div id="hud" class="hidden">
+      <div id="stats"></div>
+      <div id="vitals">
+        <div class="hp-label">ARMOR</div>
+        <div id="hp-bar"><div id="hp-fill"></div></div>
+      </div>
+      <div id="ammo">
+        <div id="ammo-name">CARBINE</div>
+        <div class="mag" id="ammo-mag">30</div>
+        <div class="res" id="ammo-res">/ 300</div>
+        <div id="reload-bar"><div id="reload-fill"></div></div>
+      </div>
+      <div id="crosshair" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+      <div id="hitmark"><span></span><span></span><span></span><span></span></div>
+      <div id="dead" class="hidden"><div>正在重生…</div></div>
+      <div id="toast"></div>
+
+      <div id="touch-controls" class="hidden">
+        <div id="touch-move" class="touch-pad" aria-label="移动摇杆"><div class="touch-knob"></div></div>
+        <div id="touch-look" class="touch-pad" aria-label="瞄准摇杆"><div class="touch-knob"></div></div>
+        <button id="touch-fire" class="touch-btn" type="button">开火</button>
+        <button id="touch-reload" class="touch-btn" type="button">换弹</button>
+        <button id="touch-ads" class="touch-btn" type="button">机瞄</button>
+        <button id="touch-switch" class="touch-btn" type="button" aria-label="切换武器">换枪</button>
+        <button id="touch-torch" class="touch-btn" type="button" aria-label="手电筒开关">手电</button>
+        <button id="touch-sprint" class="touch-btn" type="button" aria-label="冲刺开关">冲刺</button>
+      </div>
+    </div>
+
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

@@ -9,7 +9,7 @@
  *    material and the light shaft pass
  */
 
-import { HalfFloatType, RedFormat, Vector2 } from 'three';
+import { HalfFloatType, RedFormat, Vector2, Vector3 } from 'three';
 import type { Renderer } from 'three/webgpu';
 import { Storage3DTexture, StorageTexture } from 'three/webgpu';
 import {
@@ -44,7 +44,14 @@ import { SUN_E } from './Atmosphere';
 
 const BASE_RES = 96;
 const DETAIL_RES = 32;
-const SHADOW_RES = 768;
+/**
+ * Cloud-shadow transmittance map resolution. 768² × 20-step march was 6.6 ms —
+ * the single biggest spike in the frame budget, and it fired every 2–2.5 s as
+ * the sun drifted. 384² costs ~1.7 ms (a quarter of the pixels) and is still
+ * 108 m per texel: cloud shadows are kilometre-scale blobs, the map is sampled
+ * bilinearly, and nothing reads it at a finer scale than that.
+ */
+const SHADOW_RES = 384;
 const WEATHER_RES = 512;
 /** weather field world span (m) — tiles beyond this, far past the playable area */
 const WEATHER_WORLD = 26000;
@@ -75,6 +82,9 @@ export class Clouds {
    */
   private readonly uTime = uniform(0);
   private readonly uDriftBase = uniform(new Vector2());
+  /** night light: the moon's direction (unit) and its illuminated fraction */
+  private readonly uMoonDir = uniform(new Vector3(0, -1, 0));
+  private readonly uMoonIllum = uniform(0);
   private timeAcc = 0;
   private lastBakeT = -1e9;
   private readonly DRIFT_V = 22; // m/s at the cloud layer
@@ -207,6 +217,18 @@ export class Clouds {
     if (this.shadowKernel) await renderer.computeAsync(this.shadowKernel);
   }
 
+  /**
+   * Night light rig. The cloud layer is lit by the SUN whenever it is up; once
+   * it sets, the moon becomes the key light — including the self-shadow march,
+   * so the lit limb of a cloud actually faces the moon. `illum` is the moon's
+   * illuminated fraction, which is what makes a new-moon night cloudless-black
+   * instead of a faintly glowing slab.
+   */
+  setMoon(dir: Vector3, illum: number): void {
+    (this.uMoonDir.value as Vector3).copy(dir).normalize();
+    this.uMoonIllum.value = illum;
+  }
+
   /** per-frame: advance the weather clock; re-bake the drifted shadow ~2.5 s */
   tick(renderer: Renderer, dt: number): void {
     this.timeAcc += dt;
@@ -305,15 +327,57 @@ export class Clouds {
     // dual-lobe HG
     const g1 = 0.62;
     const g2 = -0.18;
-    const hg = (g: number): NF => {
+    const hgAt = (cosT: NF, g: number): NF => {
       const gg = g * g;
       return float((1 - gg) / (4 * Math.PI)).div(
-        pow(float(1 + gg).sub(nu.mul(2 * g)), 1.5),
+        pow(float(1 + gg).sub(clamp(cosT, -1, 1).mul(2 * g)), 1.5),
       );
     };
     // isotropic floor ≈ multiple scattering (clouds are never phase-black)
-    const phase = hg(g1).mul(0.75).add(hg(g2).mul(0.25)).add(0.14);
-    const sunT = this.atmosphere.sampleTransmittance(float(6360.35), clamp(sunDir.y, -1, 1));
+    const phase = hgAt(nu, g1).mul(0.75).add(hgAt(nu, g2).mul(0.25)).add(0.14);
+    // ground-level sun colour arriving at the LAYER's altitude, not at sea
+    // level: the slab floats ~1.5 km up, so it keeps catching direct light
+    // until the sun is ~1.2° below the true horizon (earth curvature), then
+    // falls into the planet's shadow.
+    //
+    // The clamp to [0,1] matters as much as the fade: the old code clamped mu
+    // into [-1,1] and sampled the transmittance LUT anyway. A below-horizon sun
+    // lands in that LUT's GRAZING column — the longest path, i.e. the reddest
+    // value it holds (deep red, small but non-zero) — and × SUN_E*3.4 it painted
+    // every night cloud the colour of lava.
+    const cloudSunVis = smoothstep(-0.030, 0.004, sunDir.y);
+    const beamRaw = this.atmosphere.sampleTransmittance(float(6360.35), clamp(sunDir.y, 0, 1));
+    // Hue guard for the last few degrees of daylight: the extinction LUT at
+    // grazing mu is essentially ONE channel (R ≈ 1e-3, G ≈ 1e-5, B ≈ 1e-7), so
+    // ×SUN_E*3.4 the sunset clouds came out neon red. Real low-sun beams are
+    // warm but not single-channel — multiple scattering and aerosols refill G/B.
+    // Keep the red channel, pull the others up as the sun drops.
+    const lowSun = float(1).sub(smoothstep(0.0, 0.16, sunDir.y));
+    const ember = vec3(beamRaw.x.mul(0.46), beamRaw.x.mul(0.22), beamRaw.x.mul(0.10));
+    const sunT = mix(beamRaw, ember, lowSun.mul(0.85)).mul(cloudSunVis);
+
+    // Night key light: the moon. Same treatment as the sun (transmittance at
+    // the layer altitude, phase, illumination fraction) but a small fraction of
+    // the budget, and biased blue because that is how a dark-adapted eye reads
+    // it. 0.055·SUN_E was tuned against the OLD night exposure and, once the
+    // meter stopped metering a black frame up to grey, turned every moonlit
+    // deck into daytime cumulus — a white cloud next to a white disc is most of
+    // why the night read as "the sun is still up".
+    const moonDir = this.uMoonDir as unknown as NV3;
+    const moonVis = smoothstep(-0.015, 0.03, moonDir.y);
+    const moonT = this.atmosphere
+      .sampleTransmittance(float(6360.35), clamp(moonDir.y, 0, 1))
+      .mul(moonVis)
+      .mul(this.uMoonIllum as unknown as NF)
+      .mul(0.86);
+    const phaseM = hgAt(dir.dot(moonDir), g1)
+      .mul(0.75)
+      .add(hgAt(dir.dot(moonDir), g2).mul(0.25))
+      .add(0.14);
+    const moonBeam = moonT.mul(phaseM).mul(SUN_E * 0.016).mul(vec3(0.58, 0.71, 1.0));
+    // airglow: the night sky itself is never 0 (≈22 mag/arcsec²), so clouds
+    // keep a barely-there silhouette instead of a hole in a black frame
+    const airglow = vec3(0.32, 0.42, 0.7).mul(SUN_E * 0.0009);
 
     If(valid, () => {
       Loop(STEPS, ({ i: si }: { readonly i: NI }) => {
@@ -335,11 +399,14 @@ export class Clouds {
             0,
             1,
           );
-          // source radiance: sun (phase-weighted, self-occluded) + sky ambient
+          // source radiance: sun (phase-weighted, self-occluded) + night moon
+          // fill + sky ambient
           const S = sunT
             .mul(sunVis)
             .mul(phase)
             .mul(SUN_E * 3.4)
+            .add(moonBeam.mul(sunVis))
+            .add(airglow)
             .add(ambient.mul(hn.mul(0.55).add(0.45)).mul(0.38))
             .mul(powder.mul(0.75).add(0.25));
           const stepT = exp(dens.mul(seg).mul(-0.052));

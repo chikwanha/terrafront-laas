@@ -1,0 +1,927 @@
+/**
+ * Projectile visuals: a round in flight, plus the spark where it stops.
+ *
+ * The server never streams bullet positions. Each launch event carries origin,
+ * direction and speed, and every client integrates the same arc locally through
+ * `stepBallistics` (gravity + air drag, shared with the server) — one small
+ * message per shot instead of a 30 Hz array of positions, and the round a player
+ * sees is the round the server resolved.
+ *
+ * SHAPE. The streak is not a tube. It is a camera-facing card turned onto the
+ * round's own axis (a cylindrical billboard), shaded like a burning compound:
+ * a white-hot filament on the axis, a saturated orange body, a tail that tapers
+ * to a point and cools out. That is the standard construction for tracers and
+ * sparks (see "fxSpark": a card turned onto the motion, width following
+ * 1 − along², white core added on the axis, colour at the rim). Drawing a box
+ * instead gives a constant-section rod with hard edges — at 8.5 cm wide and
+ * 78 m long that reads as a stick, not a bullet.
+ *
+ * The streak still spans the segment the round covered since the previous
+ * frame, plus a short tail, so consecutive frames join end to end and the path
+ * reads as one continuous line even though the mesh jumps 10–15 m per frame at
+ * 780 m/s.
+ *
+ * Everything is pooled: a full-auto exchange with eight players is a few dozen
+ * rounds per second.
+ */
+import {
+  AdditiveBlending,
+  DoubleSide,
+  Group,
+  Matrix4,
+  Mesh,
+  MeshBasicNodeMaterial,
+  MeshStandardNodeMaterial,
+  PerspectiveCamera,
+  PlaneGeometry,
+  PointLight,
+  Texture,
+  TextureLoader,
+  Vector3,
+} from 'three/webgpu';
+import { abs, cameraViewMatrix, clamp, float, length, max, mix, pow, sin, time, texture, uniform, uv, vec3, vec4 } from 'three/tsl';
+import { BULLET_FLIGHT, DRAG_K, castSegment, stepBallistics } from '../shared/combat.js';
+import { registerLight } from './lightRegistry.js';
+
+/** Rounds in flight at once. With a 5 s flight, 8 players at ~6 rps can have
+ *  ~250 rounds alive — match the server's MAX_ROUNDS so a long sky shot is not
+ *  recycled out from under the player mid-flight. */
+const MAX_FLIGHTS = 256;
+const MAX_SPARKS = 24;
+
+/** Glow diameter of the streak, metres. A 7.62 mm round is 7.8 mm across; what
+ *  the eye actually sees is the burning compound, a hair wider than the bullet.
+ *  45 mm stays legible at 100 m and is 2x thinner than the rod this used to
+ *  draw. The old 85 mm read as a pipe because it was also unshaded. */
+const STREAK_WIDTH = 0.045;
+/** How much of the recent path a tracer keeps, seconds. One frame alone is
+ *  ~13 m at 780 m/s, which projects to a few pixels past 60 m; keeping a short
+ *  tail makes the round read as a streak even against a bright sky. 50 ms is
+ *  ~39 m of arc — long enough to read, short enough to look like a round rather
+ *  than a laser bolt. */
+const TRAIL_SECONDS = 0.05;
+/** Diameter of the glowing point on the nose, metres. This is the burning tip;
+ *  it is what a round flying straight at the camera collapses to. */
+const HEAD_DIAM = 0.05;
+/** Minimum on-screen size, in CSS pixels. A round 500 m out is sub-pixel at
+ *  these diameters; without a floor it vanishes into the sky before it lands. */
+const MIN_HEAD_PX = 2.2;
+const MIN_STREAK_PX = 1.6;
+/** Seconds a spark stays visible. */
+const SPARK_LIFE = 0.17;
+
+/** Seconds a ground dust cloud lives. A real dirt plume billows for the better
+ *  part of a second — far longer than the ember flash — which is exactly why
+ *  it carries the "bullet hit dirt" read. */
+const DUST_LIFE = 0.75;
+/** Dust clouds in flight at once. Rounds land at most a few times per second
+ *  even in a full exchange; 16 covers a burst walked across a hillside. */
+const MAX_DUST = 16;
+
+/** Candela. A real 7.62 tracer is a few cd and lights up essentially nothing —
+ *  this is deliberately far above reality so a round crossing close by visibly
+ *  warms the grass and the player's kit.
+ *
+ *  ONE lamp, not one per round. Every standard-lit material in the scene pays a
+ *  per-pixel iteration per point light, and the meadow is hundreds of thousands
+ *  of blades; a dozen lamps would cost more than the sky. One lamp on the nearest
+ *  round reads as "that one lit the ground" — at 780 m/s the eye never resolves
+ *  two rounds' pools separately anyway. */
+const LIGHT_CANDELA = 80;
+/** Cutoff radius, metres. Fog, grass and terrain all wash out a wider pool. */
+const LIGHT_RADIUS = 50;
+/** Ignition point and fade span, metres of flight. A tracer compound does not
+ *  burn the instant it clears the brake — the flare develops over the first
+ *  tens of metres, and visually a lamp popping on at the shooter's own feet
+ *  reads as a light switch, not a bullet. The pool ramps in from 30 m (about
+ *  40 ms of flight) and reaches full strength by 50 m. */
+const LIGHT_IGNITE_DIST = 30;
+const LIGHT_IGNITE_FADE = 20;
+/** Warm compound colour — matched to BODY, not to the white core: the light
+ *  comes from the whole flame, and the flame is mostly orange. */
+const LIGHT_COLOR = 0xffb877;
+
+/** Compound colour: the saturated orange of burning magnesium/salt, seen
+ *  through the outer shell of the flame. Deliberately not white — at dusk a
+ *  white line is just a line, an orange one is a tracer. */
+const BODY_RGB: [number, number, number] = [1.0, 0.45, 0.12];
+/** Filament colour: ~2050 K, yellow-white, the part of the flame that is
+ *  optically thick. Deliberately NOT neutral white: against a daylight sky a
+ *  white-hot line has no hue advantage at all, only a brightness one, and the
+ *  sky already carries 2-4x the blue. Keeping the core warm is what survives
+ *  being added on top of blue. */
+const CORE_RGB: [number, number, number] = [1.0, 0.46, 0.17];
+/** HDR gains. The scene tone-maps through AgX, so a legally-bright line
+ *  disappears against a bright sky; these push the body and core into the
+ *  range where bloom picks them up.
+ *
+ *  Why the core is this high: the composite finishes a geometry pixel as
+ *  `round * T + sky` (transmittance times the round, plus the sky that was
+ *  behind it — the aerial term is built so the sky is restored exactly, see
+ *  aerialPerspective). At 1500 m T is about 0.5, so a round reads as
+ *  `0.5 * core + sky`. With a 2:3:6 sky the blue channel arrives with a
+ *  +4 unit head start, and the old 11-unit core only cleared it by 6 in red —
+ *  which is why a round fired at open sky came out blue while the same round
+ *  against dark ground or at night stayed yellow. The core has to beat the
+ *  sky's own chroma, not merely be warm. */
+const BODY_GAIN = 3.4;
+const CORE_GAIN = 20.0;
+
+const Z_AXIS = new Vector3(0, 0, 1);
+/** Scratch point for advancing the trailing bead through the shared integrator
+ *  (its fields live flat on Flight, so we copy in/out instead of per-frame GC). */
+const tailPoint = { x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, drag: DRAG_K };
+
+/** A body the round can hit, as the client currently believes it. */
+export interface FlightTarget {
+  id: number;
+  x: number;
+  y: number;
+  z: number;
+  dead: boolean;
+}
+
+interface Flight {
+  streak: Mesh;
+  /** Glowing bead riding the round, so a sky shot reads as a moving point even
+   *  when its short streak goes edge-on to the camera. */
+  head: Mesh;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  /** Cartridge drag, 1/m; the shared ballistics step reads it per round. */
+  drag: number;
+  life: number;
+  /** Seconds aloft; the tail is refreshed off this clock. */
+  age: number;
+  tailX: number;
+  tailY: number;
+  tailZ: number;
+  tailVx: number;
+  tailVy: number;
+  tailVz: number;
+  /** Per-round girth jitter. The compound does not burn at a uniform rate, so
+   *  no two rounds in a burst are exactly the same width. */
+  girth: number;
+  /** Metres flown; gates the lamp's ignition ramp (see LIGHT_IGNITE_DIST). */
+  dist: number;
+  /** Server round id, or 0 for the local player's own prediction. */
+  id: number;
+}
+
+interface Spark {
+  mesh: Mesh;
+  life: number;
+  span: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  /** P211: the ember's true position. The mesh rides in front of it (toward
+   *  the camera) by half its size so the depth test never slices it into the
+   *  surface it was born on — see update(). */
+  bx: number;
+  by: number;
+  bz: number;
+}
+
+/** One uniform node handle (returned by three/tsl `uniform()`). */
+type Uni = ReturnType<typeof uniform>;
+
+interface Dust {
+  mesh: Mesh;
+  lifeU: Uni;
+  tintU: Uni;
+  life: number;
+  maxLife: number;
+  size: number;
+  /** Cumulative in-plane rotation, radians — the billow slowly corkscrews. */
+  rot: number;
+  spin: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  /** P211: the plume's true origin. The billboard floats toward the camera by
+   *  half its current size so it never intersects its birth surface (P163's
+   *  slicing bug) yet stays honest against real occluders — see update(). */
+  bx: number;
+  by: number;
+  bz: number;
+}
+
+/**
+ * CC0 smoke sprites (Kenney's Smoke Particles pack, OGA, CC0-1.0), shipped in
+ * `public/tex/dust/`. The black-smoke frames are used purely as an ALPHA
+ * DENSITY MASK: their RGB is near-black and would stain the scene, so only
+ * `texture.a` reaches the shader; colour comes from `tintU` (dry meadow soil).
+ *
+ * Why sprites and not the old procedural noise: (1) the alpha is a hand-
+ * authored billow silhouette — no TSL `mx_noise_float` to compile at runtime
+ * (build only bundles; a shader error would silently kill the whole effect);
+ * (2) six different billow silhouettes mean no two impacts look stamped.
+ * Motion/expiry is still JS-driven (scale, drift, spin, fade) so the puff
+ * actually evolves on screen instead of being a static decal.
+ */
+const DUST_FRAMES = 6;
+const dustTextures: Texture[] = [];
+
+/** Loaded once on first use (constructor), never blocking the render loop. */
+function loadDustTextures() {
+  if (dustTextures.length) return;
+  const loader = new TextureLoader();
+  for (let i = 0; i < DUST_FRAMES; i++) {
+    const t = loader.load(`/tex/dust/dust_${String(i * 3).padStart(2, '0')}.png`);
+    t.flipY = true;
+    dustTextures.push(t);
+  }
+}
+
+/**
+ * Ground dust material. A real diffuse surface, NOT an emissive card: the
+ * previous MeshBasic + hand-rolled `brightU` curve faked daylight with a
+ * number, so a cloud in a hill's shadow glowed just as much as one in direct
+ * sun and at night it stayed an obvious bright smudge. A Standard material
+ * puts the plume in the actual lighting pipeline — CSM shadows, hemisphere /
+ * IBL skylight, the moon, and the tracer/muzzle point lights all apply. The
+ * billboard's normal faces the camera, so a cloud turns dark as the viewer
+ * orbits into shade and picks up a warm edge when a round lights it.
+ *
+ * Every impact still gets its OWN material instance (per-puff life/tint
+ * uniforms); the graph is identical across them so the pipeline compiles once
+ * and the pool costs nothing but uniform writes.
+ */
+function makeDustMaterial(tex: Texture): {
+  mat: MeshStandardNodeMaterial; lifeU: Uni; tintU: Uni;
+} {
+  const mat = new MeshStandardNodeMaterial({
+    // P211: depth test is ON again. P163 turned it off because the billboard
+    // sat centred ON the impact point, so half of the card was inside the
+    // trunk/rock and got sliced away. That also made every plume paint itself
+    // OVER any tree between the camera and the impact — glaring now that tree
+    // impacts are common (P210 testing). The real fix lives in update(): the
+    // card floats toward the camera by half its current size, so none of it
+    // reaches behind the birth point — the depth test passes against the
+    // surface it was born on, while a genuine occluder (trunk, ridge) between
+    // camera and impact still hides it.
+    transparent: true, depthWrite: false, side: DoubleSide,
+    roughness: 1, metalness: 0,
+  });
+  // Fixed WORLD-UP shading normal, in view space. The card's own normal faces
+  // the camera, so a side-on sun gives N·L ≈ 0 and the whole puff reads black —
+  // the exact "dust turned black" regression. A dust plume is a horizontally
+  // spreading volume: lighting it like a patch of ground (normal = up) keeps
+  // the familiar soil tint at noon, dims as the sun drops and still receives
+  // the CSM shadow, the sky IBL and the tracer/muzzle lamps.
+  // r184 has no Node.transformNormalByViewMatrix(); transform the homogeneous
+  // world-up vector explicitly with the view matrix instead.
+  mat.normalNode = cameraViewMatrix.mul(vec4(0, 1, 0, 0)).xyz.normalize();
+  const lifeU = uniform(1);
+  const tintU = uniform(vec3(0.6, 0.54, 0.42));
+
+  const mask = texture(tex).sample(uv()).a;
+  // Fade the density (not just the colour) so the puff dissipates instead of
+  // shrinking to a hard-edged disc. Aggressive at the tail: life^1.6.
+  mat.colorNode = tintU;
+  mat.opacityNode = mask.mul(pow(lifeU, float(1.6)));
+  return { mat, lifeU, tintU };
+}
+
+/**
+ * Tracer material. Two profiles share one shader body:
+ *  - `streak` reads uv.y as the run along the round and uv.x as the width;
+ *    the half-width available at that station is `along * (2 - along)`, so the
+ *    card is full width at the nose and comes to a point at the tail. A hot
+ *    filament (`pow(radial, 9)`) sits on the axis, the body colour fills the
+ *    rest.
+ *  - `dot` is the same radial shading on a round card, used for the nose bead
+ *    and for impact sparks.
+ *
+ * Both write NO depth. The composite recovers their glow on sky pixels by
+ * subtracting the placeholder background from the scene colour (see `bgExcess`
+ * in atmosphere.ts), so the sky and cloud composite keeps running behind the
+ * glow instead of being punched out by a depth write. That depth write was the
+ * "blue outline" bug: the quad's invisible fringe claimed geometry pixels whose
+ * scene colour held only the placeholder, so those pixels fell into the ground
+ * branch and read half-lit blue-grey — a dark rim around the bright core, and
+ * a line-shaped hole in the cloud deck. Terrain occlusion still works because
+ * the depth TEST against terrain happens regardless of depth WRITE. Additive,
+ * because two rounds crossing must add rather than occlude each other, and
+ * because that is what fire does.
+ */
+function makeTracerMaterial(profile: 'streak' | 'dot'): MeshBasicNodeMaterial {
+  const mat = new MeshBasicNodeMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: AdditiveBlending,
+    // The card is re-oriented every frame; never let a back-face cull blink it.
+    side: DoubleSide,
+  });
+
+  const p = uv();
+  const along = p.y;
+  let radial;
+  let axial;
+
+  if (profile === 'streak') {
+    const across = p.x.mul(2).sub(1);
+    // Nose-heavy spindle: 1 at the nose, 0 at the tail. This is the shape that
+    // separates a tracer from a stick — the old box had a constant section.
+    const taper = along.mul(float(2).sub(along));
+    radial = clamp(float(1).sub(abs(across).div(max(taper, float(1e-3)))), 0, 1);
+    // Cools along its length: the tail is leftover afterglow, not a second head.
+    axial = pow(along, float(1.25)).mul(0.94).add(0.06);
+  } else {
+    radial = clamp(float(1).sub(length(p.sub(0.5).mul(2))), 0, 1);
+    axial = float(1);
+  }
+
+  // Narrow filament, wide body: `pow(radial, 2.5)` keeps the hot core inside
+  // roughly the middle 40 % of the card, which at 1-2 px on screen is the whole
+  // visible line. A tighter exponent (9) left only the body colour on screen at
+  // range, and a 2.7-gain body loses to the sky's blue — the line read as blue
+  // even with a white-hot pixel at its centre.
+  const core = pow(radial, float(profile === 'streak' ? 2.5 : 3));
+  const halo = pow(radial, float(2));
+  // Unsteady combustion: a few percent, at ~3.5 Hz, phase-shifted across the
+  // card so the shimmer travels instead of pulsing as one block.
+  const flicker = sin(time.mul(23).add(p.x.add(p.y).mul(17))).mul(0.045).add(0.955);
+
+  mat.colorNode = mix(
+    vec3(BODY_RGB[0], BODY_RGB[1], BODY_RGB[2]).mul(BODY_GAIN),
+    vec3(CORE_RGB[0], CORE_RGB[1], CORE_RGB[2]).mul(CORE_GAIN),
+    core,
+  );
+  mat.opacityNode = halo.mul(axial).mul(flicker);
+  return mat;
+}
+
+const streakMat = makeTracerMaterial('streak');
+const dotMat = makeTracerMaterial('dot');
+/** P211: the impact-spark pool shares the depth-tested dot material. P163 had
+ *  a depthTest=false clone because an ember is born ON a surface and
+ *  immediately inside it; like the dust plume, sparks now float toward the
+ *  camera in update() instead, so the depth test can stay honest — an ember
+ *  that drifts behind a trunk disappears behind it, as it should. */
+const sparkMat = dotMat;
+
+/** Camera-facing push (metres) that keeps a billboard clear of the surface it
+ *  was born on: half the card plus a safety epsilon. See update(). */
+const CARD_PUSH_EPS = 0.05;
+
+/** Unit card. Canvas-facing orientation is set per instance each frame. */
+const quadGeo = new PlaneGeometry(1, 1);
+
+/** Local result object: `shotOut` is shared with main.ts and must not be
+ *  clobbered from inside the render loop. */
+const hitOut = { dist: 0, target: 0, head: false, kind: 0, x: 0, y: 0, z: 0, hx: 0, hy: 0, hz: 0, nx: 0, ny: 0, nz: 0 };
+
+export class Tracers {
+  readonly group = new Group();
+  private camera: PerspectiveCamera | null = null;
+
+  /** Multiplier on the round's lamp. 0 disables it entirely (the light is then
+   *  left in the graph at zero intensity, which costs a loop iteration but never
+   *  a shader recompile — see the note on LIGHT_CANDELA). Overridable from the
+   *  URL with `?tracerlight=0..3` so the effect can be A/B'd without a rebuild. */
+  lightGain = 1;
+  /** Ambient drowning, 1 = full night, 0.12 = midday. main.ts drives this from
+   *  the sun elevation every frame on the same curve it always used, remapped
+   *  onto a 0.12 floor: fire is never switched OFF by the sun, only drowned —
+   *  a real flash pool exists at noon too, the bright ground just hides it.
+   *  The lamp's intensity scales with this squared: night full strength, dusk
+   *  halfway, midday a faint pool the daylight makes near-invisible. */
+  darkness = 0;
+
+  private readonly light: PointLight;
+  private readonly flights: Flight[] = [];
+  private readonly sparks: Spark[] = [];
+  private readonly dust: Dust[] = [];
+  private readonly freeStreaks: Mesh[] = [];
+  private readonly freeHeads: Mesh[] = [];
+  private readonly freeSparks: Mesh[] = [];
+  private readonly freeDust: Dust[] = [];
+
+  private readonly dir = new Vector3();
+  private readonly mid = new Vector3();
+  private readonly toCam = new Vector3();
+  private readonly nrm = new Vector3();
+  private readonly axis = new Vector3();
+  private readonly right = new Vector3();
+  private readonly basis = new Matrix4();
+
+  constructor() {
+    // `?tracerlight=0` is the quickest way to see how much of the scene lighting
+    // on a passing round comes from this lamp and how much from bloom.
+    const q = new URLSearchParams(location.search).get('tracerlight');
+    if (q !== null) {
+      const v = Number.parseFloat(q);
+      if (Number.isFinite(v)) this.lightGain = Math.max(0, Math.min(3, v));
+    }
+    // Created at zero intensity and kept there between shots. Adding or removing
+    // a light changes the light count, which forces every standard material in
+    // the scene to rebuild its pipeline — a visible hitch mid-firefight. A lamp
+    // parked at 0 is free by comparison.
+    this.light = new PointLight(LIGHT_COLOR, 0, LIGHT_RADIUS, 2);
+    this.light.castShadow = false;
+    this.group.add(this.light);
+    // P208: soldiers shade from the light registry — the tracer lamp must be
+    // in it or tracer rounds stop lighting avatars.
+    registerLight(this.light);
+    for (let i = 0; i < MAX_FLIGHTS; i++) {
+      const streak = new Mesh(quadGeo, streakMat);
+      streak.visible = false;
+      streak.frustumCulled = false;
+      this.group.add(streak);
+      this.freeStreaks.push(streak);
+      const head = new Mesh(quadGeo, dotMat);
+      head.visible = false;
+      head.frustumCulled = false;
+      this.group.add(head);
+      this.freeHeads.push(head);
+    }
+    for (let i = 0; i < MAX_SPARKS; i++) {
+      const m = new Mesh(quadGeo, sparkMat);
+      m.visible = false;
+      m.frustumCulled = false;
+      m.renderOrder = 7; // after opaque geometry; depth-tested since P211
+      this.group.add(m);
+      this.freeSparks.push(m);
+    }
+    loadDustTextures();
+    // Each dust card carries its own material instance (per-impact life/tint
+    // uniforms). Six cards get one of the six CC0 sprites each; the rest wrap.
+    // Same node graph shape, so the pipeline compiles once, not 16 times.
+    for (let i = 0; i < MAX_DUST; i++) {
+      const fx = makeDustMaterial(dustTextures[i % DUST_FRAMES]);
+      const m = new Mesh(quadGeo, fx.mat);
+      m.visible = false;
+      m.frustumCulled = false;
+      m.receiveShadow = true;
+      m.renderOrder = 6; // after opaque geometry; depth-tested since P211
+      this.group.add(m);
+      this.freeDust.push({ mesh: m, lifeU: fx.lifeU, tintU: fx.tintU, life: 0, maxLife: DUST_LIFE, size: 1, rot: 0, spin: 0, vx: 0, vy: 0, vz: 0, bx: 0, by: 0, bz: 0 });
+    }
+  }
+
+  /**
+   * Launch a visual round. `dir` must be unit length; `id` is the server's round
+   * id so a later `impact` can stop this streak exactly where the authority did.
+   * `isTracer` follows the server's magazine layout (every 5th round plus the
+   * last three) — ballistically non-tracer rounds are identical, they simply
+   * don't glow, so nothing is drawn for them and their impact puff comes from
+   * the server's impact message instead of the local prediction.
+   */
+  launch(from: Vector3, dir: Vector3, speed: number, id = 0, isTracer = true, drag = DRAG_K) {
+    if (!isTracer) return;
+    const streak = this.freeStreaks.pop() ?? this.recycleOldestFlight();
+    if (!streak) return;
+    const head = this.freeHeads.pop() ?? this.recycleOldestHead();
+    if (!head) {
+      streak.visible = false;
+      this.freeStreaks.push(streak);
+      return;
+    }
+    streak.visible = true;
+    streak.position.copy(from);
+    this.quatFromAxis(dir, streak);
+    streak.scale.set(STREAK_WIDTH, 0.01, 1);
+    head.visible = true;
+    head.position.copy(from);
+    if (this.camera) head.quaternion.copy(this.camera.quaternion);
+    head.scale.set(HEAD_DIAM, HEAD_DIAM, 1);
+    this.flights.push({
+      streak,
+      head,
+      x: from.x,
+      y: from.y,
+      z: from.z,
+      vx: dir.x * speed,
+      vy: dir.y * speed,
+      vz: dir.z * speed,
+      drag,
+      life: BULLET_FLIGHT,
+      age: 0,
+      tailX: from.x,
+      tailY: from.y,
+      tailZ: from.z,
+      tailVx: dir.x * speed,
+      tailVy: dir.y * speed,
+      tailVz: dir.z * speed,
+      girth: 0.86 + Math.random() * 0.28,
+      dist: 0,
+      id,
+    });
+  }
+
+  /** Camera needed for the minimum-pixel-size floor and for billboarding.
+   *  Called once from main. */
+  setCamera(camera: PerspectiveCamera) {
+    this.camera = camera;
+  }
+
+  /** Where a round stopped, as reported by the authority. */
+  impact(pos: Vector3, body: boolean, id: number) {
+    if (id !== 0) {
+      for (let i = this.flights.length - 1; i >= 0; i--) {
+        if (this.flights[i].id !== id) continue;
+        this.releaseFlight(i);
+        break;
+      }
+    }
+    this.puff(pos, body);
+  }
+
+  /**
+   * Advance every round and draw where it went this frame.
+   *
+   * `targets` are the bodies the client currently believes in. Hitting them
+   * locally is a prediction: the damage is still decided server-side, but a
+   * round that visibly passes through an enemy and stops at the hill behind him
+   * looks broken, so the streak stops on the body it entered.
+   */
+  update(dt: number, targets: readonly FlightTarget[]) {
+    // Pixels per metre at unit distance; every size floor divides by distance.
+    const ppm = this.pxScale;
+    for (let i = this.flights.length - 1; i >= 0; i--) {
+      const f = this.flights[i];
+      const px = f.x;
+      const py = f.y;
+      const pz = f.z;
+
+      // Same shared ballistics step the server runs in `stepRound`: gravity
+      // plus quadratic air drag, integrated with a frame-rate-robust split so
+      // the visual arc does not drift off the authoritative impact point.
+      stepBallistics(f, dt);
+      f.dist += Math.hypot(f.x - px, f.y - py, f.z - pz);
+
+      const hit = castSegment(px, py, pz, f.x, f.y, f.z, targets, hitOut, 0, 2);
+      let ex = f.x;
+      let ey = f.y;
+      let ez = f.z;
+      if (hit >= 0) {
+        ex = hitOut.x;
+        ey = hitOut.y;
+        ez = hitOut.z;
+        // Local prediction STOPS the streak at the hit point, but the impact
+        // FX come only from the server's authoritative `impact` message. Local
+        // rounds are launched with id 0 while server ids start at 1, so a
+        // local puff here cannot be de-duplicated against the server's later
+        // one — and two clouds/sparks per hit looked wrong. One RTT of delay
+        // on a 0.75 s dust cloud is invisible; duplicate puffs are not.
+        f.life = 0;
+      }
+
+      // Advance the tail along the same arc, starting TRAIL_SECONDS behind the
+      // bead. Keeping a short tail instead of just this frame's 13 m segment is
+      // what makes an upward shot read as a line rather than a blinking dot.
+      f.age += dt;
+      if (f.age > TRAIL_SECONDS) {
+        // The tail must ride the same drag arc as the bead or the streak
+        // detaches from the round at long range.
+        tailPoint.x = f.tailX;
+        tailPoint.y = f.tailY;
+        tailPoint.z = f.tailZ;
+        tailPoint.vx = f.tailVx;
+        tailPoint.vy = f.tailVy;
+        tailPoint.vz = f.tailVz;
+        tailPoint.drag = f.drag;
+        stepBallistics(tailPoint, dt);
+        f.tailX = tailPoint.x;
+        f.tailY = tailPoint.y;
+        f.tailZ = tailPoint.z;
+        f.tailVx = tailPoint.vx;
+        f.tailVy = tailPoint.vy;
+        f.tailVz = tailPoint.vz;
+      }
+      this.drawStreak(f, f.tailX, f.tailY, f.tailZ, ex, ey, ez, ppm);
+      f.head.position.set(ex, ey, ez);
+      this.billboard(f.head);
+      // Perspective shrinks a fixed-diameter bead to nothing past ~200 m. Grow
+      // it to keep a minimum pixel footprint; it stays honest up close.
+      if (this.camera) {
+        const dist = f.head.position.distanceTo(this.camera.position);
+        const size = Math.max(HEAD_DIAM * f.girth, (MIN_HEAD_PX * dist) / ppm);
+        f.head.scale.set(size, size, 1);
+      }
+
+      f.life -= dt;
+      if (f.life <= 0) this.releaseFlight(i);
+    }
+
+    // After the flight loop: it splices dead rounds, and the lamp wants the
+    // positions that actually survived this frame.
+    this.updateLight();
+
+    for (let i = this.sparks.length - 1; i >= 0; i--) {
+      const s = this.sparks[i];
+      s.life -= dt;
+      if (s.life <= 0) {
+        s.mesh.visible = false;
+        this.freeSparks.push(s.mesh);
+        this.sparks.splice(i, 1);
+        continue;
+      }
+      // Brief outward burst, then collapse: `grow` reaches 1 at 40 % of life and
+      // `fade` takes it back to 0, so the spark blooms and gutters out instead
+      // of inflating steadily until it pops off.
+      const k = 1 - s.life / SPARK_LIFE;
+      const grow = 1 - (1 - Math.min(1, k / 0.4)) * (1 - Math.min(1, k / 0.4));
+      const fade = 1 - k * k;
+      const size = s.span * (0.3 + 0.7 * grow) * fade;
+      s.mesh.scale.set(size, size, 1);
+      s.bx += s.vx * dt;
+      s.by += s.vy * dt;
+      s.bz += s.vz * dt;
+      s.vy -= 3.2 * dt;
+      this.placeCard(s.mesh, s.bx, s.by, s.bz, size * 0.5);
+      this.billboard(s.mesh);
+    }
+
+    // Ground dust: expands while fading, decelerates as it billows. Brightness
+    // is no longer faked here — the Standard material takes it from the real
+    // lights, so a plume in shade is dark and one crossing a tracer's pool
+    // lights up without any per-frame bookkeeping.
+    for (let i = this.dust.length - 1; i >= 0; i--) {
+      const d = this.dust[i];
+      d.life -= dt;
+      if (d.life <= 0) {
+        d.mesh.visible = false;
+        this.freeDust.push(d);
+        this.dust.splice(i, 1);
+        continue;
+      }
+      const k = 1 - d.life / d.maxLife;
+      // Expand fast out of the impact, then keep swelling slower as it cools.
+      const size = d.size * (0.25 + 0.95 * Math.pow(k, 0.65));
+      d.mesh.scale.set(size, size, 1);
+      d.bx += d.vx * dt;
+      d.by += d.vy * dt;
+      d.bz += d.vz * dt;
+      // Drift decays; the residual rise is the hot-gas buoyancy of the flash.
+      d.vx *= Math.exp(-dt * 2.2);
+      d.vz *= Math.exp(-dt * 2.2);
+      d.vy += (0.15 - d.vy) * dt * 1.6;
+      d.rot += d.spin * dt;
+      this.placeCard(d.mesh, d.bx, d.by, d.bz, size * 0.5);
+      this.billboard(d.mesh);
+      d.mesh.rotateZ(d.rot);
+      // Shader applies its own fade curve; pass the raw fraction here (the
+      // old double-pow made the puff vanish before it had grown).
+      d.lifeU.value = d.life / d.maxLife;
+    }
+  }
+
+  /** Pixels per metre at unit distance, for one screen height. */
+  private get pxScale(): number {
+    const cam = this.camera;
+    return cam ? window.innerHeight / (2 * Math.tan((cam.fov * Math.PI) / 360)) : 1;
+  }
+
+  /**
+   * Move the round's lamp onto the nearest round, fading out past the cutoff.
+   *
+   * Picked every frame rather than claimed at launch: a round that has flown
+   * 500 m should not still own the light while a fresh one crosses the player's
+   * feet. The pool is at most 256, so nearest-first is one pass with a single
+   * compare per round.
+   */
+  private updateLight() {
+    const cam = this.camera;
+    if (!cam || this.lightGain <= 0) {
+      this.light.intensity = 0;
+      return;
+    }
+    const cp = cam.position;
+    let best: Flight | null = null;
+    let bestD2 = LIGHT_RADIUS * LIGHT_RADIUS;
+    for (let i = 0; i < this.flights.length; i++) {
+      const f = this.flights[i];
+      // Rounds short of the ignition point carry no lamp at all: the pool must
+      // not appear at the shooter's own feet (see LIGHT_IGNITE_DIST).
+      if (f.dist < LIGHT_IGNITE_DIST) continue;
+      const dx = f.x - cp.x;
+      const dy = f.y - cp.y;
+      const dz = f.z - cp.z;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        best = f;
+      }
+    }
+    if (!best) {
+      this.light.intensity = 0;
+      return;
+    }
+    this.light.position.set(best.x, best.y, best.z);
+    // Squared taper to zero at the cutoff; linear still steps the meadow
+    // brighter on the frame a round crosses into range. The drowning factor
+    // is squared too: night full strength, dusk halfway, midday the pool is
+    // there but the sun hides it (see `darkness` — it never reaches 0).
+    const t = 1 - Math.sqrt(bestD2) / LIGHT_RADIUS;
+    const gate = this.darkness * this.darkness;
+    // Ignition ramp: squared so the flare "catches" rather than sliding on.
+    const ignite = Math.min(1, (best.dist - LIGHT_IGNITE_DIST) / LIGHT_IGNITE_FADE);
+    this.light.intensity = this.lightGain * LIGHT_CANDELA * t * t * gate * ignite * ignite;
+  }
+
+  private drawStreak(
+    f: Flight,
+    px: number,
+    py: number,
+    pz: number,
+    ex: number,
+    ey: number,
+    ez: number,
+    ppm: number,
+  ) {
+    const dx = ex - px;
+    const dy = ey - py;
+    const dz = ez - pz;
+    const len = Math.hypot(dx, dy, dz);
+    if (len < 1e-3) return;
+    this.dir.set(dx / len, dy / len, dz / len);
+    this.mid.set((px + ex) * 0.5, (py + ey) * 0.5, (pz + ez) * 0.5);
+    f.streak.position.copy(this.mid);
+    // The card's local +Y is the round's axis; its normal is the view direction
+    // with that axis removed. So the quad keeps its true length and turns its
+    // width to the camera — a rod would instead show its flat side as a slab.
+    const view = this.toCamera(this.mid);
+    this.nrm.copy(view).addScaledVector(this.dir, -view.dot(this.dir));
+    if (this.nrm.lengthSq() < 1e-8) {
+      // Dead-on: the card is edge-on and invisible. The nose bead carries it.
+      this.nrm.set(this.dir.z, 0, -this.dir.x);
+      if (this.nrm.lengthSq() < 1e-8) this.nrm.set(1, 0, 0);
+    }
+    this.nrm.normalize();
+    this.right.crossVectors(this.dir, this.nrm);
+    this.basis.makeBasis(this.right, this.dir, this.nrm);
+    f.streak.quaternion.setFromRotationMatrix(this.basis);
+
+    let width = STREAK_WIDTH * f.girth;
+    if (this.camera) {
+      const dist = this.mid.distanceTo(this.camera.position);
+      width = Math.max(width, (MIN_STREAK_PX * dist) / ppm);
+    }
+    f.streak.scale.set(width, len, 1);
+  }
+
+  /** Unit vector from `at` toward the camera (scratch, overwritten on reuse). */
+  private toCamera(at: Vector3): Vector3 {
+    const cam = this.camera;
+    if (!cam) return this.toCam.set(0, 0, 1);
+    this.toCam.subVectors(cam.position, at);
+    const d = this.toCam.length() || 1;
+    return this.toCam.multiplyScalar(1 / d);
+  }
+
+  /** Face a card at the camera (round cards only; orientation is irrelevant
+   *  because the shading is radially symmetric). */
+  private billboard(mesh: Mesh) {
+    if (this.camera) mesh.quaternion.copy(this.camera.quaternion);
+  }
+
+  /** P211: put a billboard at its true position `(bx,by,bz)` but PUSHED toward
+   *  the camera by `half` metres plus a small epsilon. The card is a flat plane
+   *  perpendicular to the view ray, so nothing of it reaches behind the true
+   *  position — the depth test passes against the surface the effect was born
+   *  on (P163's slicing bug, fixed properly), while anything genuinely between
+   *  the camera and the impact (a trunk the camera looks past, a ridge) still
+   *  occludes the card, which depthTest=false could never do. */
+  private placeCard(mesh: Mesh, bx: number, by: number, bz: number, half: number) {
+    const cam = this.camera;
+    if (!cam) {
+      mesh.position.set(bx, by, bz);
+      return;
+    }
+    const push = half + CARD_PUSH_EPS;
+    // Direction camera -> effect, normalized; step BACK toward the camera.
+    const dx = bx - cam.position.x;
+    const dy = by - cam.position.y;
+    const dz = bz - cam.position.z;
+    const len = Math.hypot(dx, dy, dz) || 1;
+    mesh.position.set(bx - (dx / len) * push, by - (dy / len) * push, bz - (dz / len) * push);
+  }
+
+  /** Orient a freshly launched card onto its axis before the first update. */
+  private quatFromAxis(to: Vector3, mesh: Mesh) {
+    this.nrm.copy(to);
+    const n = this.nrm.length() || 1;
+    this.nrm.multiplyScalar(1 / n);
+    this.right.crossVectors(this.nrm, Z_AXIS);
+    if (this.right.lengthSq() < 1e-8) this.right.set(1, 0, 0);
+    this.right.normalize();
+    this.axis.crossVectors(this.right, this.nrm);
+    this.basis.makeBasis(this.right, this.nrm, this.axis);
+    mesh.quaternion.setFromRotationMatrix(this.basis);
+  }
+
+  private puff(pos: Vector3, body: boolean) {
+    // Ground dust is spawned FIRST and unconditionally: the ember spark pool
+    // can be exhausted by a fast burst, and an early return here used to skip
+    // the dust entirely — the exact "no dust at all" symptom.
+    if (!body) this.spawnDust(pos);
+    const spark = this.freeSparks.pop() ?? this.recycleOldestSpark();
+    if (!spark) return;
+    spark.visible = true;
+    const size = body ? 0.34 : 0.2;
+    spark.scale.set(size * 0.3, size * 0.3, 1);
+    this.placeCard(spark, pos.x, pos.y, pos.z, size * 0.15);
+    this.billboard(spark);
+    // A small outward kick: the whole point of an impact is that material flies
+    // off it. Without velocity the puff just sits there and inflates.
+    const a = Math.random() * Math.PI * 2;
+    const e = Math.random() * 0.9;
+    const sp = 1.1 + Math.random() * 1.6;
+    this.sparks.push({
+      mesh: spark,
+      life: SPARK_LIFE,
+      span: size,
+      vx: Math.cos(a) * sp * (1 - e * 0.5),
+      vy: e * sp * 0.7 + 0.4,
+      vz: Math.sin(a) * sp * (1 - e * 0.5),
+      bx: pos.x,
+      by: pos.y,
+      bz: pos.z,
+    });
+  }
+
+  /** Raise a dirt plume at a ground impact. Tint is dry-meadow soil with a
+   *  little per-impact hue jitter so a burst doesn't stamp identical clouds. */
+  private spawnDust(pos: Vector3) {
+    const d = this.freeDust.pop() ?? this.recycleOldestDust();
+    if (!d) return;
+    d.mesh.visible = true;
+    d.maxLife = DUST_LIFE * (0.85 + Math.random() * 0.3);
+    d.life = d.maxLife;
+    d.size = 0.95 + Math.random() * 0.55;
+    d.rot = 0;
+    d.spin = (Math.random() - 0.5) * 1.6;
+    d.bx = pos.x;
+    d.by = pos.y + 0.12;
+    d.bz = pos.z;
+    this.placeCard(d.mesh, d.bx, d.by, d.bz, 0.11 + CARD_PUSH_EPS);
+    // A little outward-and-up drift, then buoyancy takes over: the plume
+    // decelerates as it expands, it does not keep flying like the embers.
+    const a = Math.random() * Math.PI * 2;
+    d.vx = Math.cos(a) * 0.35;
+    d.vz = Math.sin(a) * 0.35;
+    d.vy = 0.55 + Math.random() * 0.3;
+    d.lifeU.value = 1; // a recycled cloud still carries the tail value ~0
+    const j = (Math.random() - 0.5) * 0.12;
+    (d.tintU.value as Vector3).set(0.6 + j, 0.54 + j * 0.8, 0.42 + j * 0.5);
+    d.mesh.scale.set(0.22, 0.22, 1);
+    // CRITICAL: hand the cloud to update(). Without this the sprite sits at
+    // its spawn scale/opacity forever — a static decal instead of a plume.
+    this.dust.push(d);
+  }
+
+  private releaseFlight(index: number) {
+    const item = this.flights[index];
+    item.streak.visible = false;
+    item.head.visible = false;
+    this.freeStreaks.push(item.streak);
+    this.freeHeads.push(item.head);
+    this.flights.splice(index, 1);
+  }
+
+  /** When the pool runs dry mid-burst, steal the oldest instead of skipping. */
+  private recycleOldestFlight(): Mesh | null {
+    if (this.flights.length === 0) return null;
+    const oldest = this.flights.shift();
+    if (!oldest) return null;
+    oldest.streak.visible = false;
+    oldest.head.visible = false;
+    this.freeHeads.push(oldest.head);
+    return oldest.streak;
+  }
+
+  private recycleOldestHead(): Mesh | null {
+    // Every flight owns one head, so this is only reachable if a launch recycled
+    // a streak whose head was already claimed. Recycle the oldest live one.
+    const oldest = this.flights.shift();
+    if (!oldest) return null;
+    oldest.streak.visible = false;
+    this.freeStreaks.push(oldest.streak);
+    oldest.head.visible = false;
+    return oldest.head;
+  }
+
+  private recycleOldestSpark(): Mesh | null {
+    if (this.sparks.length === 0) return null;
+    const oldest = this.sparks.shift();
+    if (!oldest) return null;
+    oldest.mesh.visible = false;
+    return oldest.mesh;
+  }
+
+  /** When the dust pool runs dry mid-burst, steal the oldest cloud. */
+  private recycleOldestDust(): Dust | null {
+    if (this.dust.length === 0) return null;
+    const oldest = this.dust.shift();
+    if (!oldest) return null;
+    oldest.mesh.visible = false;
+    return oldest;
+  }
+}

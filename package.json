@@ -1,24 +1,28 @@
 {
-  "name": "laas",
+  "name": "terrafront-laas",
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "PROJECT LAAS — fully procedural open world in the browser (WebGPU)",
+  "description": "Terrafront gameplay ported onto the LAAS WebGPU world engine",
   "scripts": {
     "dev": "vite --port 5173 --strictPort",
-    "build": "tsc --noEmit && vite build",
+    "build": "vite build",
     "preview": "vite preview --port 5174 --strictPort",
     "typecheck": "tsc --noEmit",
+    "serve": "node src/server/index.mjs",
+    "start": "npm run build && node src/server/index.mjs",
     "shoot": "tsx tools/shoot.ts",
     "compare": "tsx tools/compare.ts",
     "battery": "tsx tools/battery.ts"
   },
   "dependencies": {
-    "three": "0.184.0"
+    "three": "^0.184.0",
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
     "@types/three": "^0.184.1",
+    "@types/ws": "^8.18.2",
     "@webgpu/types": "^0.1.60",
     "playwright": "^1.50.0",
     "sharp": "^0.34.0",

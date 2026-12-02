@@ -1,4 +1,4 @@
-/** LAAS entry point — boot sequence with fail-loud diagnostics. */
+/** Derivative entry point — LAAS world engine + Terrafront authoritative gameplay. */
 
 import { BootUI } from './core/BootUI';
 import { browserGate } from './core/BrowserGate';
@@ -9,31 +9,38 @@ import {
   probeWebGPU,
 } from './core/Diagnostics';
 import { Engine } from './core/Engine';
-import { FlyCamera } from './core/FlyCamera';
 import { initHooks } from './core/Hooks';
 import { parseCamString, parseParams } from './core/Params';
 import { WorldSeed } from './core/Seed';
-import { Hud } from './debug/HUD';
 import { buildGalleryScene } from './debug/GalleryScene';
 import { buildSanityScene } from './debug/SanityScene';
 import { buildShadowTestScene } from './debug/ShadowTestScene';
 import { buildTerrainScene } from './debug/TerrainScene';
 import { buildScene, registerScene, type WorldContext } from './debug/Scenes';
+import { installTerrafrontGame } from './game/TerrafrontGame';
+import { initDebugPanel } from './client/debugPanel';
+import { installHeightmap } from './shared/heightmap.js';
+import { installObstacles, obstaclesInfo } from './shared/obstacles.js';
 
 async function boot(): Promise<void> {
   const hooks = initHooks();
   installGlobalErrorHooks();
-  // environment gate BEFORE any loading: mobile / non-Chromium / missing
-  // WebGPU each get a clear notice instead of a broken boot (?nogate=1 skips)
+  // LAAS keeps its fail-loud WebGPU gate; WebGL2 fallback and mobile are gone
+  // in this derivative by design.
   if (!browserGate()) return;
   const params = parseParams();
+  // The baked heightmap (public/terrain/laas-heightmap.bin) was generated
+  // at preset=low (2048²). Force this preset so the GPU-rendered terrain and
+  // the authoritative lookup use the exact same grid — a high/low mismatch
+  // reintroduces two heightfields and the old submerged-avatar bug.
+  params.preset = 'low';
   const bootUI = new BootUI(hooks);
 
   bootUI.set(0.02, 'probing WebGPU');
   const diag = await probeWebGPU();
   hooks.diag = diag;
   if (!diag.ok) {
-    failLoud('WebGPU unavailable — LAAS has no fallback by design', [
+    failLoud('WebGPU unavailable — this derivative has no fallback', [
       diag.reason ?? 'unknown reason',
       '',
       'Chrome exposes WebGPU here, but no usable GPU adapter came up. Check:',
@@ -44,24 +51,39 @@ async function boot(): Promise<void> {
     return;
   }
   // eslint-disable-next-line no-console
-  console.log('[laas] webgpu ok\n' + describeDiagnostics(diag).join('\n'));
+  console.log('[terrafront-laas] webgpu ok\n' + describeDiagnostics(diag).join('\n'));
 
   bootUI.set(0.08, 'creating renderer');
   const engine = await Engine.create(params, hooks);
 
-  // FlyCamera's update MUST register before any scene system: updateFns run
-  // in registration order, and subsystems copy camera state in their own
-  // updates — the mover has to run first or every copy is one frame stale
-  // during interactive motion (clouds/aerial visibly lagged the camera).
-  const fly = new FlyCamera(engine.camera, engine.renderer.domElement);
-  engine.onUpdate((dt) => fly.update(dt));
+  // Terrafront gameplay must update BEFORE the world systems: they copy camera
+  // state in their own updateFns, and a one-frame-stale boom reads as cloud and
+  // aerial-perspective lag during fast motion.
+  bootUI.set(0.09, 'loading baked heightfield');
+  const hmRes = await fetch('/terrain/laas-heightmap.bin');
+  if (!hmRes.ok) throw new Error(`heightmap fetch failed: ${hmRes.status}`);
+  installHeightmap(await hmRes.arrayBuffer());
+
+  // Trunks/rocks are GPU-scattered (positions never reach the CPU), so the
+  // collision volumes ship as a baked table next to the baked heightfield.
+  // Must be installed before the game module: the holster probe queries
+  // pointObstacle() on its first frame.
+  bootUI.set(0.09, 'loading baked collision table');
+  const obRes = await fetch('/terrain/laas-obstacles.bin');
+  if (!obRes.ok) throw new Error(`obstacles fetch failed: ${obRes.status}`);
+  installObstacles(await obRes.arrayBuffer());
+  // Publish the counts for the F1 panel: a module-level import there would get
+  // its own HMR instance and read an empty table.
+  (window as unknown as { __obstacles?: unknown }).__obstacles = obstaclesInfo();
+
+  bootUI.set(0.09, 'connecting to room');
+  const game = installTerrafrontGame(engine, hooks);
 
   const seed = new WorldSeed(params.seed);
   registerScene('sanity', buildSanityScene);
   registerScene('terrain', buildTerrainScene);
   registerScene('gallery', buildGalleryScene);
   registerScene('shadowtest', buildShadowTestScene);
-  // 'world' becomes the streamed open world once terrain tiles land.
   registerScene('world', buildTerrainScene);
 
   const ctx: WorldContext = {
@@ -73,36 +95,34 @@ async function boot(): Promise<void> {
   };
   await buildScene(params.scene, ctx);
 
-  // terrain probe first — walk mode + fly soft-collision depend on it
-  if (hooks.groundProbe) fly.groundProbe = hooks.groundProbe;
+  // Both sides now read the same baked LAAS heightfield — no render-Y remap.
+
+  // Now that LAAS lights exist, feed them into Terrafront's light registry so
+  // soldier/weapon node materials exclude their own torch correctly.
+  game.bindSceneLights();
+  // Terrafront's F1 QA panel, adapted to the systems that exist in this build.
+  initDebugPanel(game, engine);
+
   if (params.cam !== null) {
     const pose = parseCamString(params.cam);
-    if (pose) fly.setPose(pose); // explicit pose ⇒ fly semantics
-  } else if (hooks.initialPose) {
-    fly.setPose(hooks.initialPose);
-    // grounded RPG exploration is the interactive default (V toggles fly);
-    // ?walk=0 keeps tooling/legacy behavior
-    const q = new URLSearchParams(window.location.search);
-    if (hooks.initialPoseMode === 'walk' && q.get('walk') !== '0') {
-      fly.setMode('walk');
-    }
+    if (pose) game.setPose(pose.p, pose.yaw, pose.pitch);
   }
 
-  new Hud(engine, params);
+  // No LAAS diagnostics HUD / F3 toggle: the only in-game HUD is Terrafront's
+  // (index.html), and F3/fps chip from the demo would collide with it.
 
-  hooks.setPose = (p) => fly.setPose(p);
-  hooks.getPose = () => fly.getPose();
+  hooks.setPose = (p) => game.setPose(p.p, p.yaw, p.pitch);
+  hooks.getPose = () => game.getPose();
   hooks.settle = (frames?: number) => engine.settle(frames ?? 8);
-  hooks.flyCamEnabled = (on) => {
-    fly.enabled = on;
-  };
+  // Flythrough/bookmark tooling has no camera rig in this derivative.
+  hooks.flyCamEnabled = () => {};
 
   engine.start();
   await engine.settle(6);
   bootUI.hide();
   hooks.ready = true;
   // eslint-disable-next-line no-console
-  console.log('[laas] ready');
+  console.log('[terrafront-laas] ready');
 }
 
 boot().catch((e: unknown) => {

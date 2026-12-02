@@ -7,6 +7,7 @@
  * ?alt=N puts the camera N meters above ground (ground-clamped spawn).
  */
 
+import { Mesh, Vector3 } from 'three';
 import { BOOKMARKS, installBookmarks } from './Bookmarks';
 import { Froxels } from '../gpu/passes/Froxels';
 import { PARTICLE_COUNT, Particles } from '../gpu/passes/Particles';
@@ -23,10 +24,12 @@ import { buildCanopyShell } from '../world/CanopyShell';
 import { Heightfield } from '../world/Heightfield';
 import { buildTerrainShadowProxy } from '../world/ShadowProxy';
 import { TerrainTiles } from '../world/TerrainTiles';
+import { terrainSpec } from '../world/TerrainSpec';
 import { WaterSurface } from '../world/WaterSurface';
 import { PostStack } from '../render/PostStack';
 import { setupSunShadows } from '../render/ShadowSetup';
 import { Clouds } from '../sky/Clouds';
+import { applyServerTime, dayNight } from '../sky/dayNight';
 import { SunSky } from '../sky/SunSky';
 import type { WorldContext } from './Scenes';
 
@@ -114,6 +117,9 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
   }
 
   ctx.progress(0.958, 'terrain: building tiles');
+  // shell refs for the panel toggles (declared before the builders that use them)
+  let canopyShellRef: Mesh | null = null;
+  let terrainFarShellRef: Mesh | null = null;
   const view = new URLSearchParams(window.location.search).get('view');
   if (view === 'scatter') addScatterDebug(engine.scene, scatter);
   if (view === 'split' && hf.preErosion) {
@@ -133,6 +139,7 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
     const tiles = new TerrainTiles(hf, view, { gi, canopyTex });
     engine.scene.add(tiles.mesh);
     engine.scene.add(tiles.farShell);
+    terrainFarShellRef = tiles.farShell;
     // ?ablate=proxy — drop the terrain shadow caster (shadow-debug bisect)
     if (!ablate.has('proxy')) engine.scene.add(buildTerrainShadowProxy(hf));
     engine.onUpdate(() => {
@@ -142,6 +149,7 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
   }
 
   // Phase 6: stream/lake water clipmap (?ablate=water to A/B)
+  let waterRef: WaterSurface | null = null;
   if (view !== 'split' && !ablate.has('water')) {
     const water = new WaterSurface(
       hf,
@@ -149,6 +157,7 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
       canopyTex,
       ablate.has('gi') ? null : gi,
     );
+    waterRef = water;
     engine.scene.add(water.group);
     engine.onUpdate(() => water.update(engine.camera));
   }
@@ -187,8 +196,12 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
     }
 
     // far forests: aggregate canopy shell beyond the impostor mid-band
+    // (panel toggle 地形/植被反光 group → 远景森林壳; P252e — the dither-fade
+    // band reads as a black hole-punched blob at dusk when backlit)
     if (!ablate.has('shell')) {
-      engine.scene.add(buildCanopyShell(hf, canopyTex));
+      const canopyShell = buildCanopyShell(hf, canopyTex);
+      engine.scene.add(canopyShell);
+      canopyShellRef = canopyShell;
     }
   }
 
@@ -199,9 +212,29 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
   // weather motion (Pillar F): drift on WORLD time so ?freeze=1 shots stay
   // deterministic; the drifted shadow map re-bakes itself every ~2.5 s
   let lastWt = 0;
-  engine.onUpdate((_dt, wt) => {
+  // Cloud-shadow re-bake: 768² × 20-step march ≈ 6.6 ms, so it follows SUN
+  // MOTION (≥1.5°) rather than the clock — a paused sky costs nothing, and a
+  // moving one pays a few times a minute instead of twice a second.
+  const lastCloudSun = new Vector3(0, 1, 0);
+  let cloudSunClock = 0;
+  engine.onUpdate((dt, wt) => {
+    // ONE driver for the whole sky: the predicted day/night clock moves the sun
+    // continuously (10–15 ms bake spikes deleted — see sky/SunSky.ts).
+    sunSky.tick(dt);
+    // the cloud layer's night key light: without this the moon is a direction
+    // nothing in the sky can see
+    clouds.setMoon(sunSky.moonDirWorld, sunSky.moonIllum);
+    // the probe field is a slow IIR; gate what the materials SAMPLE so a night
+    // does not keep sampling a daylight bounce (see ProbeGI.lightScale)
+    gi.lightScale.value = (0.04 + 0.96 * sunSky.skyLevel) * sunSky.giScale;
     clouds.tick(engine.renderer, wt - lastWt);
     lastWt = wt;
+    cloudSunClock += dt;
+    if (cloudSunClock >= 2 && lastCloudSun.angleTo(sunSky.sunDirWorld) > 0.026) {
+      cloudSunClock = 0;
+      lastCloudSun.copy(sunSky.sunDirWorld);
+      void clouds.refreshShadow(engine.renderer);
+    }
   });
 
   // 4-cascade CSM + PCSS contact hardening; cloud shadows gate the sun term
@@ -214,6 +247,9 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
     engine,
     sunSky,
     shadowRig,
+    terrainSpec,
+    canopyShell: canopyShellRef,
+    terrainFarShell: terrainFarShellRef,
   };
 
   // GPU particles: snow/pollen/leaves riding the wind (?ablate=particles)
@@ -239,6 +275,28 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
   const post = new PostStack(engine, sunSky.atmosphere, bootTod, clouds, froxels);
   engine.post = post;
 
+  // The colour script is keyframed by time of day, but it used to be applied
+  // only on an explicit jump — so a continuously advancing clock kept the boot
+  // hour's grade all night (night frames were graded as 10:30 morning). Cheap
+  // enough to re-push at 4 Hz.
+  let gradeClock = 0;
+  engine.onUpdate((dt) => {
+    gradeClock += dt;
+    if (gradeClock < 0.25) return;
+    gradeClock = 0;
+    post.setTimeOfDay(sunSky.timeOfDay);
+    // metered gain ceiling: ×4 in daylight, ×1.35 for a moonless night,
+    // ~×2.2 under a full moon (the exponent lets a 5 % sky still adapt a bit).
+    // P251: the night side carries the panel knob sky.expCapScale, gated so
+    // daylight/twilight keeps the original curve.
+    const capBase = 1.35 + 2.65 * Math.pow(sunSky.skyLevel, 0.4);
+    const nightGate = 1 - Math.min(1, sunSky.skyLevel / 0.25);
+    post.exposureCap.value = capBase * (1 + (sunSky.expCapScale - 1) * nightGate);
+  });
+
+  // Authoritative packets correct the predicted clock; they never re-bake.
+  ctx.hooks.onTimePacket = (msg) => { applyServerTime(msg); };
+  // Explicit jump (panel slider / bookmark / probe): move the clock AND rebake.
   ctx.hooks.setTimeOfDay = (t: number) => {
     void (async () => {
       await sunSky.setTimeOfDay(t);
@@ -247,12 +305,7 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
       post.setTimeOfDay(t);
     })();
   };
-  window.addEventListener('keydown', (e) => {
-    if (e.code === 'BracketLeft' || e.code === 'BracketRight') {
-      void clouds.refreshShadow(engine.renderer);
-      post.setTimeOfDay(sunSky.timeOfDay);
-    }
-  });
+  // LAAS [ / ] shadow/time shortcuts removed — no demo hotkeys in the game.
 
   // terrain/water probe for the camera rig: walk-mode ground physics + the
   // fly-mode soft collision / underwater guard both live in FlyCamera now
@@ -289,8 +342,24 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
     }
   }
 
-  // composed bookmarks (keys 1-9, ?shot=N) + 92 s flythrough (?fly=1 / F)
-  installBookmarks(engine, hf, ctx.hooks, params);
+  // LAAS bookmarks/flythrough shortcuts (1-9 / F) are disabled in this
+  // derivative: Digit1-4 belong to Terrafront weapon switching. The helper is
+  // kept in the tree for tooling but is never installed.
+  void installBookmarks;
+
+  // Expose the live LAAS subsystems for the F1 QA panel (clouds/fog/grade/water
+  // sliders). `engine.post` is already reachable; these are the pieces that only
+  // existed as locals.
+  Object.assign((window as unknown as { __laasDbg: Record<string, unknown> }).__laasDbg, {
+    clouds,
+    froxels,
+    post,
+    water: waterRef,
+    // live clock (speed / lat / day) — the QA harness drives the day cycle
+    // through this instead of faking packets
+    dayNight,
+    forests: forestsRef,
+  });
 
   ctx.progress(1, 'terrain ready');
 }

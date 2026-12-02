@@ -1,0 +1,683 @@
+/**
+ * Ballistics, shared by the server (authority) and the client (visual flight).
+ *
+ * Every round is a real projectile. It leaves the muzzle at `MUZZLE_SPEED`,
+ * falls under `GRAVITY`, and is resolved by sweeping the segment it covered
+ * since the last step — no hitscan anywhere. A shot at a running target needs
+ * lead, a shot at 300 m needs elevation, and a ridge really does stop the round
+ * mid-flight instead of ending the ray at the ridge and calling it a miss.
+ *
+ * Physics alone would make the reticle lie, though. In third person the muzzle
+ * sits 24 cm right and 24 cm below the eye, so a round fired along the view axis
+ * sprays to the side of the crosshair at close range. The fix is unchanged from
+ * the hitscan version but now only applies to the *launch*: trace the camera's
+ * centre line once to find what the crosshair covers (`viewPoint`), then aim the
+ * round from the rifle at that point (`aimPoint`). Past that point physics owns
+ * the shot, so aiming at a head at 200 m and getting a body hit is a real
+ * consequence of drop, not a bug.
+ *
+ * Bodies are four stacked spheres swept across the tick (a capsule per tick).
+ * A 780 m/s round moves 26 m per tick, so a point test would tunnel through
+ * everyone; sweeping both the round and the body also means a strafing target
+ * cannot slide out of its own hitbox between ticks.
+ */
+import { terrainHeight } from './terrain.js';
+import { obstacleHit, pointObstacle, rayObstacles } from './obstacles.js';
+
+/** Furthest the crosshair trace looks, metres. Not a range limit: the round's
+ *  own flight time is. Sky shots are the only ones that walk this far. */
+export const SHOT_RANGE = 420;
+/** Ray origin height above the feet. Slightly under the eye, so the muzzle
+ *  line and the sight line agree at the ranges that matter. */
+export const SHOT_ORIGIN = 1.58;
+/** Damage multiplier for the head sphere. */
+export const HEAD_MULT = 2;
+/**
+ * P209: how far past the PLAYER'S OWN POSITION the third-person sight ray
+ * starts caring about terrain and trunks/rocks, in metres. The camera sits a
+ * boom-length BEHIND the player, so whatever the player is leaning against
+ * (a trunk at the back, a wall corner) lies between camera and player and used
+ * to latch the crosshair — `aimPoint` landed on that scenery and the round
+ * flew backwards into the tree at the shooter's back. Ground/obstacle hits
+ * inside camera→player gap + this margin are skipped; body spheres are NOT
+ * (a body hugging the player's back is real contact, and the full segment
+ * keeps close-range face shots alive). The margin covers the trunk radius the
+ * player leans on plus the shoulder offset that keeps the sight ray off the
+ * body axis. Bullets themselves launch from the muzzle with their own sweep,
+ * so scenery genuinely in FRONT of the player is still hit by the round.
+ */
+export const AIM_BACK_MARGIN = 0.5;
+
+/** Downward acceleration for every round, m/s². Shared so the client's visual
+ *  arc lands where the server's damage lands. */
+export const GRAVITY = 9.81;
+/**
+ * Muzzle velocity, m/s. A real 5.56 leaves at ~900 (M855 from a 20" barrel:
+ * 922); 780 matches a ~240 mm barrel and keeps drops readable — with air drag
+ * 9 cm at 100 m, 38 cm at 200 m, 91 cm at 300 m — without making lead
+ * mandatory inside 50 m, where most of this map's fights happen.
+ */
+export const MUZZLE_SPEED = 780;
+/**
+ * Quadratic air-drag coefficient, 1/m: a_drag = -DRAG_K * |v| * v.
+ *
+ * Derived, not guessed, from the 5.56×45 M855: 62 gr = 4.02 g, diameter
+ * 5.56 mm → cross-section 2.428e-5 m², sea-level ρ = 1.225 kg/m³, Cd ≈ 0.28
+ * for a spitzer boat-tail (consistent with the G7 BC = 0.151 measured by the
+ * US Army Ballistics Research Laboratory). k = ρ·Cd·A/(2m) ≈ 0.00104 /m.
+ *
+ * Checked against published 20" M855 velocities (922 m/s muzzle):
+ *   100 m → 831 m/s (published 844), 300 m → 676 (published 658).
+ * Within ~3% across the supersonic band. The transonic drag peak is NOT
+ * modelled by a pure v² law, so past ~500 m the model is optimistic on speed
+ * — acceptable here, where SHOT_RANGE is 420 m. This is the "简易" part.
+ */
+export const DRAG_K = 0.00104;
+/** Seconds a round stays in the air. With quadratic drag a level shot covers
+ *  ≈ 1.5 km (a steep sky shot ≈ 1.5 km of climb) — still well past the island,
+ *  so a clean miss is eventually dropped. Note the server's MAX_ROUNDS cap must
+ *  cover the worst-case burst over this whole window. */
+export const BULLET_FLIGHT = 5;
+
+/**
+ * Third-person rig, mirrored here so the server can reproduce the client's
+ * camera. Everything is metres and measured from the player's feet. The camera
+ * only matters for the launch now: it decides where the crosshair points.
+ *
+ * These two are the framing offsets the debug panel exposes ("肩部右移 / 肩部高度").
+ * They are NOT display-only: the shoulder is where the crosshair ray starts, so
+ * a local-only change would leave the client's crosshair on a line parallel to,
+ * but offset from, the authoritative one — at 100 m a 20 cm shoulder shift is
+ * already 11 cm of lateral aim error. Hence the mutable object + setter + the
+ * `{t:'shoulder'}` mirror the muzzle offset already uses.
+ */
+export const DEFAULT_SHOULDER = { right: 0.52, up: 0.08 };
+export const shoulderOffset = { ...DEFAULT_SHOULDER };
+
+/** Clamp to "a person's shoulder", not a camera rail. */
+export function setShoulderOffset(right, up) {
+  const clamp = (v, lo, hi) => (Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : lo);
+  shoulderOffset.right = clamp(right, -0.4, 1.2);
+  shoulderOffset.up = clamp(up, -0.2, 1.0);
+  return shoulderOffset;
+}
+
+/** ADS camera boom. REWARD goes 4.55 -> 2.35 (~0.52x); our hip boom is 6.4,
+ *  so 3.3 keeps the same feel. Both sides feed this to viewPoint, so the
+ *  crosshair ray and the authoritative launch stay the same definition. */
+export const ADS_BOOM = 3.3;
+
+/**
+ * Fallback muzzle point for a skeleton-free server. Since P218 the client
+ * sends its live hand-bone crown on the 30 Hz uplink and the authority fires
+ * from that when it passes a drift check; these numbers only seed the fallback
+ * and the centre of that check (old clients, stale packets, respawn).
+ */
+// P196: baked from the user's tuned export (terrafront_settings_20261129_175759.json).
+// The launch point now starts where they dragged it on the F1 panel; a fresh
+// client no longer needs a debug-settings.json override to hit that spot.
+export const MUZZLE_RIGHT = -0.16;
+export const MUZZLE_FWD = 0.75;
+export const MUZZLE_UP = 1.55;
+
+/**
+ * Live copy of the three numbers above. The debug panel drags them to line the
+ * launch point up with the rifle on screen; the client then posts the result as
+ * `{t:'muzzle'}` so the authoritative spawn moves with it. One mutable object
+ * means there is exactly one definition of "where the round comes out".
+ */
+export const muzzleOffset = { right: MUZZLE_RIGHT, fwd: MUZZLE_FWD, up: MUZZLE_UP };
+
+/** Clamp to a range where the offset still describes a gun, not a cannon. */
+export function setMuzzleOffset(right, fwd, up) {
+  const clamp = (v, lo, hi) => (Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : lo);
+  muzzleOffset.right = clamp(right, -1.5, 1.5);
+  muzzleOffset.fwd = clamp(fwd, -0.8, 2.5);
+  muzzleOffset.up = clamp(up, 0.2, 2.6);
+  return muzzleOffset;
+}
+
+/** Stacked body spheres, `y` is above the feet. Last one is the head. */
+export const HIT_TIERS = [
+  { y: 0.52, r: 0.36, head: false }, // hips / thighs
+  { y: 1.02, r: 0.42, head: false }, // chest, the widest target
+  { y: 1.42, r: 0.34, head: false }, // shoulders
+  { y: 1.70, r: 0.24, head: true }, // head
+];
+
+/**
+ * Nearest ray-sphere intersection distance, or -1.
+ * `d` must be unit length.
+ */
+export function raySphere(ox, oy, oz, dx, dy, dz, cx, cy, cz, r) {
+  const ex = ox - cx;
+  const ey = oy - cy;
+  const ez = oz - cz;
+  const b = ex * dx + ey * dy + ez * dz;
+  const c = ex * ex + ey * ey + ez * ez - r * r;
+  const disc = b * b - c;
+  if (disc < 0) return -1;
+  const sq = Math.sqrt(disc);
+  const near = -b - sq;
+  if (near >= 0) return near;
+  const far = -b + sq;
+  return far >= 0 ? far : -1;
+}
+
+/**
+ * Distance along the ray at which it enters the heightfield, or `maxT` if it
+ * never does. Marches and then bisects, because the terrain is a pure function
+ * and an exact analytic solve would need the noise gradient.
+ *
+ * `step` is the march length: 0.9 m for a sight line (where a thin ridge must
+ * not be stepped over), wider for a round that only spans one tick.
+ */
+export function rayGround(ox, oy, oz, dx, dy, dz, maxT, step = 0.9) {
+  if (oy <= terrainHeight(ox, oz)) return 0;
+  let t = 0;
+  while (t < maxT) {
+    const nt = Math.min(t + step, maxT);
+    const x = ox + dx * nt;
+    const z = oz + dz * nt;
+    if (oy + dy * nt <= terrainHeight(x, z)) {
+      let lo = t;
+      let hi = nt;
+      for (let i = 0; i < 7; i++) {
+        const m = (lo + hi) * 0.5;
+        if (oy + dy * m <= terrainHeight(ox + dx * m, oz + dz * m)) hi = m;
+        else lo = m;
+      }
+      return (lo + hi) * 0.5;
+    }
+    t = nt;
+  }
+  return maxT;
+}
+
+/** Reused result object: a shot allocates nothing on the server's hot path.
+ *  `hx/hy/hz` is the centre of the sphere that was hit, which is what the round
+ *  is aimed at — see `aimPoint`. Meaningless when `target` is 0.
+ *  `kind` is what stopped the round: 0 terrain/sky, 1 body, 2 trunk, 3 rock —
+ *  the client turns 2/3 into a bullet-hole decal (P142). `nx/ny/nz` is the
+ *  surface normal for kind 2/3, zeros otherwise. */
+export const shotOut = { dist: 0, target: 0, head: false, kind: 0, x: 0, y: 0, z: 0, hx: 0, hy: 0, hz: 0, nx: 0, ny: 0, nz: 0 };
+
+const segOut = { t: 0, s: 0, d2: 0 };
+
+/**
+ * Closest approach between two segments, returned as a parameter on each plus
+ * the squared distance (Ericson, Real-Time Collision Detection 5.1.9).
+ *
+ * This is what makes a body hit honest while it is moving: the body segment
+ * spans its travel over the tick, so the test is round-sweep vs body-sweep and
+ * neither side can tunnel or slip out.
+ */
+function segSeg(p1x, p1y, p1z, q1x, q1y, q1z, p2x, p2y, p2z, q2x, q2y, q2z, out) {
+  const d1x = q1x - p1x;
+  const d1y = q1y - p1y;
+  const d1z = q1z - p1z;
+  const d2x = q2x - p2x;
+  const d2y = q2y - p2y;
+  const d2z = q2z - p2z;
+  const rx = p1x - p2x;
+  const ry = p1y - p2y;
+  const rz = p1z - p2z;
+  const a = d1x * d1x + d1y * d1y + d1z * d1z;
+  const e = d2x * d2x + d2y * d2y + d2z * d2z;
+  const f = d2x * rx + d2y * ry + d2z * rz;
+  const EPS = 1e-9;
+  let s = 0;
+  let t = 0;
+
+  if (a <= EPS && e <= EPS) {
+    // Both degenerate to points.
+  } else if (a <= EPS) {
+    t = Math.min(1, Math.max(0, f / e));
+  } else {
+    const c = d1x * rx + d1y * ry + d1z * rz;
+    if (e <= EPS) {
+      t = 0;
+      s = Math.min(1, Math.max(0, -c / a));
+    } else {
+      const b = d1x * d2x + d1y * d2y + d1z * d2z;
+      const denom = a * e - b * b;
+      s = denom !== 0 ? Math.min(1, Math.max(0, (b * f - c * e) / denom)) : 0;
+      t = (b * s + f) / e;
+      if (t < 0) {
+        t = 0;
+        s = Math.min(1, Math.max(0, -c / a));
+      } else if (t > 1) {
+        t = 1;
+        s = Math.min(1, Math.max(0, (b - c) / a));
+      }
+    }
+  }
+
+  const cx = p1x + d1x * s - (p2x + d2x * t);
+  const cy = p1y + d1y * s - (p2y + d2y * t);
+  const cz = p1z + d1z * s - (p2z + d2z * t);
+  out.t = s;
+  out.s = t;
+  out.d2 = cx * cx + cy * cy + cz * cz;
+  return out;
+}
+
+/**
+ * Sweep the segment `o -> p` against the ground and every live body.
+ *
+ * Returns the distance to the first blocker, or -1 when the whole segment is
+ * clear. `targetDt` stretches each body from where it stood at the start of the
+ * step to where it stands at the end, so a target running at 8 m/s is a 27 cm
+ * capsule instead of a sphere it can outrun.
+ *
+ * `step` is the ground march length: keep it tight (0.9 m) for a sight line, and
+ * widen it for a round that only spans one tick — a bullet loses nothing, the
+ * terrain is smooth at that scale, and it halves the noise evaluations.
+ */
+export function castSegment(ox, oy, oz, px, py, pz, targets, out = shotOut, targetDt = 0, step = 0.9, minT = 0) {
+  let dx = px - ox;
+  let dy = py - oy;
+  let dz = pz - oz;
+  const len = Math.hypot(dx, dy, dz);
+  if (len < 1e-6) return -1;
+  dx /= len;
+  dy /= len;
+  dz /= len;
+
+  // One tick of flight is short and nearly straight, so a 2 m march plus the
+  // bisection is enough; the sight line uses the tighter default.
+  let ground = rayGround(ox, oy, oz, dx, dy, dz, len, step);
+  let best = ground < len - 1e-4 ? ground : len;
+  let kind = 0; // terrain (or sky/max range)
+  let onx = 0;
+  let ony = 0;
+  let onz = 0;
+  // P142: trunks and rocks stop rounds too. The obstacle test is cheap (2D
+  // reject per volume) and competes by distance with the ground below.
+  let obDist = rayObstacles(ox, oy, oz, px, py, pz);
+  // P209: with `minT` (the third-person sight ray's camera→player gap), hits
+  // closer than that are in the space BEHIND the player — whatever he leans
+  // against. Restart the terrain/obstacle probes just past the player instead
+  // of latching the crosshair onto his own backdrop. One restart suffices:
+  // minT is only a boom length, and a second blocker beyond it is a legitimate
+  // hit. Body spheres below are deliberately NOT gated by minT.
+  if (minT > 0 && len > minT
+    && ((ground > 0 && ground < minT) || (obDist >= 0 && obDist < minT))) {
+    const sx = ox + dx * minT;
+    const sy = oy + dy * minT;
+    const sz = oz + dz * minT;
+    ground = rayGround(sx, sy, sz, dx, dy, dz, len - minT, step) + minT;
+    obDist = rayObstacles(sx, sy, sz, px, py, pz);
+    obDist = obDist >= 0 ? obDist + minT : -1;
+    best = ground < len - 1e-4 ? ground : len;
+  }
+  if (obDist >= 0 && obDist < best) {
+    best = obDist;
+    kind = obstacleHit.kind;
+    onx = obstacleHit.nx;
+    ony = obstacleHit.ny;
+    onz = obstacleHit.nz;
+  }
+  let target = 0;
+  let head = false;
+  out.hx = 0;
+  out.hy = 0;
+  out.hz = 0;
+
+  // Tier choice is by PRIORITY, not by entry order. The four spheres overlap —
+  // the shoulder sphere reaches 1.76 m and the head centre is at 1.70 m — so a
+  // close-range head shot arrives from 36 cm below and clips the shoulder on the
+  // way in. Calling that a body hit is what made headshots a coin flip. Any
+  // contact with the head sphere wins; otherwise the highest sphere touched
+  // decides (`HIT_TIERS` is ordered bottom to top, so the last hit is the best).
+  // Distance still comes from the nearest contact of any tier, so a near body
+  // always beats a far one.
+  for (const t of targets) {
+    if (t.dead) continue;
+    const mvx = (t.vx || 0) * targetDt;
+    const mvz = (t.vz || 0) * targetDt;
+    let entry = Infinity;
+    let pickTier = null;
+    let pickS = 0;
+    for (const tier of HIT_TIERS) {
+      const cy = t.y + tier.y;
+      segSeg(ox, oy, oz, px, py, pz, t.x, cy, t.z, t.x + mvx, cy, t.z + mvz, segOut);
+      if (segOut.d2 > tier.r * tier.r) continue;
+      const d = segOut.t * len;
+      if (d < entry) entry = d;
+      pickTier = tier;
+      pickS = segOut.s;
+    }
+    if (!pickTier || entry >= best) continue;
+    best = entry;
+    target = t.id;
+    head = pickTier.head;
+    kind = 1;
+    onx = 0;
+    ony = 0;
+    onz = 0;
+    out.hx = t.x + mvx * pickS;
+    out.hy = t.y + pickTier.y;
+    out.hz = t.z + mvz * pickS;
+  }
+
+  if (target === 0 && best >= len - 1e-4) return -1;
+
+  out.dist = best;
+  out.target = target;
+  out.head = head;
+  out.kind = kind;
+  out.nx = onx;
+  out.ny = ony;
+  out.nz = onz;
+  out.x = ox + dx * best;
+  out.y = oy + dy * best;
+  out.z = oz + dz * best;
+  return best;
+}
+
+/**
+ * Trace a ray against the terrain and a list of players.
+ *
+ * `targets` are player records with `{ id, x, y, z, dead }`; the shooter must
+ * already be filtered out. Returns `shotOut`, whose `target` is 0 on a miss.
+ */
+export function castShot(ox, oy, oz, dx, dy, dz, targets, out = shotOut, maxT = SHOT_RANGE, minT = 0) {
+  const hit = castSegment(ox, oy, oz, ox + dx * maxT, oy + dy * maxT, oz + dz * maxT, targets, out, 0, 0.9, minT);
+  if (hit >= 0) return out;
+  out.dist = maxT;
+  out.target = 0;
+  out.head = false;
+  out.kind = 0;
+  out.nx = 0;
+  out.ny = 0;
+  out.nz = 0;
+  out.x = ox + dx * maxT;
+  out.y = oy + dy * maxT;
+  out.z = oz + dz * maxT;
+  out.hx = 0;
+  out.hy = 0;
+  out.hz = 0;
+  return out;
+}
+
+/** The point the camera boom hangs off: the right shoulder, not the spine. */
+export function shoulderPoint(px, py, pz, yaw, out) {
+  const rx = Math.cos(yaw);
+  const rz = -Math.sin(yaw);
+  out[0] = px + rx * shoulderOffset.right;
+  out[1] = py + SHOT_ORIGIN + shoulderOffset.up;
+  out[2] = pz + rz * shoulderOffset.right;
+  return out;
+}
+
+/**
+ * Camera position for a given yaw/pitch: shoulder, minus `boom` along aim.
+ * `main.ts` computes the same thing (then pulls in on terrain hits), so the
+ * screen's centre line and the authoritative launch start from one definition.
+ */
+export function cameraPoint(px, py, pz, yaw, pitch, boom, out) {
+  shoulderPoint(px, py, pz, yaw, out);
+  const cp = Math.cos(pitch);
+  out[0] -= -Math.sin(yaw) * cp * boom;
+  out[1] -= -Math.sin(pitch) * boom;
+  out[2] -= -Math.cos(yaw) * cp * boom;
+  return out;
+}
+
+/** Where the rifle points from, mirrored by the server (see MUZZLE_* above). */
+export function muzzlePoint(px, py, pz, yaw, out) {
+  const fx = -Math.sin(yaw);
+  const fz = -Math.cos(yaw);
+  const rx = Math.cos(yaw);
+  const rz = -Math.sin(yaw);
+  out[0] = px + rx * muzzleOffset.right + fx * muzzleOffset.fwd;
+  out[1] = py + muzzleOffset.up;
+  out[2] = pz + rz * muzzleOffset.right + fz * muzzleOffset.fwd;
+  return out;
+}
+
+/**
+ * P235: how far along the ACTUAL barrel→crosshair line the first cover lies,
+ * or -1. The old P219 probe was a horizontal ray born at the body's lateral
+ * muzzle offset: it ignored pitch (a barrel pointed at the ground looked
+ * clear), and it started 0.75 m BEHIND the real crown (F1 `muzzle.fwd`), so
+ * grazing trunks were judged from the wrong place. This one starts at the
+ * crown and follows the same convergence direction the round will take.
+ *
+ * Bodies are deliberately NOT targets here: an enemy in the reticle is a
+ * target, not cover. The sight trace is capped at CLIP_VIEW_RANGE because only
+ * its DIRECTION is needed — no need to march 420 m of terrain every frame.
+ *
+ * P235b: the sight line alone misses a wall that lies ALONGSIDE the runner —
+ * strafing hugging cover never crosses the barrel→crosshair ray. The body band
+ * is probed left/right/forward as well, at knee-plus height so low rocks are
+ * still stepped over while a waist-high boulder or trunk does holster.
+ */
+const NO_TARGETS = [];
+const clipViewScratch = { ...shotOut };
+const clipMuzzle = [0, 0, 0];
+const CLIP_VIEW_RANGE = 24;
+/** Fine enough to catch ground right under a down-angled barrel. */
+const CLIP_GROUND_STEP = 0.2;
+/** Above a low rock, below the chest — the band a runner actually brushes. */
+const CLIP_BODY_HEIGHT = 0.75;
+
+export function weaponClipDistance(px, py, pz, yaw, pitch, boom, reach) {
+  muzzlePoint(px, py, pz, yaw, clipMuzzle);
+  const mx = clipMuzzle[0];
+  const my = clipMuzzle[1];
+  const mz = clipMuzzle[2];
+  // A crown already buried in a trunk/rock has no entry plane ahead of it;
+  // rayObstacles would report the exit (or miss a rock entirely).
+  if (pointObstacle(mx, my, mz)) return 0;
+
+  let best = -1;
+  viewPoint(px, py, pz, yaw, pitch, boom, NO_TARGETS, clipViewScratch, CLIP_VIEW_RANGE);
+  let dx = clipViewScratch.x - mx;
+  let dy = clipViewScratch.y - my;
+  let dz = clipViewScratch.z - mz;
+  const len = Math.hypot(dx, dy, dz);
+  if (len >= 1e-6) {
+    dx /= len;
+    dy /= len;
+    dz /= len;
+    // A convergence point behind the crown (a near surface snapping the sight
+    // line back past the muzzle) must not turn the probe around.
+    const cp = Math.cos(pitch);
+    const sx = -Math.sin(yaw) * cp;
+    const sy = -Math.sin(pitch);
+    const sz = -Math.cos(yaw) * cp;
+    if (dx * sx + dy * sy + dz * sz <= 0) {
+      dx = sx;
+      dy = sy;
+      dz = sz;
+    }
+
+    const ob = rayObstacles(mx, my, mz, mx + dx * reach, my + dy * reach, mz + dz * reach);
+    const ground = rayGround(mx, my, mz, dx, dy, dz, reach, CLIP_GROUND_STEP);
+    best = ground < reach && (ob < 0 || ground < ob) ? ground : ob;
+  }
+
+  // Hugging cover from the side: the wall is 0.35 m from the body but a whole
+  // metre off the sight line. Three horizontal bands around the runner catch
+  // that without depending on where the barrel happens to point.
+  const by = py + CLIP_BODY_HEIGHT;
+  const fx = -Math.sin(yaw);
+  const fz = -Math.cos(yaw);
+  const rx = Math.cos(yaw);
+  const rz = -Math.sin(yaw);
+  for (let i = 0; i < 3; i++) {
+    const ax = i === 0 ? fx : i === 1 ? rx : -rx;
+    const az = i === 0 ? fz : i === 1 ? rz : -rz;
+    const d = rayObstacles(px, by, pz, px + ax * reach, by, pz + az * reach);
+    if (d >= 0 && (best < 0 || d < best)) best = d;
+  }
+  return best;
+}
+
+/** Enter/leave the auto-holster at different reaches so a grazing silhouette
+ *  cannot strobe the stance on and off at one frame. */
+export const HOLSTER_CLIP_IN = 1.0;
+export const HOLSTER_CLIP_OUT = 1.3;
+
+/**
+ * P239: the distance band alone was not enough. Standing against cover puts the
+ * probe exactly ON a surface, and the crown crosses that entry plane between
+ * frames — `pointObstacle` answers 0 on one frame and -1 (or a metre of rock)
+ * on the next. A raw per-frame comparison then re-triggers the stowed-carry
+ * cross-fade every few frames and the arms visibly judder. The gate below works
+ * on a SMOOTHED reading instead: a short exponential average turns a 60 Hz
+ * 0 / clear square wave into a steady value on the near side, while a real walk
+ * away still clears in about a fifth of a second.
+ */
+export const HOLSTER_SMOOTH_TAU = 0.09;
+/** A clear reading folds to this distance, so the average can cross OUT. */
+const HOLSTER_CLEAR = HOLSTER_CLIP_OUT + 0.2;
+
+export function createHolsterGate() {
+  return { on: false, smooth: HOLSTER_CLEAR };
+}
+
+/** Feed one raw probe reading (-1 = nothing within reach); returns the state. */
+export function stepHolsterGate(gate, rawDist, dt) {
+  const target = rawDist < 0 ? HOLSTER_CLEAR : rawDist;
+  // Exponential blend: dt is the real frame time, so a dropped frame simply
+  // catches up instead of needing a fixed-step loop.
+  const k = dt > 0 ? 1 - Math.exp(-dt / HOLSTER_SMOOTH_TAU) : 1;
+  gate.smooth += (target - gate.smooth) * k;
+  gate.on = gate.smooth <= (gate.on ? HOLSTER_CLIP_OUT : HOLSTER_CLIP_IN);
+  return gate.on;
+}
+
+/** Forget the history (death, swap): the next reading starts from clear. */
+export function resetHolsterGate(gate) {
+  gate.on = false;
+  gate.smooth = HOLSTER_CLEAR;
+}
+
+const camScratch = [0, 0, 0];
+
+/**
+ * What the crosshair is on: the camera's centre line, traced.
+ *
+ * Its `target` decides the body part the player was aiming at, and its centre
+ * (`hx/hy/hz`) is where the round is launched towards — see `aimPoint`.
+ */
+export function viewPoint(px, py, pz, yaw, pitch, boom, targets, out = shotOut, maxT = SHOT_RANGE) {
+  cameraPoint(px, py, pz, yaw, pitch, boom, camScratch);
+  // Pitching up pulls the boom origin BELOW grade (camera.y = shoulder −
+  // boom·sin(elevation); past ~18° at the 6.4 m boom the origin is under the
+  // terrain). A sight ray born underground trips rayGround's origin-below-
+  // grade rule (t=0 hit), so every shot "aimed" at the sky converged on a
+  // point at the player's feet and died instantly — bullets appeared not to
+  // fire at all. Lift the origin just above grade so the sight line stays
+  // usable at any elevation; the visual camera's own terrain pull-in is
+  // separate and unaffected.
+  const gy = terrainHeight(camScratch[0], camScratch[2]);
+  if (camScratch[1] < gy + 0.5) camScratch[1] = gy + 0.5;
+  const cp = Math.cos(pitch);
+  // P209: the sight ray is born a boom-length behind the player — terrain and
+  // trunks/rocks inside that gap (what the player leans against) must not
+  // latch the crosshair, or `aimPoint` lands behind him and the round flies
+  // backwards into his own backdrop. Bodies stay on the full segment.
+  const gap = Math.hypot(camScratch[0] - px, camScratch[1] - py, camScratch[2] - pz);
+  return castShot(
+    camScratch[0],
+    camScratch[1],
+    camScratch[2],
+    -Math.sin(yaw) * cp,
+    -Math.sin(pitch),
+    -Math.cos(yaw) * cp,
+    targets,
+    out,
+    Math.max(maxT, gap + AIM_BACK_MARGIN + 1),
+    gap + AIM_BACK_MARGIN,
+  );
+}
+
+/**
+ * The convergence point for a launch: the CENTRE of the sphere the crosshair
+ * covered, or the plain end point for ground / sky / max range.
+ *
+ * Aiming the centre rather than the surface point is what keeps the tier the
+ * player saw: a round pointed at the skin can shave the skull and come out the
+ * back as a miss, while a round pointed through the centre is guaranteed to
+ * enter that sphere.
+ */
+export function aimPoint(view, out) {
+  out[0] = view.target ? view.hx : view.x;
+  out[1] = view.target ? view.hy : view.y;
+  out[2] = view.target ? view.hz : view.z;
+  return out;
+}
+
+/**
+ * Advance one round by `dt`: gravity, then a sweep over the segment it covered.
+ *
+ * Exact constant-acceleration step rather than semi-implicit Euler:
+ * `p += v*dt - g*dt²/2` and then `v -= g*dt`. Euler's drop scales with dt, so the
+ * server at 30 Hz and a client at 144 Hz would disagree by a few centimetres at
+ * 200 m; this form is dt-independent, so both sides trace the same parabola no
+ * matter their frame rate.
+ *
+ * The body part is reconciled with the reticle here, not thrown away: `r.target0`
+ * / `r.head0` record what the crosshair covered at launch, and the same target
+ * means the reticle wins in both directions — the crosshair was on a head, so it
+ * is a headshot even if the round physically arrived at a shoulder.
+ *
+ * Returns true when the round is spent; `out` then holds where it stopped and
+ * on whom (`target` 0 = terrain or nothing within the step).
+ */
+/**
+ * One ballistics step: gravity + quadratic drag, written so the server (fixed
+ * 30 Hz) and every client (variable frame rate) land on the same arc.
+ *
+ * Plain Euler with a velocity-dependent force drifts with dt: a 30 Hz server
+ * and a 60/144 Hz client would disagree by centimetres at 300 m. Instead this
+ * is Strang splitting — half a gravity kick, a full EXACT drag step, then the
+ * other half kick. The drag-only ODE dv/dt = -k|v|v has a closed form: speed
+ * v0/(1+k·v0·t) along a fixed direction, displacement ln(1+k·v0·t)/k. At
+ * k→0 the two half-kicks plus the straight drift reduce exactly to the old
+ * constant-acceleration parabola, so this is a strict generalisation.
+ *
+ * Mutates `p.{x,y,z,vx,vy,vz}` in place; shared by stepRound (authority) and
+ * Tracers.update (visual prediction).
+ */
+export function stepBallistics(p, dt) {
+  const halfGravity = GRAVITY * dt * 0.5;
+  p.vy -= halfGravity;
+
+  const speed = Math.hypot(p.vx, p.vy, p.vz);
+  // P136: the cartridge owns its drag (7.62 keeps speed better than 9 mm).
+  // Rounds created before a weapon was stored on them fall back to the 5.56
+  // default, so old saved states and verifiers keep their exact old arc.
+  const k = p.drag ?? DRAG_K;
+  if (k > 0 && speed > 1e-6) {
+    const kvh = k * speed * dt;
+    // log1p avoids cancellation when kvh is tiny (slow/short steps).
+    const drift = Math.log1p(kvh) / k / speed;
+    p.x += p.vx * drift;
+    p.y += p.vy * drift;
+    p.z += p.vz * drift;
+    const decay = 1 / (1 + kvh);
+    p.vx *= decay;
+    p.vy *= decay;
+    p.vz *= decay;
+  } else {
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.z += p.vz * dt;
+  }
+  p.vy -= halfGravity;
+}
+
+export function stepRound(r, dt, targets, out = shotOut) {
+  const ox = r.x;
+  const oy = r.y;
+  const oz = r.z;
+  stepBallistics(r, dt);
+  if (castSegment(ox, oy, oz, r.x, r.y, r.z, targets, out, dt, 2) < 0) return false;
+  if (out.target !== 0 && out.target === r.target0) out.head = r.head0 === 1;
+  return true;
+}

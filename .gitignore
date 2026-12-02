@@ -8,3 +8,8 @@ shots/*
 !shots/phase-*/**
 *.log
 .claude/
+# runtime-only: local TLS private key, user's tuned panel values, probe scratch + screenshots
+certs/
+debug-settings.json
+.probe/
+.shots/

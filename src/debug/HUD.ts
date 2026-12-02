@@ -46,13 +46,7 @@ export class Hud {
     document.body.appendChild(this.fpsEl);
     this.applyVisibility();
 
-    window.addEventListener('keydown', (e) => {
-      if (e.code === 'F3') {
-        e.preventDefault();
-        this.visible = !this.visible;
-        this.applyVisibility();
-      }
-    });
+    // LAAS F3 toggle removed in the derivative — Terrafront owns the HUD.
 
     engine.onUpdate((dt) => {
       this.acc += dt;

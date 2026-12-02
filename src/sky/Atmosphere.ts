@@ -11,12 +11,16 @@
  * DirectionalLight color, and an IBL refresh hook.
  */
 
-import { Vector3 } from 'three';
+import { DataTexture, SRGBColorSpace, Vector3 } from 'three';
+import { RepeatWrapping, ClampToEdgeWrapping, LinearFilter, TextureLoader } from 'three';
+import type { Texture } from 'three';
 import type { ComputeNode, Renderer } from 'three/webgpu';
 import { StorageTexture } from 'three/webgpu';
 import { HalfFloatType } from 'three';
+import { bakeStarPano } from './stars';
 import {
   Fn,
+  abs,
   sign,
   If,
   Loop,
@@ -25,6 +29,7 @@ import {
   atan,
   clamp,
   cos,
+  cross,
   exp,
   float,
   instanceIndex,
@@ -62,6 +67,27 @@ const MIE_G = 0.8;
 // it reads as a tiny dot (user feedback batch 2 item 10). Disc radiance is
 // dimmed below to keep total flux (and the bloom response) in range.
 const SUN_ANGULAR_RADIUS = 0.014;
+/** Moon disc angular radius — 0.60°, i.e. 1.15x the real 0.52° (the sun is
+ *  oversized 3x for readability, but a moon that big stops reading as a moon). */
+const MOON_ANGULAR_RADIUS = 0.0105;
+/** Moon disc radiance, tuned so the lit face peaks just UNDER the tone-map
+ *  clip — the same place terrafront P201 landed (peak ≈ 0.72). P250: the old
+ *  2.2 (≈17.6 in render units) clipped the whole disc to 255, which erased the
+ *  albedo texture, the limb darkening AND the terminator: any phase looked
+ *  like a featureless white sun. */
+const MOON_DISC_E = 0.10;
+/** Glare ring around the disc, scaled by the illuminated fraction. Peak is at
+ *  the limb and it decays over 1.5 disc radii. Peak glow ≈ 0.09 of the disc —
+ *  terrafront's P202 ratio; the old 0.08·(17.6 disc) made the halo comparable
+ *  to the disc itself and wrapped the moon in a bright fog. */
+const MOON_HALO_E = 0.008;
+/** Moonlight scattered through the whole sky — the "there is a moon out"
+ *  background that a moonless night does not have. */
+const MOON_SKY_E = 0.0016;
+/** Linear mean of the NASA LRO albedo mosaic. The shader divides by it, so the
+ *  disc's average stays 1 and the phase/brightness chain keeps its meaning
+ *  regardless of what the map's absolute scale is (terrafront P201). */
+const MOON_ALBEDO_MEAN = 0.288;
 
 const T_W = 256;
 const T_H = 64;
@@ -75,6 +101,16 @@ const SV_H = 108;
  * DirectionalLight uses the same constant — one knob keeps sun:sky physical.
  */
 export const SUN_E = 8.0;
+/**
+ * Full-moon beam strength relative to the sun. Physically it is ~1/400 000 of
+ * sunlight, which is unusable in a game: the exposure is finite, so a physical
+ * moon either renders as one photon or forces the meter to invent light.
+ * P251: 0.06 lit moonlit snow into "dim daylight" — snow albedo ~0.85 times a
+ * 0.48 beam metered up by the night exposure cap read as mid-gray peaks. 0.02
+ * (peak beam ≈ 0.15) matches Terrafront's moonlight budget, which reads as
+ * night. Zero when there is no moon, which is the whole point of the change.
+ */
+export const MOON_E_REL = 0.02;
 
 // --- TSL atmosphere helpers ----------------------------------------------------
 
@@ -135,6 +171,56 @@ export class Atmosphere {
   readonly skyViewLUT: StorageTexture;
   /** sun direction (world, normalized, y up) */
   readonly sunDir = uniform(new Vector3(0.3, 0.6, 0.2).normalize());
+  /** moon direction (world, normalized, y up) — the only night light source */
+  readonly moonDir = uniform(new Vector3(0, -1, 0));
+
+  /**
+   * Night aerial-perspective scale (panel knob 夜间空气透视). At night the
+   * in-scatter sky is the moonlit dome, which reads BRIGHTER than moonlit
+   * ground — the haze therefore lifts distant terrain above the near field
+   * (user: "夜里远景总是比近景亮"). 1 = physical; <1 trims the night blend
+   * toward the sky. Daylight is gated so daytime haze is untouched.
+   */
+  readonly nightHaze = uniform(0.65);
+  /** illuminated fraction 0..1, drives the faint moonlit sky and cloud fill */
+  readonly moonIllum = uniform(0);
+  /**
+   * P250: real lunar albedo (NASA LRO composite, 1024×512 equirect). The node
+   * boots on a 1×1 grey placeholder and hot-swaps `.value` once the JPG lands —
+   * the shader graph keeps sampling the same node, and `moonMapOn = 0` (the
+   * boot state) reproduces the old flat disc until the texture arrives.
+   */
+  private readonly moonMap = texture(
+    (() => {
+      const grey = new DataTexture(new Uint8Array([128, 128, 132, 255]), 1, 1);
+      grey.needsUpdate = true;
+      return grey;
+    })(),
+  );
+  private moonMapReady = false;
+  /** map toggle (0 = flat disc) and contrast gain, mirroring terrafront's panel */
+  private readonly uMoonMapOn = uniform(0);
+  private readonly uMoonMapGain = uniform(1);
+  /** Lunar disc basis (tidally locked, rides the celestial sphere — see setMoon). */
+  private readonly uMoonEast = uniform(new Vector3(1, 0, 0));
+  private readonly uMoonNorth = uniform(new Vector3(0, 1, 0));
+  private readonly uMoonSpin = uniform(0);
+  private readonly moonEastV = new Vector3();
+  private readonly moonNorthV = new Vector3();
+  private readonly poleV = new Vector3();
+  /**
+   * Star-field strength. 1 = the baked panorama as authored; 0 turns the whole
+   * layer off (QA A/B and the "no stars on a cloudy night" probe both use it).
+   * P251: authoring gain was tuned bright; default 0.7 (user call) — the F1
+   * panel exposes it live as sky.starGain.
+   */
+  readonly starGain = uniform(0.7);
+  /** Equatorial panorama (procedural, see stars.ts) — RA/dec, not az/el. */
+  private readonly starPano: Texture;
+  /** Local sidereal time, radians. Turns the field 15°/h. */
+  private readonly starLstRad = uniform(0);
+  private readonly starSinLat = uniform(0.5);
+  private readonly starCosLat = uniform(0.866);
   private renderer: Renderer | null = null;
   private skyCompute: ComputeNode | null = null;
 
@@ -142,6 +228,21 @@ export class Atmosphere {
     this.transmittanceLUT = this.makeLUT(T_W, T_H);
     this.multiScatterLUT = this.makeLUT(MS_RES, MS_RES);
     this.skyViewLUT = this.makeLUT(SV_W, SV_H);
+    // One 2048×1024 bake at boot (~100 ms). It has to exist before the
+    // background node is built, so it cannot be deferred to the first night.
+    this.starPano = bakeStarPano().texture;
+  }
+
+  /**
+   * Point the star field for an instant. Cheap CPU write, called every frame
+   * from SunSky: the field's motion must not be quantised to the sky-LUT bake
+   * cadence, or the stars visibly step at 5 Hz.
+   */
+  setStars(lstHours: number, latitudeDeg: number): void {
+    this.starLstRad.value = (lstHours / 24) * Math.PI * 2;
+    const lat = (latitudeDeg * Math.PI) / 180;
+    this.starSinLat.value = Math.sin(lat);
+    this.starCosLat.value = Math.cos(lat);
   }
 
   private makeLUT(w: number, h: number): StorageTexture {
@@ -164,6 +265,9 @@ export class Atmosphere {
 
   async init(renderer: Renderer): Promise<void> {
     this.renderer = renderer;
+    // albedo fetch runs alongside the LUT bakes; until it lands `moonMapOn`
+    // stays 0 and the disc renders flat
+    void this.loadNasaMoonMap();
 
     // --- transmittance bake ----------------------------------------------------
     const tK = Fn(() => {
@@ -306,8 +410,16 @@ export class Atmosphere {
         const sigmaSM = vec3(BETA_M_S).mul(dm);
         const sigmaE = betaR.mul(dr).add(vec3(BETA_M_E).mul(dm)).add(betaO.mul(doz)).max(1e-9);
         const muSx = rx.mul(sunDirN.y).add(t.mul(nu)).div(rx).clamp(-1, 1);
-        const tSun = this.sampleTransmittance(rx, muSx);
-        const psi = this.sampleMultiScatter(rx, muSx);
+        // Earth occlusion as seen FROM ALTITUDE: the local horizon cosine is
+        // -sqrt(1-(RG/rx)^2), so a point at 30 km can still see a sun 4° below
+        // the sea-level horizon while ground level cannot. Without this gate a
+        // below-horizon sun kept feeding the LUT through its GRAZING column —
+        // the longest path, i.e. the reddest transmittance — which baked the
+        // night sky orange and lit the clouds like lava.
+        const horizonMu = sqrt(max(0, float(1).sub(float(RG * RG).div(rx.mul(rx))))).negate();
+        const sunUp = smoothstep(horizonMu.sub(0.004), horizonMu.add(0.004), muSx);
+        const tSun = this.sampleTransmittance(rx, muSx.max(0)).mul(sunUp);
+        const psi = this.sampleMultiScatter(rx, muSx).mul(sunUp);
         const S = sigmaSR
           .mul(pR)
           .add(sigmaSM.mul(pM))
@@ -331,12 +443,88 @@ export class Atmosphere {
     await renderer.computeAsync(svK);
   }
 
-  /** point the sun (unit world dir) and re-bake the sky-view LUT */
-  async setSun(dir: Vector3): Promise<void> {
+  /**
+   * Point the sun WITHOUT re-baking anything. This is the per-frame path: the
+   * uniform feeds the sun disc, the cloud march, the froxel scatter and the
+   * aerial-perspective lookup, all of which are live samples. Cost: one
+   * Vector3 copy.
+   */
+  setSunDir(dir: Vector3): void {
     this.sunDir.value.copy(dir).normalize();
+  }
+
+  /**
+   * Night light rig. The disc's phase is derived geometrically from `sunDir`
+   * and `dir` (see backgroundNode), so only position + illuminated fraction
+   * need to come from the CPU.
+   *
+   * Also builds the lunar disc basis for the albedo map: East = pole × Moon,
+   * North = Moon × East, with pole = the north celestial pole (0, sinφ, −cosφ)
+   * — the same frame `starField()` solves RA/dec in. The moon is tidally
+   * locked, so its face must ride the celestial sphere and the maria must not
+   * spin as the camera turns; world-up would degenerate near the zenith.
+   * Call AFTER `setStars()` so the latitude is current.
+   */
+  setMoon(dir: Vector3, illum: number): void {
+    this.moonDir.value.copy(dir).normalize();
+    this.moonIllum.value = illum;
+    this.poleV.set(0, this.starSinLat.value, -this.starCosLat.value);
+    this.moonEastV.crossVectors(this.poleV, this.moonDir.value);
+    if (this.moonEastV.lengthSq() < 1e-10) this.moonEastV.set(1, 0, 0);
+    this.moonEastV.normalize();
+    this.moonNorthV.crossVectors(this.moonDir.value, this.moonEastV).normalize();
+    this.uMoonEast.value.copy(this.moonEastV);
+    this.uMoonNorth.value.copy(this.moonNorthV);
+  }
+
+  /** toggle the albedo map (QA A/B) and set its contrast gain */
+  setMoonMap(on: boolean, gain = 1): void {
+    this.uMoonMapOn.value = on && this.moonMapReady ? 1 : 0;
+    this.uMoonMapGain.value = gain;
+  }
+
+  /**
+   * P250: load the real lunar albedo and hot-swap it into the live texture
+   * node. flipY=false + v = colatitude/π keeps the same convention as the star
+   * panorama (image top row = north pole). sRGB because the JPG is a
+   * display-referred mosaic; the albedo is normalised to its own mean in the
+   * shader, so the disc keeps the brightness the phase maths produced.
+   * Failure keeps the flat disc — the texture is an upgrade, not a dependency.
+   */
+  private async loadNasaMoonMap(): Promise<void> {
+    try {
+      const tex = await new TextureLoader().loadAsync('/tex/moon_1024.jpg');
+      tex.colorSpace = SRGBColorSpace;
+      tex.flipY = false;
+      tex.wrapS = RepeatWrapping;
+      tex.wrapT = ClampToEdgeWrapping;
+      tex.minFilter = LinearFilter;
+      tex.magFilter = LinearFilter;
+      tex.generateMipmaps = false;
+      this.moonMap.value = tex;
+      this.moonMapReady = true;
+      console.log('[sky] lunar albedo loaded');
+    } catch {
+      console.log('[sky] lunar albedo unavailable, flat disc');
+    }
+  }
+
+  /**
+   * Re-bake the sky-view LUT from the current `sunDir`. The LUT bakes the
+   * *azimuthal* scattering distribution around the sun, so it must follow the
+   * sun — but a fraction of a degree of lag is invisible, which is what lets
+   * the caller run this at a few Hz instead of every frame.
+   */
+  async bakeSkyView(): Promise<void> {
     if (this.renderer && this.skyCompute) {
       await this.renderer.computeAsync(this.skyCompute);
     }
+  }
+
+  /** point the sun (unit world dir) and re-bake the sky-view LUT */
+  async setSun(dir: Vector3): Promise<void> {
+    this.setSunDir(dir);
+    await this.bakeSkyView();
   }
 
   /** sample the sky-view LUT for an arbitrary world direction */
@@ -347,7 +535,44 @@ export class Atmosphere {
     const sunAz = atan(this.sunDir.z, this.sunDir.x);
     const az = atan(dir.z, dir.x).sub(sunAz);
     const u = az.div(2 * Math.PI).add(0.5).fract();
-    return texture(this.skyViewLUT, vec2(u, v)).rgb.mul(SUN_E);
+    // The LUT is pure solar scattering, so it is exactly 0 once the sun sets —
+    // a moonlit night still has a sky, just a 1e-3 one. Without this term every
+    // night had a perfectly black dome while the ground was moonlit, which is
+    // the one thing that cannot physically happen.
+    const md = this.moonDir.normalize();
+    const moonUp = smoothstep(-0.06, 0.05, md.y);
+    const moonT = this.sampleTransmittance(float(RG + 0.35), clamp(md.y, 0, 1))
+      .mul(moonUp)
+      .mul(this.moonIllum)
+      .mul(MOON_SKY_E * SUN_E);
+    return texture(this.skyViewLUT, vec2(u, v)).rgb.mul(SUN_E).add(moonT.mul(vec3(0.5, 0.66, 1.0)));
+  }
+
+  /**
+   * Night sky: the baked equatorial panorama sampled by RA/dec.
+   *
+   * World → equatorial. Game axes are +X east, +Y up, +Z south, so for hour
+   * angle H and declination δ at latitude φ:
+   *   sinδ        = y·sinφ − z·cosφ
+   *   cosδ·cosH   = y·cosφ + z·sinφ
+   *   cosδ·sinH   = −x
+   * and RA = LST − H. Two trig calls and one texture fetch per sky pixel.
+   */
+  private starField(dir: NV3): NV3 {
+    const sinDec = dir.y.mul(this.starSinLat).sub(dir.z.mul(this.starCosLat));
+    const dec = asin(clamp(sinDec, -1, 1));
+    const cosH = dir.y.mul(this.starCosLat).add(dir.z.mul(this.starSinLat));
+    const hourAngle = atan(dir.x.negate(), cosH);
+    const u = this.starLstRad.sub(hourAngle).div(Math.PI * 2).fract();
+    const v = float(0.5).sub(dec.div(Math.PI));
+    const tex = texture(this.starPano, vec2(u, v)).rgb;
+    // Fade through civil twilight and out at the horizon: a star sitting at full
+    // brightness on the terrain silhouette destroys the depth read, and real
+    // extinction does the same thing for the same reason.
+    const night = float(1).sub(smoothstep(-0.14, 0.0, this.sunDir.y));
+    const aboveHorizon = smoothstep(-0.01, 0.02, dir.y);
+    const ext = this.sampleTransmittance(float(RG + 0.35), clamp(dir.y, 0, 1));
+    return tex.mul(this.starGain).mul(night).mul(aboveHorizon).mul(ext);
   }
 
   /** full background: sky + transmittance-tinted, limb-darkened sun disc */
@@ -365,8 +590,98 @@ export class Atmosphere {
     );
     const limb = pow(centerT, 0.45).mul(0.55).add(0.45);
     const tSun = this.sampleTransmittance(float(RG + 0.35), clamp(sunDirN.y, -1, 1));
-    const sunL = tSun.mul(limb).mul(inDisc).mul(50 * SUN_E);
-    return sky.add(sunL);
+    // gate the disc at the horizon — a set sun must not paint a red disc under
+    // the sea line, and the grazing transmittance column is the reddest value
+    // the LUT holds
+    const sunUp = smoothstep(-0.02, 0.012, sunDirN.y);
+    const sunL = tSun.mul(limb).mul(inDisc).mul(50 * SUN_E).mul(sunUp);
+
+    // --- moon ------------------------------------------------------------------
+    // A phase-shaped disc with REAL LUNAR ALBEDO (terrafront P201/P202/P205).
+    // The disc IS the near hemisphere of the moon, so the transverse geometry
+    // doubles as surface normals: s = sin(θ)/sin(θdisc) is the 0..1 radius of
+    // the point on the lunar sphere, nView its component towards the viewer,
+    // and (qn·East, qn·North) sample the equirect albedo map.
+    const md = this.moonDir.normalize();
+    const cosM = clamp(dir.dot(md), -1, 1);
+    const cosRM = Math.cos(MOON_ANGULAR_RADIUS);
+    const sinRM = Math.sin(MOON_ANGULAR_RADIUS);
+    // Rim feather lives OUTSIDE the rim (12 % of the angular radius ≈ 1 px at
+    // 720p/56°). The old ramp ran inward over 40 % of the radius, which is half
+    // of why the disc read as a fuzzy blob.
+    const discMask = smoothstep(Math.cos(MOON_ANGULAR_RADIUS * 1.12), cosRM, cosM);
+    // Transverse geometry. The offset from the moon centre is sin(angle), NOT
+    // cos(angle): dividing by cosRM (≈1) left everything in the 1e-2 range and
+    // every downstream test saturated — the "phase-shaped disc" rendered as a
+    // full circle at every phase, i.e. a small white sun (P249).
+    const q = dir.sub(md.mul(cosM));
+    const qLen = max(q.length(), 1e-6);
+    const qn = q.div(qLen);
+    const sRaw = qLen.div(sinRM);
+    const s = clamp(sRaw, 0, 1);
+    const s2 = sRaw.mul(sRaw);
+    const inCircle = smoothstep(1.0, 0.955, s2);
+    const nView = sqrt(max(0, float(1).sub(s2)));
+    // Terminator from the TRUE sun direction. The visible hemisphere's outward
+    // normal is n̂ = s·qn − nView·m̂ and the sun is û = cosE·m̂ + sinE·b̂, so
+    // lit ⟺ n̂·û > 0 ⟺ s·(qn·û⊥) > nView·cosE — a crescent hugs the sun that
+    // lights it, new moon dark, full moon lit.
+    const sd = this.sunDir.normalize();
+    const cosE = clamp(sd.dot(md), -1, 1);
+    const sunPerp = sd.sub(md.mul(cosE));
+    const term = s.mul(qn.dot(sunPerp)).sub(nView.mul(cosE));
+    const lit = smoothstep(-0.02, 0.02, term);
+    // P201: real albedo. The surface normal's transverse part is s·(qn·axis) —
+    // NOT dot(rayDir, axis): the ray only sweeps ~1° across the whole disc, so
+    // the naive form sampled a single texel and rendered a flat disc.
+    const nEast = qn.dot(this.uMoonEast).mul(s);
+    const nNorth = qn.dot(this.uMoonNorth).mul(s);
+    // +0.5: a standard equirect puts longitude 0 at the CENTRE of the image,
+    // unlike the star panorama whose RA 0 sits at x = 0. uMoonSpin rotates the
+    // face; v = colatitude/π matches flipY=false (image top row = north pole).
+    const moonUV = vec2(
+      atan(nEast, nView).mul(0.15915494).add(0.5).add(this.uMoonSpin),
+      clamp(nNorth, -1, 1).acos().mul(0.31830989),
+    );
+    const albRaw = this.moonMap.sample(moonUV).rgb;
+    // Mean-relative, not absolute: dividing by the map's own linear mean keeps
+    // the disc's average at 1 so the phase/brightness chain still means what it
+    // says. The clamp only trims the extremes of the mosaic.
+    const albedo = clamp(albRaw.div(MOON_ALBEDO_MEAN), 0.25, 2.2);
+    // moonMapOn=0 reproduces the flat disc exactly (mix to 1) — also the boot /
+    // failed-fetch state.
+    const skin = mix(vec3(1), albedo.mul(this.uMoonMapGain), this.uMoonMapOn);
+    // Limb darkening (terrafront's 0.45 + 0.55·centerT^0.45): the lunar surface
+    // brightens towards the centre of the face, which is what makes a textured
+    // disc read as a sphere instead of a sticker.
+    const moonCenterT = clamp(cosM.sub(cosRM).div(1 - cosRM), 0, 1);
+    const moonLimb = pow(moonCenterT, 0.45).mul(0.55).add(0.45);
+    const moonT = this.sampleTransmittance(float(RG + 0.35), clamp(md.y, 0, 1));
+    const moonUp = smoothstep(-0.02, 0.012, md.y);
+    // A daytime moon is real but FAINT — its surface is duller than the blue
+    // sky around it. Without this fade a new-moon noon would show a second sun.
+    const dayFade = float(1).sub(sunUp.mul(0.78));
+    // Albedo is a SURFACE property: it multiplies the lit disc only. Folding it
+    // into (core + halo) textured the glare ring as well and smeared the maria
+    // into a cratered blob five times the disc's diameter (terrafront P202).
+    // The (0.15 + 0.85·illum) factor is terrafront's: a gibbous disc puts out
+    // less total light than a full one, even before the terminator mask.
+    const phaseGain = float(0.15).add(this.moonIllum.mul(0.85));
+    const discL = moonT.mul(lit).mul(inCircle).mul(discMask).mul(moonLimb).mul(skin)
+      .mul(phaseGain)
+      .mul(MOON_DISC_E * SUN_E).mul(moonUp).mul(dayFade);
+    // Halo reach rides the DISC (1.5 radii), not a fixed angle. A fixed 3.15°
+    // e-fold turned a 1.3° moon into a 15° searchlight — and because the halo
+    // is brighter than the disc's unlit face, it carpeted the whole disc and
+    // the sky out to ~6° with clipped white: a round white dot in a bright
+    // smear, i.e. "a second sun that is still up at night". `|sRaw − 1|` puts
+    // the glare on the LIMB and decays on both sides of it, so the terminator
+    // survives and there is no flat floor over the dark side.
+    const haloBand = clamp(float(1).sub(abs(sRaw.sub(1)).mul(1 / 1.5)), 0, 1);
+    const halo = pow(haloBand, 6).mul(moonT).mul(this.moonIllum).mul(MOON_HALO_E * SUN_E).mul(moonUp).mul(dayFade);
+
+    const stars = this.starField(dir);
+    return sky.add(sunL).add(discL).add(halo.mul(vec3(0.6, 0.72, 1.0))).add(stars);
   }
 
   /**
@@ -398,8 +713,13 @@ export class Atmosphere {
 
     const T = vexp3(tauR.add(tauM).add(tauF).negate());
     const sky = this.skyColor(viewDir);
+    // P252d: at night the dome (moonT term) reads brighter than moonlit
+    // ground, so in-scatter LIFTS distant terrain above the near field.
+    // Scale the whole blend by the knob inside the solar-elevation night gate.
+    const nightF = float(1).sub(smoothstep(-0.12, 0.02, this.sunDir.y));
+    const hazeK = mix(float(1), this.nightHaze, nightF);
     // per-channel energy exchange: blue extinguishes first → haze reads blue
-    return color.mul(T).add(sky.mul(vec3(1).sub(T)));
+    return color.mul(T).add(sky.mul(vec3(1).sub(T)).mul(hazeK));
   }
 
   /** CPU transmittance toward the sun at ground level (for light color) */

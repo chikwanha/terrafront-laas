@@ -167,7 +167,7 @@ export function gtaoLayer(
           Loop(
             // 'name' missing from @types LoopNodeObjectParameter but required
             // at runtime: it names the loop var AND the destructure key
-            { end: STEPS as unknown as NI, type: 'int', name: 'j', condition: '<' } as unknown as Parameters<typeof Loop>[0],
+            { end: STEPS as unknown as NI, type: 'int', name: 'j', condition: '<' } as any,
             (({ j }: { readonly j: NI }) => {
               const sampleViewOffset = sampleDir.xyz
                 .mul(radiusToUse as unknown as NF)
@@ -252,7 +252,7 @@ export function gtaoLayer(
                   ),
                 );
               });
-            }) as unknown as Parameters<typeof Loop>[1],
+            }) as any,
           );
 
           // f32 guard (deviation from stock, which carries the hazard):

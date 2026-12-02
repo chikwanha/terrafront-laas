@@ -59,11 +59,8 @@ export function installBookmarks(
     hooks.setTimeOfDay?.(b.tod);
   };
 
-  window.addEventListener('keydown', (e) => {
-    const m = /^Digit([1-9])$/.exec(e.code);
-    if (m) apply(Number(m[1]) - 1);
-    if (e.code === 'KeyF') fly.toggle();
-  });
+  // 1-9 / F bookmarks & flythrough hotkeys removed in the derivative:
+  // Digit1-4 are Terrafront weapon slots and F is unused by the game.
 
   // ---- flythrough -------------------------------------------------------------
   const FLY_SECONDS = 92;

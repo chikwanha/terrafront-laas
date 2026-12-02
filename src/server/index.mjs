@@ -1,0 +1,962 @@
+/**
+ * The room server: one process, static files plus a WebSocket authority.
+ *
+ * It owns hp, hits and projectile resolution and ticks at 30 Hz; it does not own
+ * the ground, because the ground is a pure function both sides already have.
+ */
+import { createServer } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
+import { readFileSync } from 'node:fs';
+import { readFile, stat, writeFile } from 'node:fs/promises';
+import { extname, join, normalize, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { WebSocketServer } from 'ws';
+import { installHeightmap, heightmapInfo } from '../shared/heightmap.js';
+import { terrainHeight, waterLevel, WORLD_HALF } from '../shared/terrain.js';
+
+import {
+  BULLET_DAMAGE,
+  CAMERA_DISTANCE,
+  passInput,
+  MAX_HP,
+  REGEN_DELAY,
+  REGEN_RATE,
+  RESPAWN_SECONDS,
+  SPAWN_CLEARANCE,
+  TICK_RATE,
+  makePlayer,
+  stepPlayer,
+  slopeDegAt,
+  SLOPE_SLIDE_MIN_DEG,
+} from '../shared/movement.js';
+import { PLAYER_RADIUS, resolveObstacles, installObstacles, obstaclesInfo } from '../shared/obstacles.js';
+import {
+  ADS_BOOM,
+  BULLET_FLIGHT,
+  HEAD_MULT,
+  MUZZLE_SPEED,
+  aimPoint,
+  muzzlePoint,
+  setMuzzleOffset,
+  setShoulderOffset,
+  shotOut,
+  stepRound,
+  viewPoint,
+} from '../shared/combat.js';
+import { WEAPONS, WEAPON_ORDER, weaponOf, spreadOffset, breathFactor, PELLET_SEED_STEP, SWITCH_SECONDS, setBloomPerRecoil } from '../shared/weapons.js';
+import { advanceHours, sanitizeTimePatch, timeMessage, timeStateFromSaved } from '../shared/time.js';
+import {
+  ENEMY_ATTACK_COOLDOWN,
+  ENEMY_ATTACK_DAMAGE,
+  ENEMY_ATTACK_RANGE,
+  ENEMY_CORPSE_SECONDS,
+  ENEMY_MAX_ALIVE,
+  ENEMY_SPAWN_INTERVAL,
+  ENEMY_HP,
+  makeEnemy,
+  sampleEnemySpawn,
+  stepEnemy,
+} from '../shared/enemies.js';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const DIST = join(ROOT, 'dist');
+// One authoritative heightfield: bake the LAAS GPU terrain once and have the
+// server read the same bytes the browser renders. Without this the room would
+// still be running terraform's old pure-function world.
+const HEIGHTMAP = join(ROOT, 'public', 'terrain', 'laas-heightmap.bin');
+const hmBuf = readFileSync(HEIGHTMAP);
+installHeightmap(hmBuf.buffer.slice(hmBuf.byteOffset, hmBuf.byteOffset + hmBuf.byteLength));
+console.log('[room] baked heightfield installed', JSON.stringify(heightmapInfo()));
+// Trunks/rocks: same problem, same answer. The renderer scatters them on the
+// GPU, so the browser bakes the collision volumes once and the authority reads
+// the bytes. Without this the server's movement solver has no world to push
+// against and players walk through every tree.
+const OBSTACLES = join(ROOT, 'public', 'terrain', 'laas-obstacles.bin');
+const obBuf = readFileSync(OBSTACLES);
+installObstacles(obBuf.buffer.slice(obBuf.byteOffset, obBuf.byteOffset + obBuf.byteLength));
+console.log('[room] baked collision table installed', JSON.stringify(obstaclesInfo()));
+// Debug-panel settings persist here so panel tweaks survive page reloads. The
+// client POSTs the whole slider/toggle snapshot on every change (debounced); the
+// file is the record, localStorage on the client is only the offline fallback.
+const SETTINGS = join(ROOT, 'debug-settings.json');
+const PORT = Number(process.env.PORT || 8787);
+const HTTPS_PORT = Number(process.env.HTTPS_PORT || 8443);
+const TICK_MS = 1000 / TICK_RATE;
+/**
+ * P218: a client reports its live hand-bone muzzle crown every 30 Hz. The
+ * authority has no skeleton, so it trusts that point only inside a small
+ * sphere around its own fixed offset — enough for hand sway and the ~0.37 m
+ * rest-pose gap, too small to let a packet rewrite where a round can start.
+ */
+const MAX_MUZZLE_DRIFT = 0.8;
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.svg': 'image/svg+xml',
+  '.wasm': 'application/wasm',
+  '.ico': 'image/x-icon',
+};
+
+/** Live players by socket. */
+const players = new Map();
+let nextId = 1;
+/**
+ * P223: enemies live in their own Map and their own id space. Reusing either
+ * the players Map or its ids would let a projectile resolve a mob hit as a
+ * player (and let the snapshot diff delete a mob as an absent player).
+ */
+const enemies = new Map();
+const ENEMY_ID_BASE = 1_000_000;
+let nextEnemyId = ENEMY_ID_BASE;
+let tick = 0;
+/** P262: authority clock in real seconds — replaces `tick * dt`, which silently
+ * assumed every tick lasted exactly 1/30 s. Movement integration now uses the
+ * measured tick interval too, so the truth timeline matches real time and the
+ * client predictor (which integrates real frame times) stops disagreeing with
+ * the server by a few ms every tick. */
+let simTime = 0;
+// P262: performance.now(), not Date.now() — Windows Date.now() quantizes to
+// the ~15.6 ms timer tick, so the 30 Hz gate check itself jittered between
+// 31/47 ms real intervals while simulate() kept a constant dt. Truth samples
+// then landed unevenly in time and every client correction low-pass kept
+// tugging the predicted position (measured ±28 % instantaneous speed wobble).
+let lastTick = performance.now();
+let shots = 0;
+/** Shots that connected, and how many were headshots — read from /health. */
+let hitsLanded = 0;
+let headshots = 0;
+/** Scratch list for castShot: rebuilt per shot, never sent anywhere. */
+const targets = [];
+/** Rounds in flight. Positions are never broadcast: clients integrate their own
+ *  copy from the launch event, so the wire stays one small message per shot. */
+const rounds = [];
+let roundId = 1;
+/** Hard cap. A full-auto 8-player exchange is ~13 rounds alive at 780 m/s. */
+const MAX_ROUNDS = 256;
+/** Scratch for the per-round target list and the aim point. */
+const roundTargets = [];
+const aimScratch = [0, 0, 0];
+/** Scratch for the broadcast muzzle position; shots allocate nothing. */
+const muzzleOut = [0, 0, 0];
+/** Last backend report posted by a client (why it is on WebGL2, if it is). */
+let lastGpu = null;
+/**
+ * The Sun/Moon/star clock lives here, NOT in the browser. Every client predicts
+ * between broadcasts so the sky moves smoothly, but this object is the truth.
+ * Startup seeds it from the panel's saved snapshot, extrapolated from savedAt
+ * so a server restart does not rewind the night.
+ */
+const savedClock = await readFile(SETTINGS, 'utf8')
+  .then((body) => { try { return JSON.parse(body); } catch { return null; } })
+  .catch(() => null);
+const timeState = timeStateFromSaved(savedClock);
+/** A panel edit sends `timeSet`; the reply goes to EVERY connected client. */
+function broadcastTime() {
+  broadcast(timeMessage(timeState));
+}
+
+/** Pick a spawn point. P145: the old ring (6-22 m around the origin) dropped a
+ *  respawned body right next to whoever had just killed them. Now: rejection
+ *  sampling over the island that keeps SPAWN_CLEARANCE (100 m) from every
+ *  LIVING player; both call sites exclude the spawnee themselves for free (a
+ *  respawning body is still `dead` here, a connecting one is not yet in the
+ *  map). Constraints per candidate: dry land (trees use the same 1.6 m water
+ *  line) and pushed clear of trunks/rocks. If 64 draws cannot honour the
+ *  clearance (crowded island), the best-scoring draw wins instead of failing. */
+function spawnPoint() {
+  const lim = WORLD_HALF - 30;
+  let best = null;
+  let bestScore = -1;
+  for (let i = 0; i < 64; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const r = Math.sqrt(Math.random()) * lim; // uniform over the disc
+    const x = Math.cos(a) * r;
+    const z = Math.sin(a) * r;
+    if (terrainHeight(x, z) < waterLevel(x, z) + 0.6) continue; // not in the water
+    // P227: a spawn on a slide face would start moving before the player
+    // touches a key — the heightfield equivalent of Rapier's non-slip filter.
+    if (slopeDegAt(x, z) > SLOPE_SLIDE_MIN_DEG) continue;
+    let score = Infinity;
+    for (const { player: other } of players.values()) {
+      if (other.dead) continue;
+      const d = Math.hypot(other.x - x, other.z - z);
+      if (d < score) score = d;
+    }
+    if (score >= SPAWN_CLEARANCE) {
+      best = [x, z];
+      break;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = [x, z];
+    }
+  }
+  if (!best) return [0, 0]; // island fully underwater — degenerate, keep old centre fallback
+  const [px, pz] = resolveObstacles(best[0], best[1], PLAYER_RADIUS);
+  return [px, pz];
+}
+
+function broadcast(message) {
+  const text = JSON.stringify(message);
+  for (const { ws } of players.values()) {
+    if (ws.readyState === 1) ws.send(text);
+  }
+}
+
+function snapshot() {
+  const list = [];
+  for (const { player, input } of players.values()) {
+    // 9th field: trigger level. Remote clients need it to lock the body facing
+    // to the aim while firing (and to free-look otherwise).
+    // 10th: weapon type. 11th: ADS level, so remotes mirror the `aim` pose.
+    const firing = input.fire && !player.dead ? 1 : 0;
+    list.push([player.id, +player.x.toFixed(2), +player.y.toFixed(2), +player.z.toFixed(2), +player.yaw.toFixed(2), +(player.pitch || 0).toFixed(2), Math.round(player.hp), player.dead ? 0 : 1, firing, player.weapon, player.aiming ? 1 : 0, player.torch ? 1 : 0]);
+  }
+  // P223: mobs ride in their OWN array. Old clients ignore an unknown key, so
+  // adding it cannot break the 12-column player shape. [id,x,y,z,yaw,hp,alive,kind]
+  const mobs = [];
+  for (const e of enemies.values()) {
+    mobs.push([e.id, +e.x.toFixed(2), +e.y.toFixed(2), +e.z.toFixed(2), +e.yaw.toFixed(2), Math.round(e.hp), e.dead ? 0 : 1, e.kind]);
+  }
+  // No bullets array any more: hitscan means the only thing a client needs to
+  // see a tracer is the shot event itself, which is ~10x smaller than a 30 Hz
+  // per-bullet position stream.
+  return { t: 'state', tick, players: list, mobs };
+}
+
+function damagePlayer(target, amount, attackerId) {
+  if (target.dead) return;
+  target.hp -= amount;
+  target.lastHit = tick;
+  broadcast({ t: 'hit', id: target.id, by: attackerId, hp: Math.max(0, Math.round(target.hp)) });
+  if (target.hp <= 0) {
+    target.hp = 0;
+    target.dead = true;
+    // P140: SECONDS -> ticks. The raw `tick + RESPAWN_SECONDS` respawned a body
+    // in 2.5 TICKS (~83 ms), cutting the death animation off before it started.
+    target.respawnAt = tick + RESPAWN_SECONDS * TICK_RATE;
+    broadcast({ t: 'down', id: target.id, by: attackerId });
+  }
+}
+
+/**
+ * P223: a downed mob stays in the Map as a corpse for a few seconds so every
+ * client sees the death pose. The ragdoll pass will replace that marker with a
+ * physics body; the AI and wire format do not need to change for it.
+ */
+function damageEnemy(e, amount, attackerId, head) {
+  if (e.dead) return;
+  e.hp -= amount;
+  broadcast({ t: 'mobHit', id: e.id, by: attackerId, hp: Math.max(0, Math.round(e.hp)), k: head ? 1 : 0 });
+  if (e.hp <= 0) {
+    e.hp = 0;
+    e.dead = true;
+    e.downAt = tick;
+    e.vx = 0;
+    e.vz = 0;
+    broadcast({ t: 'mobDown', id: e.id, by: attackerId });
+  }
+}
+
+/**
+ * Ammo state goes to the OWNER only: nobody else can act on it, so putting two
+ * numbers per player into the 30 Hz snapshot would be pure bandwidth. Every
+ * message carries the whole state (mag, spare, reloading) so a dropped frame
+ * cannot desync the HUD.
+ */
+function sendAmmo(entry) {
+  const { ws, player } = entry;
+  if (ws.readyState !== 1) return;
+  const w = weaponOf(player.weapon);
+  ws.send(
+    JSON.stringify({
+      t: 'ammo',
+      a: player.ammo,
+      r: player.reserve,
+      rl: player.reloadUntil ? 1 : 0,
+      d: w.reload,
+      w: player.weapon,
+      m: w.mag,
+    }),
+  );
+}
+
+/** Begin a reload unless it would do nothing. Safe to call every tick: the
+ *  client sends "R held" as a level, not an edge, and this is the debounce. */
+function startReload(entry) {
+  const { player } = entry;
+  // P171: a weapon swap owns the hands for its whole window — no reload can
+  // start (or auto-start on an empty mag) until the new gun is up.
+  if (player.dead || player.reloadUntil || (player.switchUntil || 0) > tick) return;
+  const w = weaponOf(player.weapon);
+  if (player.ammo >= w.mag || player.reserve <= 0) return;
+  player.reloadUntil = tick + Math.max(1, Math.round(w.reload * TICK_RATE));
+  sendAmmo(entry);
+}
+
+/** Swap the magazine. Called when the countdown reaches zero. */
+function finishReload(entry) {
+  const { player } = entry;
+  const w = weaponOf(player.weapon);
+  const take = Math.min(w.mag - player.ammo, player.reserve);
+  player.ammo += take;
+  player.reserve -= take;
+  player.reloadUntil = 0;
+  sendAmmo(entry);
+}
+
+/** Equip a new weapon: cancel any reload, swap to that weapon's OWN ammo pool.
+ *  P153: each weapon remembers its own mag/reserve across swaps — switching
+ *  away and back must NOT refill (that was a free-ammo exploit: dump 20 rounds,
+ *  flick 3 → 1, return to a full mag). A weapon never drawn yet starts full. */
+function switchWeapon(entry, type) {
+  const { player } = entry;
+  if (player.dead || !WEAPONS[type] || player.weapon === type) return;
+  // P171: one swap at a time. The client ignores requests inside its own
+  // window too, so this only stops a hostile/greedy client from stacking them.
+  if ((player.switchUntil || 0) > tick) return;
+  // Stash the outgoing weapon's counts before they are overwritten.
+  player.pools[player.weapon] = { ammo: player.ammo, reserve: player.reserve };
+  player.weapon = type;
+  player.reloadUntil = 0;
+  player.burst = 0;
+  // The animated swap owns the hands for SWITCH_SECONDS: fire, reload and ADS
+  // are refused until it expires (the client gates the identical window, so a
+  // predicted round can never be one the authority drops). The weapon TYPE flips
+  // immediately — the animation only decides when the gun appears.
+  player.switchUntil = tick + Math.max(1, Math.round(SWITCH_SECONDS * TICK_RATE));
+  const w = weaponOf(type);
+  const saved = player.pools[type];
+  player.ammo = saved ? Math.min(saved.ammo, w.mag) : w.mag;
+  player.reserve = saved ? saved.reserve : w.reserve;
+  player.lastFire = tick / TICK_RATE - w.cooldown; // no free shot on swap
+  broadcast({ t: 'weapon', id: player.id, w: type });
+  sendAmmo(entry);
+}
+
+function fire(player) {
+  shots++;
+  targets.length = 0;
+  for (const { player: other } of players.values()) {
+    if (other.id !== player.id) targets.push(other);
+  }
+  // P223: mobs are valid ballistic targets too. They carry the same
+  // {id,x,y,z,dead} shape `castSegment` needs, in a disjoint id space.
+  for (const e of enemies.values()) if (!e.dead) targets.push(e);
+
+  // The crosshair decides where the round is pointed, the rifle decides where it
+  // starts. P218: the rifle's start is the client's live muzzle crown, not the
+  // skeleton-free fixed offset — that point used to sit 26-37 cm beside the gun
+  // on screen. Everything after launch is a projectile: see `stepRounds`.
+  const view = viewPoint(
+    player.x,
+    player.y,
+    player.z,
+    // P213h: no rotational climb — the kick is a purely positional (visual)
+    // shove on the client, so the authority fires from the bare aim.
+    player.yaw,
+    player.pitch || 0,
+    player.aiming ? ADS_BOOM : CAMERA_DISTANCE,
+    targets,
+    shotOut,
+  );
+  aimPoint(view, aimScratch);
+  muzzlePoint(player.x, player.y, player.z, player.yaw, muzzleOut);
+  // P218: use the reported crown when it is plausible for this body. A stale
+  // packet from before a respawn, a bad frame, or a hostile client all fail the
+  // drift check and fall back to the fixed (panel-tuned) offset.
+  const live = player.muzzleWorld;
+  if (Array.isArray(live) && live.length === 3
+    && live.every(Number.isFinite)
+    && Math.hypot(live[0] - muzzleOut[0], live[1] - muzzleOut[1], live[2] - muzzleOut[2]) <= MAX_MUZZLE_DRIFT) {
+    muzzleOut[0] = live[0];
+    muzzleOut[1] = live[1];
+    muzzleOut[2] = live[2];
+  }
+
+  let dx = aimScratch[0] - muzzleOut[0];
+  let dy = aimScratch[1] - muzzleOut[1];
+  let dz = aimScratch[2] - muzzleOut[2];
+  const len = Math.hypot(dx, dy, dz) || 1;
+  dx /= len;
+  dy /= len;
+  dz /= len;
+
+  const w = weaponOf(player.weapon);
+  // Tracer mix, NATO style: every 5th round glows, and the last three of the
+  // magazine all burn — the classic low-ammo warning. The server decides so
+  // every client renders the same rounds as tracers (clients only replay
+  // ballistics; they cannot know each other's magazine state). `player.ammo`
+  // was already decremented by the caller, so the shot being fired is round
+  // `w.mag - player.ammo` (1-based) of the magazine.
+  const shotNumber = w.mag - player.ammo;
+  // Tracer mix (per SHELL for multi-pellet weapons — P150m2 made that
+  // explicit: a glowing shell has ALL its pellets glow via `ds`, but a
+  // non-mix shell stays dark, one dark volley reads correctly as ball ammo).
+  // P154, 2026-11-28: rifles run the NATO mix brightened one notch (every
+  // 4th round instead of every 5th, the last three of the magazine still all
+  // burn). Buckshot keeps no NATO discipline — real shells rarely carry
+  // tracers, so the game spreads an even third of the shells glowing instead
+  // of borrowing the magazine-end warning that only means something in a
+  // box-fed rifle.
+  const pellets = w.pellets || 1;
+  const tracer = pellets > 1
+    ? shotNumber % 3 === 0
+    : shotNumber % 4 === 0 || shotNumber > w.mag - 3;
+  // The cone the client draws is the cone the authority fires: same weapon,
+  // position (speed/ADS), quick-fire count, crosshair range and breathing phase.
+  // Speed and drag are the cartridge's own, not a global constant.
+  const scope = {
+    aiming: player.aiming,
+    speed: Math.hypot(player.vx, player.vz),
+    burst: player.burst || 0,
+    distance: view.dist,
+    breath: breathFactor(player.id),
+  };
+  const firstRound = rounds.length;
+  let headX = dx, headY = dy, headZ = dz;
+  // P150m: every pellet's launched direction goes on the wire so remote
+  // clients can fan the tracer volley out exactly where the authority flies.
+  const pelletDirs = [];
+  for (let p = 0; p < pellets; p++) {
+    // Build the jitter in the plane PERPENDICULAR to the barrel: a world-fixed
+    // offset put half the spread along the flight line and collapsed the
+    // impact pattern into a line (P138). P162: `pellet` tells spreadAngles
+    // which pellet of the shell this is, so every pellet shares ONE aim-error
+    // centre (from the shot seed) under its own fixed barrel cone.
+    scope.pellet = p;
+    const [sx, sy, sz] = spreadOffset(player.weapon,
+      player.lastFire * 1000 + p * PELLET_SEED_STEP + roundId, scope, [dx, dy, dz]);
+    const pdx = dx + sx, pdy = dy + sy, pdz = dz + sz;
+    const pl = Math.hypot(pdx, pdy, pdz) || 1;
+    if (p === 0) { headX = pdx / pl; headY = pdy / pl; headZ = pdz / pl; }
+    pelletDirs.push([+ (pdx / pl).toFixed(5), + (pdy / pl).toFixed(5), + (pdz / pl).toFixed(5)]);
+    const round = {
+      id: roundId++,
+      owner: player.id,
+      x: muzzleOut[0],
+      y: muzzleOut[1],
+      z: muzzleOut[2],
+      vx: pdx / pl * w.speed,
+      vy: pdy / pl * w.speed,
+      vz: pdz / pl * w.speed,
+      drag: w.drag,
+      damage: w.damage,
+      weapon: player.weapon,
+      born: tick,
+      target0: view.target,
+      head0: view.head ? 1 : 0,
+    };
+    rounds.push(round);
+  }
+  if (rounds.length > MAX_ROUNDS) rounds.splice(0, rounds.length - MAX_ROUNDS);
+
+  // Launch event only. Clients replay the same integration from their own hand
+  // bone, so no position stream is needed for anyone to see the round fly.
+  const head = rounds[firstRound];
+  broadcast({
+    t: 'shot',
+    id: player.id,
+    b: head.id,
+    o: [+head.x.toFixed(2), +head.y.toFixed(2), +head.z.toFixed(2)],
+    // P138: the wire carries the ACTUAL launched direction (with jitter), not
+    // the bare centre line. Remote tracers must fan out exactly where the
+    // authoritative rounds fly, or the dust lands away from the streak.
+    d: [+headX.toFixed(5), +headY.toFixed(5), +headZ.toFixed(5)],
+    s: w.speed,
+    k: w.drag,
+    w: player.weapon,
+    n: pellets,
+    g: tracer ? 1 : 0,
+    // P150m: per-pellet directions for multi-pellet weapons (head is ds[0],
+    // identical to `d`); slugs/ rifles omit it and keep the old shape.
+    ...(pellets > 1 ? { ds: pelletDirs } : {}),
+  });
+}
+
+/**
+ * Integrate every round in flight and resolve what it hits.
+ *
+ * Runs after the players moved, so a body is swept from where it stood at the
+ * start of the tick to where it stands now — that is the whole point of doing
+ * this per tick instead of as a ray.
+ */
+function stepRounds(dt) {
+  for (let i = rounds.length - 1; i >= 0; i--) {
+    const round = rounds[i];
+    roundTargets.length = 0;
+    for (const { player } of players.values()) {
+      if (player.id !== round.owner && !player.dead) roundTargets.push(player);
+    }
+    for (const e of enemies.values()) if (!e.dead) roundTargets.push(e);
+
+    if (!stepRound(round, dt, roundTargets, shotOut)) {
+      if (tick - round.born > BULLET_FLIGHT * TICK_RATE) rounds.splice(i, 1);
+      continue;
+    }
+
+    if (shotOut.target) {
+      const victim = players.get(shotOut.target)?.player;
+      const mob = enemies.get(shotOut.target);
+      if (victim || mob) {
+        hitsLanded++;
+        if (shotOut.head) headshots++;
+        const amount = (round.damage ?? BULLET_DAMAGE) * (shotOut.head ? HEAD_MULT : 1);
+        if (victim) damagePlayer(victim, amount, round.owner);
+        else damageEnemy(mob, amount, round.owner, shotOut.head);
+      }
+    }
+
+    broadcast({
+      t: 'impact',
+      b: round.id,
+      o: [+shotOut.x.toFixed(2), +shotOut.y.toFixed(2), +shotOut.z.toFixed(2)],
+      // `t` is the WIRE MESSAGE TYPE for every other packet; a second `t` key
+      // here silently overwrote 'impact' with the victim id, so the client's
+      // switch never dispatched this message at all. Rename the payload field.
+      v: shotOut.target,
+      k: shotOut.head ? 1 : 0,
+      // P142: surface kind (2 trunk, 3 rock) + surface normal, so every client
+      // can stamp a bullet-hole decal flat on the bark/stone. 0 = terrain.
+      s: shotOut.kind === 2 || shotOut.kind === 3 ? shotOut.kind : 0,
+      n: shotOut.kind >= 2
+        ? [+shotOut.nx.toFixed(3), +shotOut.ny.toFixed(3), +shotOut.nz.toFixed(3)]
+        : undefined,
+    });
+    rounds.splice(i, 1);
+  }
+}
+
+/** dt: MEASURED tick interval in seconds (clamped 20–50 ms) — P262. A constant
+ *  1/30 s against jittering real intervals left a ±6 % speed ripple on the
+ *  truth timeline that client-side correction low-passes kept smoothing after. */
+function simulate(dt) {
+  simTime += dt;
+  tick++;
+
+  // One authority for the sky. 0.5 s between broadcasts is plenty: the client
+  // advances locally at the same rate and only needs a periodic correction.
+  timeState.hours = advanceHours(timeState.hours, dt, timeState.speed);
+  if (tick % 15 === 0) broadcastTime();
+
+  for (const entry of players.values()) {
+    const { player, input } = entry;
+    if (player.dead) {
+      if (tick >= player.respawnAt) {
+        const [sx, sz] = spawnPoint();
+        player.x = sx;
+        player.z = sz;
+        player.y = terrainHeight(sx, sz);
+        player.vx = 0;
+        player.vz = 0;
+        player.hp = MAX_HP;
+        player.dead = false;
+        // A fresh life starts with a full loadout, so running dry is a
+        // consequence inside one engagement rather than a permanent handicap.
+        // P153: that includes every per-weapon ammo pool — a new life resets
+        // the whole loadout, not just the gun in hand.
+        {
+          const rw = weaponOf(player.weapon);
+          player.ammo = rw.mag;
+          player.reserve = rw.reserve;
+          player.pools = {};
+        }
+        player.reloadUntil = 0;
+        player.switchUntil = 0;
+        player.lastFire = 0;
+        player.burst = 0;
+        player.firePrev = false;
+        // A dead body's queued shot reports are stale: drop them.
+        input.shotQueue = 0;
+        // P218: a muzzle reported at the old spawn must not seed the new life.
+        player.muzzleWorld = null;
+        broadcast({ t: 'spawn', id: player.id, x: sx, y: player.y, z: sz });
+        sendAmmo(entry);
+      }
+      continue;
+    }
+
+    // Quick-fire sway recovers over the weapon's own clock (P160: a heavy
+    // recoiling gun settles visibly slower — MARKSMAN 1.3 s vs SMG 0.3 s);
+    // the same counter feeds the cone the shooter sees and the one the
+    // authority fires.
+    player.burst = Math.max(0, (player.burst || 0) - dt / weaponOf(player.weapon).recovery);
+    // P171: the animated swap gate expires on the tick it was set for.
+    if (player.switchUntil && tick >= player.switchUntil) player.switchUntil = 0;
+    // REWARD-style run-and-gun: movement and fire are independent now.
+    player.aiming = !!input.aiming && !player.dead && !player.switchUntil;
+    // P218: last validated packet wins; fire() applies the drift gate against
+    // the body's CURRENT position, so a lagged packet cannot teleport a round.
+    player.muzzleWorld = input.muzzle;
+    const fireInput = passInput(player, input);
+    stepPlayer(player, fireInput, dt);
+
+    // Reload bookkeeping runs before the trigger (P141): a manual R must
+    // interrupt fire on the same tick instead of spending one more round. The
+    // empty-mag auto path is safe here because the CLIENT only latches the
+    // auto-reload after an `ammo` message confirmed the mag is empty — the old
+    // predicted-mag latch arrived one tick before the authority discharged the
+    // last round, `startReload` ran with ammo=1, the trigger branch was masked
+    // by `reloadUntil`, the bullet was never fired and the HUD read 1 through
+    // the whole reload. Server + client halves ship together.
+    if (player.reloadUntil) {
+      if (tick >= player.reloadUntil) finishReload(entry);
+    } else if (input.reload) {
+      startReload(entry);
+    }
+
+    // Run-and-gun: no stationary gate. Cooldown/mag come from the loadout.
+    // P256: shots are EVENT-driven now. The client's predicted shots arrive as
+    // a queue; each tick accepts at most one round, validated against the
+    // authority's own cooldown, ammo and gates. A cooldown that is not yet
+    // elapsed HOLDS the report (client interval is tick-quantized to be >= the
+    // raw cooldown, so it is accepted within 1-2 ticks) instead of dropping
+    // it — dropping is what made rapid taps lose rounds. Reports arriving
+    // during a reload/swap gate are stale (the client predicts those gates
+    // too, so this is only the <= 33 ms in-flight race): drop them and let
+    // the ammo packet pull the client back onto authority truth.
+    const w = weaponOf(player.weapon);
+    if (input.shotQueue > 0) {
+      if (player.reloadUntil || player.switchUntil) {
+        input.shotQueue = 0;
+        sendAmmo(entry);
+      } else if (simTime - player.lastFire >= w.cooldown) {
+        input.shotQueue--;
+        if (player.ammo <= 0) {
+          startReload(entry);
+        } else {
+          player.lastFire = simTime;
+          player.burst = Math.min(8, (player.burst || 0) + 1);
+          player.ammo--;
+          fire(player);
+          sendAmmo(entry);
+        }
+      }
+    }
+
+    if (player.hp < MAX_HP && tick - player.lastHit > REGEN_DELAY * TICK_RATE) {
+      player.hp = Math.min(MAX_HP, player.hp + REGEN_RATE * dt);
+    }
+  }
+
+  simulateEnemies(dt);
+
+  // After the move, so each body is swept along the path it just walked.
+  stepRounds(dt);
+}
+
+/**
+ * P223: spawn on the island fringe, seek the closest living player, claw at
+ * contact. Every decision is authority-side; clients only interpolate the
+ * snapshot. Corpses linger for the death pose until the ragdoll pass replaces
+ * them (`mobDown` is that future hook).
+ */
+function simulateEnemies(dt) {
+  const livingPlayers = [];
+  for (const { player } of players.values()) if (!player.dead) livingPlayers.push(player);
+
+  // Spawn on a cadence, capped. No mobs until somebody is actually online.
+  if (livingPlayers.length && tick % Math.round(ENEMY_SPAWN_INTERVAL * TICK_RATE) === 0) {
+    let alive = 0;
+    for (const e of enemies.values()) if (!e.dead) alive++;
+    if (alive < ENEMY_MAX_ALIVE) {
+      const spot = sampleEnemySpawn(livingPlayers);
+      if (spot) {
+        const id = nextEnemyId++;
+        const e = makeEnemy(id, spot[0], spot[1], tick);
+        enemies.set(id, e);
+        broadcast({ t: 'mobSpawn', id, x: e.x, y: e.y, z: e.z });
+      }
+    }
+  }
+
+  for (const [id, e] of enemies) {
+    if (e.dead) {
+      if (tick - e.downAt > ENEMY_CORPSE_SECONDS * TICK_RATE) enemies.delete(id);
+      continue;
+    }
+    // Closest living player by planar distance (upstream Z3D's choice).
+    let target = null;
+    let best = Infinity;
+    for (const p of livingPlayers) {
+      const d = Math.hypot(p.x - e.x, p.z - e.z);
+      if (d < best) { best = d; target = p; }
+    }
+    stepEnemy(e, target, enemies.values(), dt, TICK_RATE);
+    // Claw at contact, on the mob's own cooldown.
+    if (target && best <= ENEMY_ATTACK_RANGE && tick >= e.nextAttack) {
+      e.nextAttack = tick + Math.round(ENEMY_ATTACK_COOLDOWN * TICK_RATE);
+      damagePlayer(target, ENEMY_ATTACK_DAMAGE, e.id);
+      broadcast({ t: 'mobAttack', id: e.id, by: target.id });
+    }
+  }
+}
+
+const handler = async (req, res) => {
+  try {
+    const url = new URL(req.url || '/', 'http://localhost');
+    if (url.pathname === '/api/gpu') {
+      // The client tells the server why it landed on WebGL2, so the reason can be
+      // read from /health without asking anyone to copy a console line.
+      if (req.method === 'POST') {
+        const chunks = [];
+        for await (const c of req) chunks.push(c);
+        try {
+          lastGpu = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        } catch {
+          lastGpu = { note: 'unparsable report' };
+        }
+        res.writeHead(204).end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(lastGpu));
+      return;
+    }
+    if (url.pathname === '/health') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          players: players.size,
+          tick,
+          shots,
+          hits: hitsLanded,
+          headshots,
+          rounds: rounds.length,
+          gpu: lastGpu,
+          dayNight: { ...timeState },
+          roster: [...players.values()].map(({ player, input }) => ({
+            id: player.id,
+            pos: [player.x.toFixed(2), player.y.toFixed(2), player.z.toFixed(2)],
+            vel: [player.vx.toFixed(2), player.vz.toFixed(2)],
+            hp: Math.round(player.hp),
+            dead: player.dead,
+            lastFire: +player.lastFire.toFixed(2),
+            ammo: player.ammo,
+            reserve: player.reserve,
+            reloading: player.reloadUntil ? 1 : 0,
+            input: { mx: input.mx, mz: input.mz, fire: input.fire, reload: input.reload, pitch: input.pitch },
+          })),
+        }),
+      );
+      return;
+    }
+
+    if (url.pathname === '/tp') {
+      // Dev helper: /tp?id=2&x=10&z=-4 puts a player somewhere (tests, screenshots).
+      const entry = players.get(Number(url.searchParams.get('id')));
+      if (entry) {
+        const x = Number(url.searchParams.get('x') ?? 0);
+        const z = Number(url.searchParams.get('z') ?? 0);
+        entry.player.x = x;
+        entry.player.z = z;
+        entry.player.y = terrainHeight(x, z);
+        entry.player.vx = 0;
+        entry.player.vz = 0;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: !!entry, roster: [...players.values()].map(({ player }) => [player.id, player.x, player.z]) }));
+      return;
+    }
+
+    if (url.pathname === '/api/debug-settings') {
+      // GET: hand back the saved panel snapshot (404 when none was written yet).
+      if (req.method === 'GET') {
+        const body = await readFile(SETTINGS, 'utf8').catch(() => null);
+        if (body === null) {
+          res.writeHead(404).end('{}');
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(body);
+        return;
+      }
+      // POST: replace the file with the client's snapshot.
+      if (req.method === 'POST') {
+        const chunks = [];
+        for await (const c of req) chunks.push(c);
+        let parsed;
+        try {
+          parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        } catch {
+          res.writeHead(400).end('bad json');
+          return;
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          res.writeHead(400).end('expected object');
+          return;
+        }
+        parsed.savedAt = new Date().toISOString();
+        await writeFile(SETTINGS, JSON.stringify(parsed, null, 2) + '\n', 'utf8');
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(405).end('method not allowed');
+      return;
+    }
+
+    let rel = decodeURIComponent(url.pathname);
+    if (rel === '/' || rel === '') rel = '/index.html';
+    const file = normalize(join(DIST, rel));
+    if (!file.startsWith(DIST)) {
+      res.writeHead(403).end('forbidden');
+      return;
+    }
+    const info = await stat(file).catch(() => null);
+    const target = info?.isFile() ? file : join(DIST, 'index.html');
+    const body = await readFile(target);
+    res.writeHead(200, {
+      'content-type': MIME[extname(target)] || 'application/octet-stream',
+      'cache-control': 'no-store',
+    });
+    res.end(body);
+  } catch (err) {
+    res.writeHead(500).end(String(err));
+  }
+};
+
+const server = createServer(handler);
+
+// WebSocket no longer binds to one HTTP server: it upgrades on BOTH the plain
+// HTTP listener (local dev, 8790) and the optional TLS listener (LAN players,
+// 8443) — a https:// page gives browsers the "secure context" they require
+// before handing out WebGPU, which plain http://<lan-ip> never gets.
+const wss = new WebSocketServer({ noServer: true });
+
+// TLS is enabled only when certs/key.pem + cert.pem exist (see certs/README).
+let tlsOpts = null;
+try {
+  tlsOpts = {
+    key: readFileSync(join(ROOT, 'certs', 'key.pem')),
+    cert: readFileSync(join(ROOT, 'certs', 'cert.pem')),
+  };
+} catch {
+  // No certs yet — http-only mode, LAN players fall back to WebGL2.
+}
+const httpsServer = tlsOpts ? createHttpsServer(tlsOpts, handler) : null;
+
+for (const srv of [server, ...(httpsServer ? [httpsServer] : [])]) {
+  srv.on('upgrade', (req, socket, head) => {
+    const { pathname } = new URL(req.url || '/', 'http://localhost');
+    if (pathname === '/ws') wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+    else socket.destroy();
+  });
+}
+
+wss.on('connection', (ws, req) => {
+  const id = nextId++;
+  const [sx, sz] = spawnPoint();
+  const name = `ranger-${id}`;
+  const player = makePlayer(id, name, sx, sz);
+  const input = { mx: 0, mz: 0, yaw: 0, pitch: 0, sprint: false, fire: false, reload: false, aiming: false, torch: false, muzzle: null };
+  const entry = { ws, player, input };
+  players.set(id, entry);
+
+  ws.send(JSON.stringify({ t: 'welcome', id, tick, spawn: [sx, player.y, sz], players: players.size }));
+  // Seed the clock BEFORE the first render: without this a fresh client would
+  // show its code default until the next half-second broadcast.
+  ws.send(JSON.stringify(timeMessage(timeState)));
+  // The client can only END a predicted reload on the server's `rl:0`. Every
+  // other ammo push is event-driven (fire/reload/switch/respawn), so a client
+  // that reconnects mid-reload used to keep `reloading=true` forever and go
+  // mute until it happened to switch weapons. Seed the authoritative state.
+  sendAmmo(entry);
+
+  ws.on('message', (raw) => {
+    let msg;
+    try {
+      msg = JSON.parse(raw.toString());
+    } catch {
+      return;
+    }
+    if (msg.t === 'input') {
+      input.mx = Math.max(-1, Math.min(1, msg.mx || 0));
+      input.mz = Math.max(-1, Math.min(1, msg.mz || 0));
+      input.yaw = Number(msg.yaw) || 0;
+      input.pitch = Math.max(-1.4, Math.min(1.2, Number(msg.pitch) || 0));
+      input.sprint = !!msg.sprint;
+      input.fire = !!msg.fire;
+      // P256: the client reports each PREDICTED shot as a count (`shot: N`),
+      // not just a held-trigger level. The authority drains this queue one
+      // round per tick against its own cooldown/ammo. A level alone let two
+      // independent metronomes (client frame clock vs authority tick clock)
+      // drift apart — players heard shots the authority never accepted and
+      // watched the mag snap around. The queue keeps the two ledgers 1:1.
+      input.shotQueue = Math.min(4, (input.shotQueue || 0) + (Number(msg.shot) || 0));
+      // A level, not an edge: `startReload` debounces by refusing no-op reloads,
+      // so a client that keeps R held costs nothing per tick.
+      input.reload = !!msg.reload;
+      input.aiming = !!msg.aiming;
+      // P146: flashlight is cosmetic — the server only echoes the level into
+      // the snapshot, it never gates combat on it.
+      input.torch = !!msg.torch;
+      // P218: millimetre-rounded world crown from the client's live hand bone.
+      // Only shape is checked here; the authority gates it against the body's
+      // own fixed offset at the moment of firing.
+      const live = msg.muzzle;
+      input.muzzle = Array.isArray(live) && live.length === 3 && live.every((v) => Number.isFinite(Number(v)))
+        ? [Number(live[0]), Number(live[1]), Number(live[2])]
+        : null;
+    } else if (msg.t === 'switch') {
+      switchWeapon(players.get(id), String(msg.w || ''));
+    } else if (msg.t === 'muzzle') {
+      // Debug-panel tuning: the client measures the rifle on screen, the server
+      // fires from the same point. Clamped in setMuzzleOffset, so a hostile
+      // message can only nudge the origin, not rewrite it.
+      setMuzzleOffset(Number(msg.r), Number(msg.f), Number(msg.u));
+    } else if (msg.t === 'shoulder') {
+      // Framing offset for the boom. Not cosmetic: `viewPoint` starts here, so
+      // the authoritative crosshair has to move with the client's slides.
+      setShoulderOffset(Number(msg.r), Number(msg.u));
+    } else if (msg.t === 'bloom') {
+      // P213g: F1 quick-fire bloom tuning. The client computes the same cone
+      // for its reticle, so the authority must ride the same slider or the
+      // drawn circle and the real spread part company. Clamped inside
+      // setBloomPerRecoil, so a hostile message cannot hose the spread.
+      setBloomPerRecoil(Number(msg.v));
+    } else if (msg.t === 'timeSet') {
+      // F1 时刻/速度/纬度/季节/循环/手动太阳 sliders write the server clock.
+      // The sender does NOT get a private reply: the broadcast goes to every
+      // client, so a room never ends up with two different skies.
+      const patch = sanitizeTimePatch(msg);
+      for (const [key, value] of Object.entries(patch)) timeState[key] = value;
+      if (Object.keys(patch).length) broadcastTime();
+    } else if (msg.t === 'ping') {
+      ws.send(JSON.stringify({ t: 'pong', c: msg.c }));
+    }
+  });
+
+  ws.on('close', () => {
+    players.delete(id);
+  });
+});
+
+// P262: poll every 1 ms (Windows clocks setInterval(8) onto the ~15.6 ms
+// timer tick, coarsening this gate to two-step 31/47 ms ticks). simulate()
+// still runs at TICK_RATE but integrates the MEASURED interval, so the truth
+// timeline matches real time.
+setInterval(() => {
+  const now = performance.now();
+  const elapsed = now - lastTick;
+  if (elapsed < TICK_MS - 1) return;
+  lastTick = now;
+  simulate(Math.min(0.05, Math.max(0.02, elapsed / 1000)));
+  broadcast(snapshot());
+}, 1);
+
+server.listen(PORT, () => {
+  console.log(`terrafront room server on http://127.0.0.1:${PORT}`);
+});
+if (httpsServer) {
+  httpsServer.listen(HTTPS_PORT, () => {
+    console.log(`terrafront LAN https on https://<lan-ip>:${HTTPS_PORT} (self-signed cert, players accept the warning once)`);
+  });
+}

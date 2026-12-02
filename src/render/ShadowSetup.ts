@@ -8,6 +8,7 @@
 import type { DirectionalLight, PerspectiveCamera, Texture } from 'three';
 import { CSMShadowNode } from 'three/addons/csm/CSMShadowNode.js';
 import { CachedCsmShadowNode } from './CsmCached';
+import { applyWorldMetricBias, nearHeavySplits } from './ShadowBias';
 import {
   Fn,
   If,
@@ -118,12 +119,25 @@ export function setupSunShadows(
     sun.castShadow = false;
     return { csm: null as unknown as CSMShadowNode };
   }
-  const maxFar = opts?.maxFar ?? 3200;
-  const lightMargin = opts?.lightMargin ?? 700;
+  // ?csmfar=N — cascade budget in metres. The vegetation caster cull is
+  // frustum-driven, so a shorter budget drops whole instance groups (one draw
+  // call each) AND sharpens the near cascades; this is the highest-leverage
+  // single number for shadow cost. ?csmmargin=N likewise for lightMargin.
+  const sq = new URLSearchParams(window.location.search);
+  const qnum = (k: string, d: number): number => {
+    const v = Number(sq.get(k));
+    return Number.isFinite(v) && v > 0 ? v : d;
+  };
+  const maxFar = opts?.maxFar ?? qnum('csmfar', 3200);
+  const lightMargin = opts?.lightMargin ?? qnum('csmmargin', 700);
   sun.castShadow = true;
   sun.shadow.mapSize.set(2048, 2048);
-  sun.shadow.bias = -0.00012;
-  sun.shadow.normalBias = 2.2;
+  // Seeds only: CSMShadowNode CLONES this shadow per cascade and the clones are
+  // then re-biased from their own texel size every refit (see ShadowBias.ts).
+  // The old pair (-0.00012 / 2.2 texels-as-metres) was tuned for 42 cm texels
+  // and erased a 1.8 m actor's shadow outright — do not restore it.
+  sun.shadow.bias = -0.00002;
+  sun.shadow.normalBias = 0.05;
   sun.shadow.radius = 1.15;
   // CSMShadowNode CLONES this shadow per cascade — its camera near/far are
   // inherited as the cascade depth range. The DirectionalLight default
@@ -151,17 +165,34 @@ export function setupSunShadows(
   // shadow-debug bisects: ?csmcasc=1 single cascade, ?csmfade=0 hard splits,
   // ?shadowcache=0 re-renders every cascade every frame (perf A/B)
   const q = new URLSearchParams(window.location.search);
+  // Near-heavy tessellation by default: ?csmsplit=practical restores three's
+  // practical split, ?csmnear=12,50,200 retunes the near field (metres).
+  const nearBreaks = (q.get('csmnear') ?? '')
+    .split(',')
+    .map(Number)
+    .filter((n) => Number.isFinite(n) && n > 0);
   const csmOpts = {
     cascades: Math.max(1, Math.min(4, Number(q.get('csmcasc') ?? 4))),
     maxFar,
-    mode: 'practical' as const,
+    mode: (q.get('csmsplit') === 'practical' ? 'practical' : 'custom') as 'practical' | 'custom',
     lightMargin,
+    customSplitsCallback: (amount: number, near: number, far: number, target: number[]): void =>
+      nearHeavySplits(amount, near, far, target, nearBreaks.length > 0 ? nearBreaks : undefined),
   };
   const csm =
     q.get('shadowcache') === '0'
       ? new CSMShadowNode(sun, csmOpts)
       : new CachedCsmShadowNode(sun, csmOpts);
   csm.fade = q.get('csmfade') !== '0';
+  // Per-cascade, world-metric bias (ShadowBias.ts). updateFrustums is the only
+  // event that changes a cascade's extent, so it is the only place that has to
+  // re-derive it — the instance-level wrapper covers both node classes, the
+  // lazy first fit inside CSMShadowNode._init, and this file's own refresh().
+  const refit = csm.updateFrustums.bind(csm);
+  csm.updateFrustums = (): void => {
+    refit();
+    applyWorldMetricBias(csm);
+  };
   (sun.shadow as unknown as { shadowNode: unknown }).shadowNode = csm;
 
   // CSMShadowNode contract: the APP must call updateFrustums() after camera

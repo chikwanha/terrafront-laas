@@ -1,0 +1,965 @@
+/**
+ * Terrafront gameplay layer on top of the LAAS engine.
+ *
+ * LAAS owns the WebGPU renderer, the procedural world and the post stack.
+ * This module owns the third-person player, the authoritative WebSocket room,
+ * skeletal avatars, the four weapon rigs, ballistics visuals and the Terrafront
+ * HUD. It deliberately reuses the original shared/ modules byte-for-byte so
+ * the server's movement, ballistics and reload rules stay authoritative.
+ */
+import { Vector3 } from 'three/webgpu';
+import type { Engine } from '../core/Engine';
+import type { LaasHooks } from '../core/Hooks';
+
+import {
+  HOLSTER_CLIP_OUT,
+  MUZZLE_SPEED,
+  aimPoint,
+  createHolsterGate,
+  shoulderPoint,
+  resetHolsterGate,
+  stepHolsterGate,
+  viewPoint,
+  weaponClipDistance,
+} from '../shared/combat.js';
+import {
+  CAMERA_DISTANCE,
+  MAG_SIZE,
+  PLAYER_SPEED,
+  RESERVE_AMMO,
+  SPRINT_MULT,
+  TICK_RATE,
+  aimOf,
+  makePlayer,
+  passInput,
+  stepPlayer,
+} from '../shared/movement.js';
+import {
+  PELLET_SEED_STEP,
+  SWITCH_IN_SECONDS,
+  SWITCH_SECONDS,
+  breathFactor,
+  spreadOffset,
+  spreadRadius,
+  weaponOf,
+} from '../shared/weapons.js';
+import {
+  SPRINT_PULL,
+  cameraBob,
+  cameraSettings,
+  kickCamera,
+  makeCameraShake,
+  recoilScale,
+  stepCameraShake,
+} from '../shared/camera.js';
+import { SEA_LEVEL, terrainHeight } from '../shared/terrain.js';
+
+import { Avatar, TORCH_ADAPT_MIN, preloadAvatarModel, setStandAimFade, setTorchAdaptation, tintFor } from '../client/player.js';
+import { MuzzleFx } from '../client/muzzleFx.js';
+import { sunState } from '../sky/dayNight.js';
+import { Net } from '../client/net.js';
+import { initGameRecorder } from '../client/recorder.js';
+import { Controls } from '../client/input.js';
+import { Tracers, type FlightTarget } from '../client/tracers.js';
+import { BulletHoles } from '../client/bulletHoles.js';
+import { EnemyAvatar } from '../client/enemyAvatar.js';
+import { audio } from '../client/audio.js';
+import { registerLight } from '../client/lightRegistry.js';
+
+const el = (id: string): HTMLElement => document.getElementById(id) as HTMLElement;
+
+const wrapPi = (a: number): number => {
+  let v = a;
+  while (v > Math.PI) v -= Math.PI * 2;
+  while (v <= -Math.PI) v += Math.PI * 2;
+  return v;
+};
+
+export interface TerrafrontGame {
+  /** LAAS scene has finished building — register its lights for avatars. */
+  bindSceneLights(): void;
+  update(dt: number): void;
+  setPose(p: [number, number, number], yaw?: number, pitch?: number): void;
+  getPose(): { p: [number, number, number]; yaw: number; pitch: number; fov: number };
+  lowCarry(on?: boolean): boolean;
+  /** Trigger-to-first-round posture gate, seconds. 0.07 = responsive, 0.22 = upstream. */
+  raiseReadyMs(): number;
+  setRaiseReady(seconds: number): void;
+  refs: Record<string, unknown>;
+}
+
+export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): TerrafrontGame {
+  const scene = engine.scene;
+  const camera = engine.camera;
+  const renderer = engine.renderer;
+
+  // ---------------------------------------------------------------- DOM/HUD
+  const overlay = el('overlay');
+  const hud = el('hud');
+  const hpFill = el('hp-fill');
+  const hitmark = el('hitmark');
+  const deadEl = el('dead');
+  const toastEl = el('toast');
+  const ammoMagEl = el('ammo-mag');
+  const ammoResEl = el('ammo-res');
+  const ammoNameEl = el('ammo-name');
+  const reloadBar = el('reload-bar');
+  const reloadFill = el('reload-fill');
+  const crosshairEl = el('crosshair');
+  const statsEl = el('stats');
+
+  let toastTimer = 0;
+  const toast = (text: string): void => {
+    toastEl.textContent = text;
+    toastEl.style.opacity = '1';
+    toastTimer = 2.2;
+  };
+  let hitTimer = 0;
+  let damageFlash = 0;
+
+  // ---------------------------------------------------------------- controls
+  const controls = new Controls(renderer.domElement as HTMLCanvasElement, overlay);
+
+  // Preload + decode the whole sound bank now, while the context is still
+  // suspended. decodeAudioData works on a suspended context, so by the time the
+  // player walks into the map every report is a decoded AudioBuffer and the
+  // first shot is not late (or missing) behind a fetch+decode. The click below
+  // only has to resume().
+  audio.warm();
+
+  // The copied HUD still has the "进入战场" card, but the original main.ts
+  // handler that dismissed it was never ported. Wire it here: without this the
+  // game renders behind a modal and looks frozen.
+  const playBtn = el('play') as HTMLButtonElement;
+  playBtn.addEventListener('click', () => {
+    audio.warm();
+    overlay.classList.add('hidden');
+    hud.classList.remove('hidden');
+    (renderer.domElement as HTMLCanvasElement).focus();
+    if (!controls.touchMode) {
+      const lock = (renderer.domElement as HTMLCanvasElement).requestPointerLock?.() as unknown as Promise<void> | undefined;
+      lock?.catch?.(() => { /* iframe / preview may refuse; canvas click retries */ });
+    }
+    toast(controls.touchMode
+      ? '左摇杆走 · 右摇杆瞄 · 按钮开火/机瞄'
+      : 'WASD 走 · 鼠标瞄准 · 左键开火 · 右键机瞄');
+  });
+
+  // Gameplay collision, spawn and ballistics are authoritative on the
+  // Terrafront heightfield. Expose the same surface to LAAS tooling instead of
+  // leaving the engine's own procedural field as a second, conflicting truth.
+  hooks.groundProbe = (x, z) => ({ ground: terrainHeight(x, z), water: SEA_LEVEL });
+  const me = makePlayer(0, 'you', 0, 0);
+  let meAlive = true;
+  let poseYaw = 0;
+  // P131b courtesy window (ported from terrafront): after a shot the body
+  // HOLDS the tactical aim pose for these many seconds, then drops back to
+  // locomotion. The port originally fired it to a constant 0.55 and NEVER
+  // decayed it, so the first shot latched the aim pose permanently.
+  const FACE_AIM_HOLD = 3;
+  let faceAimHold = 0;
+  let wasOrbiting = false;
+  let orbitMoveYaw = 0;
+  let sprintWeight = 0;
+  let raiseT = 0;
+  /**
+   * Seconds from "trigger pressed" to "a round may leave".
+   *
+   * The gate itself is deliberate and stays: the first round cannot leave
+   * before the rifle is shouldered. What was wrong is the duration — upstream
+   * 0.3 s, this port 0.22 s, which measured as 213 ms of dead trigger travel on
+   * every pull from the sling (120 ms and 180 ms taps produced no shot at all).
+   * This number and `standAimFade` in player.ts are kept equal so the gate never
+   * outruns the animation: the rifle looks shouldered exactly when it counts as
+   * shouldered. `setRaiseReady` writes both.
+   */
+  let raiseReady = 0.1;
+  /** Sling time. Kept exactly where upstream had it (0.22 s / 2) so a quick
+   *  re-press still starts from a low gun instead of a stale shoulder. */
+  const RAISE_DROP = 0.11;
+  let lowCarryForce: boolean | null = null;
+  let wallHolstered = false;
+  const holsterGate = createHolsterGate();
+
+  // ---------------------------------------------------------------- avatars
+  void preloadAvatarModel();
+  const meAvatar = new Avatar(tintFor(0), true);
+  scene.add(meAvatar.group);
+  MuzzleFx.camera = camera;
+  // F9 canvas recorder (terrafront main.ts): records the WebGPU canvas itself
+  // plus the game-audio tap, MP4 on Chrome 157+, WebM fallback. Own indicator
+  // DOM — independent of the HUD.
+  initGameRecorder(engine.renderer.domElement, toast);
+
+  const remotes = new Map<number, { avatar: Avatar; x: number; y: number; z: number; yaw: number; px: number; pz: number }>();
+  const mobs = new Map<number, { avatar: EnemyAvatar; x: number; y: number; z: number; yaw: number }>();
+  const tracers = new Tracers();
+  tracers.setCamera(camera);
+  scene.add(tracers.group);
+  const bulletHoles = new BulletHoles();
+  scene.add(bulletHoles.mesh);
+
+  // ---------------------------------------------------------------- scratch
+  const aimV = [0, 0, 0];
+  const aimWorld = [0, 0, 0];
+  const torchAimArr = [0, 0, 0];
+  const torchAim = new Vector3();
+  const muzzleWorld = new Vector3();
+  const muzzleUplink = new Vector3();
+  const shotDir = new Vector3();
+  const shotEnd = new Vector3();
+  const camAnchor = [0, 0, 0];
+  const camGoal = new Vector3();
+  // One baked LAAS heightfield is shared by renderer and authority: render Y
+  // IS terrainHeight, no offset needed.
+  const renderGround = (x: number, z: number): number => terrainHeight(x, z);
+  const camBob = { x: 0, y: 0, roll: 0 };
+  const camFwd = new Vector3();
+  const camRight = new Vector3();
+  const camUp = new Vector3();
+  const lookAt = new Vector3();
+  const camShake = makeCameraShake();
+  let bobPhase = 0;
+  let camDistSmooth = cameraSettings.hipBoom ?? 3.4;
+
+  // ---------------------------------------------------------------- weapon state
+  let weaponType = 'carbine';
+  let mag = MAG_SIZE;
+  let magServer = MAG_SIZE;
+  let reserve = RESERVE_AMMO;
+  let reloading = false;
+  let reloadLeft = 0;
+  let reloadDur = 2.1;
+  let reloadSeenServer = false;
+  let ammoDirty = true;
+  let dryToasted = false;
+  let torchOn = false;
+  let switchLeft = 0;
+  let switchTo = '';
+  let switchApplied = true;
+  // P256: server-mirrored shot clock. The authority validates every round
+  // against `now - lastFire >= cooldown` with a lastFire that PERSISTS across
+  // trigger taps; the old client metronome reset on release (so every tap
+  // fired immediately) and carried frame debt (so bursts drifted). Mirroring
+  // the authority's rule exactly — persistent timestamp, tick-quantized
+  // interval — makes the predicted stream and the accepted stream 1:1, and
+  // `pendingShots` reports each predicted round to the authority as an event.
+  let lastShotAt = -Infinity;
+  let pendingShots = 0;
+  const magPools = new Map<string, { mag: number; reserve: number }>();
+
+  const setWeaponType = (type: string): void => {
+    if (!weaponOf(type)) return;
+    if (switchLeft > 0 && !switchApplied && type === switchTo) return;
+    const oldType = weaponType;
+    const changed = weaponType !== type;
+    weaponType = type;
+    meAvatar.setWeapon(type);
+    if (!changed) return;
+    me.burst = 0;
+    const w = weaponOf(type);
+    // P256: save the PREDICTED mag, not `magServer` — the server-confirmed
+    // value lags up to one packet behind the shots the player already heard,
+    // and a swap in that window wrote the stale (higher) count back into the
+    // pool, minting a free round on the next swap-back. The very next ammo
+    // packet still pulls the pool onto authority truth either way.
+    magPools.set(oldType, { mag, reserve });
+    const saved = magPools.get(type);
+    mag = saved ? saved.mag : w.mag;
+    magServer = mag;
+    reserve = saved ? saved.reserve : w.reserve;
+    reloadSeenServer = false;
+    reloading = false;
+    reloadLeft = 0;
+    // The authority clears lastFire on a swap (`no free shot on swap`), so the
+    // mirrored client clock must clear too — the first pull after a swap fires.
+    lastShotAt = -Infinity;
+    meAvatar.setReloading(false, 0);
+    ammoDirty = true;
+  };
+
+  const startLocalReload = (): void => {
+    const w = weaponOf(weaponType);
+    if (reloading || mag >= w.mag || reserve <= 0) return;
+    reloading = true;
+    reloadLeft = w.reload;
+    reloadDur = w.reload;
+    meAvatar.setReloading(true, w.reload);
+    ammoDirty = true;
+  };
+
+  const requestWeapon = (type: string): void => {
+    if (!weaponOf(type) || weaponType === type || switchLeft > 0 || !meAlive) return;
+    switchTo = type;
+    switchApplied = false;
+    switchLeft = SWITCH_SECONDS;
+    if (reloading) {
+      reloading = false;
+      reloadLeft = 0;
+      meAvatar.setReloading(false, 0);
+      ammoDirty = true;
+    }
+    if (!meAvatar.startSwitch(type)) {
+      switchApplied = true;
+      switchLeft = 0;
+      setWeaponType(type);
+    }
+    net.sendSwitch(type);
+  };
+
+  // ---------------------------------------------------------------- network
+  const net = new Net();
+  net.connect();
+  net.onWelcome = (id) => {
+    hud.classList.remove('hidden');
+    toast('已连接房间');
+    const truth = net.players.get(id);
+    if (truth) {
+      me.x = truth.x;
+      me.y = truth.y;
+      me.z = truth.z;
+      poseYaw = truth.yaw;
+      controls.yaw = truth.yaw;
+    }
+  };
+  net.onTime = (msg) => {
+    // The room rebroadcasts every 0.5 s. Feed the world scene's *predicted*
+    // clock a correction instead of re-baking the sky: `onTimePacket` eases the
+    // error in over 0.25 s, so the sun moves continuously and no packet can
+    // produce a 10 ms bake spike. `setTimeOfDay` stays for explicit jumps
+    // (panel slider, bookmarks, probes).
+    //
+    // Debug scenes (gallery / shadowtest) only install `setTimeOfDay`, so keep
+    // the old rebuild-on-change path as the fallback — a scene that wants the
+    // smooth clock opts in by installing `onTimePacket`.
+    if (hooks.onTimePacket) { hooks.onTimePacket(msg); return; }
+    if (!hooks.setTimeOfDay) return;
+    if (Math.abs(msg.h - lastTimeOfDay) > 0.03) {
+      lastTimeOfDay = msg.h;
+      hooks.setTimeOfDay(msg.h);
+    }
+  };
+  let lastTimeOfDay = -1;
+  net.onHit = (msg) => {
+    if (msg.by === net.id) {
+      hitTimer = 0.12;
+      hitmark.style.opacity = '1';
+    }
+    if (msg.id === net.id) damageFlash = 0.35;
+  };
+  net.onDown = (msg) => {
+    if (msg.by === net.id) toast('击杀 +1');
+  };
+  net.onMobHit = (msg) => {
+    if (msg.by === net.id) {
+      hitTimer = 0.12;
+      hitmark.style.opacity = '1';
+    }
+    mobs.get(msg.id)?.avatar.hit();
+  };
+  net.onMobDown = (msg) => {
+    if (msg.by === net.id) toast('击杀 +1');
+  };
+  net.onAmmo = (msg) => {
+    if (msg.w) setWeaponType(msg.w);
+    const cap = weaponOf(msg.w || weaponType).mag;
+    const m = Math.min(msg.a, cap);
+    if (msg.w && switchLeft > 0 && !switchApplied && msg.w === switchTo) {
+      magPools.set(msg.w, { mag: m, reserve: msg.r });
+      return;
+    }
+    mag = m;
+    magServer = mag;
+    reloadSeenServer = msg.rl === 1;
+    reserve = msg.r;
+    if (msg.rl && !reloading) {
+      reloading = true;
+      reloadLeft = msg.d;
+      reloadDur = msg.d;
+      meAvatar.setReloading(true, msg.d);
+    } else if (!msg.rl && reloading) {
+      reloading = false;
+      dryToasted = false;
+      meAvatar.setReloading(false, 0);
+    }
+    ammoDirty = true;
+  };
+  net.onWeapon = (msg) => {
+    if (msg.id === net.id) setWeaponType(msg.w);
+  };
+  net.onShot = (msg) => {
+    if (msg.id === net.id || !Array.isArray(msg.o) || !Array.isArray(msg.d)) return;
+    const remote = remotes.get(msg.id);
+    shotEnd.set(msg.o[0], msg.o[1], msg.o[2]);
+    if (remote) {
+      remote.avatar.triggerFire(weaponOf(msg.w ?? 'carbine').cooldown);
+      remote.avatar.getMuzzleWorld(shotEnd);
+    }
+    shotDir.set(msg.d[0], msg.d[1], msg.d[2]);
+    audio.remoteShot(shotEnd.x, shotEnd.y, shotEnd.z, shotDir.x, shotDir.y, shotDir.z,
+      msg.s || MUZZLE_SPEED, msg.k ?? 0, msg.w ?? 'carbine', msg.id);
+    const glow = msg.g === undefined ? true : msg.g !== 0;
+    if (Array.isArray(msg.ds) && msg.ds.length > 1) {
+      for (const dir of msg.ds) {
+        if (!Array.isArray(dir) || dir.length < 3) continue;
+        shotDir.set(dir[0], dir[1], dir[2]);
+        tracers.launch(shotEnd, shotDir, msg.s || MUZZLE_SPEED, 0, glow, msg.k);
+      }
+    } else {
+      tracers.launch(shotEnd, shotDir, msg.s || MUZZLE_SPEED, msg.b, glow, msg.k);
+    }
+  };
+  net.onImpact = (msg) => {
+    if (!Array.isArray(msg.o)) return;
+    shotEnd.set(msg.o[0], msg.o[1], msg.o[2]);
+    tracers.impact(shotEnd, msg.v !== 0, msg.b);
+    if ((msg.s === 2 || msg.s === 3) && Array.isArray(msg.n)) {
+      bulletHoles.add(shotEnd.x, shotEnd.y, shotEnd.z, msg.n[0], msg.n[1], msg.n[2]);
+    }
+    const surface = msg.v !== 0 ? 'flesh' : msg.s === 2 ? 'tree' : msg.s === 3 ? 'rock' : 'ground';
+    audio.impact(shotEnd.x, shotEnd.y, shotEnd.z, surface);
+  };
+
+  // ---------------------------------------------------------------- targets / fire
+  const localTargets: FlightTarget[] = [];
+  const refreshTargets = (): FlightTarget[] => {
+    localTargets.length = 0;
+    for (const [id, p] of net.players) {
+      if (id === net.id) continue;
+      localTargets.push({ id, x: p.x, y: p.y, z: p.z, dead: !p.alive });
+    }
+    for (const [id, m] of net.mobs) {
+      localTargets.push({ id, x: m.x, y: m.y, z: m.z, dead: !m.alive });
+    }
+    return localTargets;
+  };
+
+  const launchLocalRound = (): void => {
+    const boom = controls.aiming && !wallHolstered ? 3.3 : CAMERA_DISTANCE;
+    const view = viewPoint(me.x, me.y, me.z,
+      controls.yaw, controls.pitch, boom, refreshTargets());
+    aimPoint(view, aimWorld);
+    meAvatar.getMuzzleWorld(muzzleWorld);
+    shotDir.set(aimWorld[0] - muzzleWorld.x, aimWorld[1] - muzzleWorld.y, aimWorld[2] - muzzleWorld.z).normalize();
+    const w = weaponOf(weaponType);
+    const n = w.mag - mag + 1;
+    const baseX = shotDir.x;
+    const baseY = shotDir.y;
+    const baseZ = shotDir.z;
+    const pellets = w.pellets || 1;
+    const seed = Math.floor(performance.now() * 1000);
+    const tracerRule = pellets > 1 ? n % 3 === 0 : n % 4 === 0 || n > w.mag - 3;
+    for (let p = 0; p < pellets; p++) {
+      const [sx, sy, sz] = spreadOffset(weaponType, seed + p * PELLET_SEED_STEP, {
+        aiming: controls.aiming,
+        speed: Math.hypot(me.vx, me.vz),
+        burst: me.burst,
+        distance: view.dist,
+        breath: breathFactor(me.id),
+        pellet: p,
+      }, [baseX, baseY, baseZ]);
+      shotDir.set(baseX + sx, baseY + sy, baseZ + sz).normalize();
+      tracers.launch(muzzleWorld, shotDir, w.speed, 0, tracerRule, w.drag);
+    }
+  };
+
+  // ---------------------------------------------------------------- server truth
+  let truthSmoothX = me.x;
+  let truthSmoothZ = me.z;
+  let truthSmoothInit = false;
+  /** QA/probe only: skip authority position correction so a teleported
+   *  probe can hold a fixed viewpoint for long measurements. hp/alive
+   *  still flow through. */
+  let truthFrozen = false;
+  let wasAlive = true;
+  let netAccum = 0;
+
+  // ---------------------------------------------------------------- key bindings
+  const onKey = (e: KeyboardEvent): void => {
+    if (e.repeat) return;
+    if (e.code === 'Digit1') requestWeapon('carbine');
+    else if (e.code === 'Digit2') requestWeapon('rifle');
+    else if (e.code === 'Digit3') requestWeapon('smg');
+    else if (e.code === 'Digit4') requestWeapon('shotgun');
+    else if (e.code === 'KeyR') {
+      if (controls.reload) startLocalReload();
+    }
+  };
+  window.addEventListener('keydown', onKey);
+
+  // ---------------------------------------------------------------- HUD
+  const hudTick = (dt: number): void => {
+    if (toastTimer > 0) {
+      toastTimer -= dt;
+      if (toastTimer <= 0) toastEl.style.opacity = '0';
+    }
+    if (hitTimer > 0) {
+      hitTimer -= dt;
+      if (hitTimer <= 0) hitmark.style.opacity = '0';
+    }
+    if (ammoDirty) {
+      ammoDirty = false;
+      const w = weaponOf(weaponType);
+      ammoMagEl.textContent = String(mag);
+      ammoResEl.textContent = String(reserve);
+      ammoNameEl.textContent = w.name;
+      reloadBar.style.display = reloading ? 'block' : 'none';
+    }
+    if (reloading) {
+      reloadFill.style.width = `${100 * (1 - reloadLeft / Math.max(0.01, reloadDur))}%`;
+    }
+    hpFill.style.width = `${Math.max(0, Math.min(100, me.hp))}%`;
+    deadEl.style.display = meAlive ? 'none' : 'block';
+    const spread = spreadRadius(weaponType, {
+      aiming: controls.aiming,
+      speed: Math.hypot(me.vx, me.vz),
+      burst: me.burst,
+      breath: breathFactor(me.id),
+    });
+    crosshairEl.style.setProperty('--gap', `${Math.max(2, spread * 900)}px`);
+    if (statsEl) statsEl.textContent = `${Math.round(engine.stats.fps)} fps`;
+  };
+
+  // ---------------------------------------------------------------- update
+  const update = (dt: number): void => {
+    controls.update(dt);
+
+    if (switchLeft > 0) {
+      switchLeft = Math.max(0, switchLeft - dt);
+      if (!switchApplied && switchLeft <= SWITCH_IN_SECONDS) {
+        switchApplied = true;
+        setWeaponType(switchTo);
+      }
+    }
+    const switching = switchLeft > 0;
+
+    // Holster gate: same probe and the same 0.09 s smoothing as the original.
+    if (meAlive && !switching) {
+      const clipBoom = controls.aiming && !wallHolstered ? 3.3 : CAMERA_DISTANCE;
+      const clipDist = weaponClipDistance(me.x, me.y, me.z, controls.yaw, controls.pitch, clipBoom, HOLSTER_CLIP_OUT);
+      wallHolstered = stepHolsterGate(holsterGate, clipDist, dt);
+      if (wallHolstered) faceAimHold = 0;
+    } else {
+      resetHolsterGate(holsterGate);
+      wallHolstered = false;
+    }
+    const aimHeld = controls.aiming && !wallHolstered;
+
+    const yaw = controls.yaw;
+    if (controls.orbiting && !wasOrbiting) orbitMoveYaw = poseYaw;
+    wasOrbiting = controls.orbiting;
+    const moveYaw = controls.orbiting ? orbitMoveYaw : yaw;
+    const fx = -Math.sin(moveYaw);
+    const fz = -Math.cos(moveYaw);
+    const rx = Math.cos(moveYaw);
+    const rz = -Math.sin(moveYaw);
+    const mx = rx * controls.move.x + fx * controls.move.y;
+    const mz = rz * controls.move.x + fz * controls.move.y;
+
+    const fireFaceReady = Math.abs(wrapPi(yaw - poseYaw)) <= 0.85;
+    const wantStance = (aimHeld || controls.fire || faceAimHold > 0)
+      && meAlive && !controls.sprint && !switching && !wallHolstered;
+    raiseT = Math.max(0, Math.min(1,
+      raiseT + (wantStance ? dt / raiseReady : -dt / RAISE_DROP)));
+    const fireRaiseReady = raiseT >= 1;
+
+    const moveInput = passInput(me, {
+      mx, mz, yaw, pitch: controls.pitch,
+      sprint: controls.sprint,
+      fire: controls.fire && meAlive && !switching && !wallHolstered,
+      aiming: aimHeld && meAlive && !switching,
+    });
+    if (meAlive) stepPlayer(me, moveInput, dt);
+
+    if (controls.torchToggle) {
+      controls.torchToggle = false;
+      torchOn = !torchOn;
+      controls.touchControls.setTorch(torchOn);
+    }
+    meAvatar.setTorch(torchOn && meAlive);
+    // Combat lamp daylight drowning (terrafront main.ts block, P150j/P150m):
+    // one sun-derived value drives the tracer lamp, the muzzle-flash lamp and
+    // torch eye adaptation. Fire is never OFF — midday drowns it (0.12 floor),
+    // night owns the scene. Consumed later this frame by setPose() (the
+    // muzzle lamp scales inside avatar update) and tracers.update().
+    tracers.darkness = 0.12 + 0.88 * Math.max(0, Math.min(1, (6 - sunState.elevationDeg) / 12));
+    MuzzleFx.darkness = tracers.darkness;
+    setTorchAdaptation(
+      TORCH_ADAPT_MIN
+      + (1 - TORCH_ADAPT_MIN) * Math.max(0, Math.min(1, (2 - sunState.elevationDeg) / 14)),
+    );
+
+    // Trigger. End-of-reload is server-only: `reloading` is cleared
+    // by the ammo packet, never by this local timer.
+    const activeWeapon = weaponOf(weaponType);
+    const shotInterval = Math.ceil(activeWeapon.cooldown * TICK_RATE) / TICK_RATE;
+    const triggerHeld = controls.fire && meAlive && !switching;
+    const nowS = performance.now() / 1000;
+    const shotDue = nowS - lastShotAt >= shotInterval;
+    const firing = triggerHeld && !reloading && !wallHolstered && mag > 0
+      && fireFaceReady && fireRaiseReady && shotDue;
+    if (reloading && reloadLeft > 0) reloadLeft = Math.max(0, reloadLeft - dt);
+    if (firing) {
+      lastShotAt = nowS;
+      pendingShots = Math.min(4, pendingShots + 1);
+      meAvatar.triggerFire(activeWeapon.cooldown);
+      // Report first: the muzzle flash, recoil and round all follow in this
+      // same frame, but the audio node is the only thing with a device queue.
+      audio.localShot(weaponType);
+      faceAimHold = FACE_AIM_HOLD;
+      me.burst = Math.min(8, me.burst + 1);
+      launchLocalRound();
+      kickCamera(camShake, recoilScale(activeWeapon, controls.aiming, Math.hypot(me.vx, me.vz)));
+      mag = Math.max(0, mag - 1);
+      ammoDirty = true;
+      if (mag === 0) startLocalReload();
+    } else if (!triggerHeld) {
+      dryToasted = false;
+    } else if (triggerHeld && mag <= 0 && !reloading) {
+      startLocalReload();
+      if (reserve <= 0 && !dryToasted) {
+        dryToasted = true;
+        toast('弹药耗尽');
+      }
+    }
+
+    // 30 Hz uplink with the real hand-bone muzzle.
+    netAccum += dt;
+    if (netAccum >= 1 / TICK_RATE) {
+      netAccum = 0;
+      meAvatar.getMuzzleWorld(muzzleUplink);
+      net.sendInput({
+        mx, mz, yaw, pitch: controls.pitch,
+        muzzle: [+muzzleUplink.x.toFixed(3), +muzzleUplink.y.toFixed(3), +muzzleUplink.z.toFixed(3)],
+        sprint: controls.sprint,
+        // P256: `fire` stays a LEVEL (server stance/snapshot use it), but the
+        // rounds themselves ride `shot` as an event count — one per predicted
+        // shot since the last uplink. That is what keeps the authority's
+        // accepted-round count equal to the shots the player actually heard.
+        fire: triggerHeld && fireFaceReady && fireRaiseReady && !wallHolstered,
+        shot: pendingShots,
+        reload: (controls.reload || (controls.fire && magServer <= 0)) && meAlive && !switching,
+        aiming: aimHeld && meAlive && !switching,
+        torch: torchOn,
+      });
+      pendingShots = 0;
+    }
+
+    // Authority correction: low-pass 30 Hz samples, snap only on respawn.
+    const truth = net.players.get(net.id);
+    if (truth) {
+      if (!truthSmoothInit) {
+        truthSmoothX = truth.x;
+        truthSmoothZ = truth.z;
+        truthSmoothInit = true;
+      }
+      if (!truthFrozen) {
+        const lp = 1 - Math.exp(-dt * 8);
+        truthSmoothX += (truth.x - truthSmoothX) * lp;
+        truthSmoothZ += (truth.z - truthSmoothZ) * lp;
+        const dist = Math.hypot(truthSmoothX - me.x, truthSmoothZ - me.z);
+        if (dist > 3.5) {
+          me.x = truth.x;
+          me.z = truth.z;
+          me.vx = 0;
+          me.vz = 0;
+          truthSmoothX = truth.x;
+          truthSmoothZ = truth.z;
+        } else {
+          const correct = 1 - Math.exp(-dt * 6);
+          me.x += (truthSmoothX - me.x) * correct;
+          me.z += (truthSmoothZ - me.z) * correct;
+        }
+      }
+      me.hp = truth.hp;
+      meAlive = truth.alive;
+      me.dead = !meAlive;
+      if (!meAlive && reloading) {
+        reloading = false;
+        reloadLeft = 0;
+        meAvatar.setReloading(false, 0);
+        ammoDirty = true;
+      }
+      if (meAlive && !wasAlive) {
+        magPools.clear();
+        switchLeft = 0;
+        truthSmoothInit = false;
+        // The authority clears lastFire on respawn; mirror it so the first
+        // pull on the new life is immediate.
+        lastShotAt = -Infinity;
+        pendingShots = 0;
+      }
+      wasAlive = meAlive;
+    }
+
+    // Body pose and animation.
+    // P131b/P133 (ported from terrafront main.ts): the post-shot courtesy
+    // window counts down every frame, and sprint OWNS the posture — while
+    // sprint is held the window and the tactical stance die outright, so
+    // "fire, release, then sprint inside the window" cannot leave the aim
+    // pose hanging on faceAimHold alone.
+    faceAimHold = Math.max(0, faceAimHold - dt);
+    if (controls.sprint) faceAimHold = 0;
+    const mySpeed = Math.hypot(me.vx, me.vz);
+    const sprinting = controls.sprint && mySpeed > 0.4;
+    const stanceAim = (aimHeld || controls.fire || faceAimHold > 0) && meAlive && !wallHolstered;
+    const coverCrab = wallHolstered && controls.aiming;
+    let want: number | null = null;
+    if (sprinting) want = Math.atan2(-me.vx, -me.vz);
+    else if (controls.orbiting) want = stanceAim ? yaw : null;
+    else if (stanceAim || coverCrab) want = yaw;
+    else if (mySpeed > 0.4) want = Math.atan2(-me.vx, -me.vz);
+    if (want !== null) {
+      poseYaw += wrapPi(want - poseYaw) * (1 - Math.exp(-dt * (sprinting ? 25 : 12)));
+    }
+    let moveRel = 0;
+    if (!sprinting && mySpeed > 0.05 && (mySpeed > 0.4 || coverCrab)) {
+      moveRel = wrapPi(Math.atan2(-me.vx, -me.vz) - poseYaw);
+    }
+    meAvatar.setAiming(stanceAim);
+    meAvatar.setLowCarry(lowCarryForce ?? (wallHolstered && meAlive));
+    document.body.classList.toggle('aiming', aimHeld && meAlive);
+    document.body.classList.toggle('orbiting', controls.orbiting && meAlive);
+
+    const myRenderY = me.y;
+    const crosshair = viewPoint(me.x, myRenderY, me.z, yaw, controls.pitch,
+      aimHeld ? 3.3 : CAMERA_DISTANCE, refreshTargets());
+    aimPoint(crosshair, torchAimArr);
+    torchAim.set(torchAimArr[0], torchAimArr[1], torchAimArr[2]);
+    // Death pose rides the same path as terrafront (main.ts setDead): without
+    // it a dead body keeps its last alive stance forever.
+    meAvatar.setDead(!meAlive);
+    meAvatar.setPose(me.x, myRenderY, me.z, poseYaw, mySpeed, dt, controls.pitch, moveRel, torchAim);
+    meAvatar.updateTorchGlare(camera, dt);
+
+    // Remote players and authority-owned mobs. Faithful terrafront main.ts
+    // port (P260): the simplified first-pass sync dropped the death pose, the
+    // swap gesture, torch glare, real travel speed and the yaw smoothing, so
+    // dead remotes stood around with torches and their walk clips ran at a
+    // fixed pace.
+    for (const [id, target] of net.players) {
+      if (id === net.id) continue;
+      let remote = remotes.get(id);
+      if (!remote) {
+        const avatar = new Avatar(tintFor(id));
+        scene.add(avatar.group);
+        remote = { avatar, x: target.x, y: target.y, z: target.z, yaw: target.yaw, px: target.x, pz: target.z };
+        remotes.set(id, remote);
+      }
+      const k = 1 - Math.exp(-dt * 13);
+      remote.px = remote.x;
+      remote.pz = remote.z;
+      remote.x += (target.x - remote.x) * k;
+      remote.y += (target.y - remote.y) * k;
+      remote.z += (target.z - remote.z) * k;
+      // Same locomotion rule as the local body: heading from the smoothed
+      // position delta while travelling, snapshot aim yaw only while aiming.
+      const mvx = remote.x - remote.px;
+      const mvz = remote.z - remote.pz;
+      // Speed from ACTUAL per-frame travel, not the lerp residual (the residual
+      // over-reports a walker ~5x and fast-forwards the clip).
+      const speed = Math.hypot(mvx, mvz) / Math.max(dt, 0.001);
+      const moving = target.alive && speed > 0.4;
+      const travelYaw = Math.atan2(-mvx, -mvz);
+      const want: number | null = target.aiming ? target.yaw : (moving ? travelYaw : null);
+      if (want !== null) {
+        let dy = want - remote.yaw;
+        while (dy > Math.PI) dy -= Math.PI * 2;
+        while (dy < -Math.PI) dy += Math.PI * 2;
+        remote.yaw += dy * k;
+      }
+      remote.avatar.setDead(!target.alive);
+      // P171: play the remote's swap gesture instead of popping the gun.
+      if (!remote.avatar.startSwitch(target.weapon)) remote.avatar.setWeapon(target.weapon);
+      // P146: the snapshot echoes everyone's torch level; dead bodies go dark
+      // inside the avatar (applyTorch), so this is just the flag handoff.
+      remote.avatar.setTorch(target.torch && target.alive);
+      remote.avatar.setAiming(target.aiming && target.alive);
+      const moveRel = moving ? wrapPi(travelYaw - remote.yaw) : 0;
+      remote.avatar.setPose(remote.x, remote.y, remote.z,
+        remote.yaw, speed, dt, target.pitch, moveRel);
+      remote.avatar.updateTorchGlare(camera, dt);
+    }
+    for (const [id, m] of net.mobs) {
+      let mob = mobs.get(id);
+      if (!mob) {
+        const avatar = new EnemyAvatar(id);
+        scene.add(avatar.group);
+        mob = { avatar, x: m.x, y: m.y, z: m.z, yaw: m.yaw };
+        mobs.set(id, mob);
+      }
+      const mobK = 1 - Math.exp(-dt * 13);
+      const dx = m.x - mob.x;
+      const dz = m.z - mob.z;
+      mob.x += dx * mobK;
+      mob.y += (m.y - mob.y) * mobK;
+      mob.z += dz * mobK;
+      const speed = Math.hypot(dx, dz) * mobK / Math.max(dt, 0.001);
+      if (speed > 0.05) {
+        const travelYaw = Math.atan2(-dx, -dz);
+        let dy = travelYaw - mob.yaw;
+        while (dy > Math.PI) dy -= Math.PI * 2;
+        while (dy < -Math.PI) dy += Math.PI * 2;
+        mob.yaw += dy * mobK;
+      } else {
+        let dy = m.yaw - mob.yaw;
+        while (dy > Math.PI) dy -= Math.PI * 2;
+        while (dy < -Math.PI) dy += Math.PI * 2;
+        mob.yaw += dy * mobK;
+      }
+      mob.avatar.setPose(mob.x, mob.y, mob.z,
+        mob.yaw, speed, dt, m.alive);
+    }
+    for (const id of [...remotes.keys()]) {
+      if (!net.players.has(id)) {
+        scene.remove(remotes.get(id)!.avatar.group);
+        remotes.delete(id);
+      }
+    }
+    for (const id of [...mobs.keys()]) {
+      if (!net.mobs.has(id)) {
+        scene.remove(mobs.get(id)!.avatar.group);
+        mobs.delete(id);
+      }
+    }
+
+    // Tracers / fx. (Audio listener is pushed after the camera pose below so
+    // remote pans are not a frame stale — a stale listener skews the delay and
+    // azimuth of every shot that lands this frame.)
+    tracers.update(dt, localTargets);
+
+    // Third-person boom. The shot ray uses the original fixed depths; the
+    // rendered boom uses cameraSettings, exactly like the source game.
+    const camSpeed = mySpeed;
+    const sprintMix = Math.min(1, Math.max(0, (camSpeed - PLAYER_SPEED) / (PLAYER_SPEED * (SPRINT_MULT - 1))));
+    const sprintEase = sprintMix * sprintMix * (3 - 2 * sprintMix);
+    sprintWeight += (sprintEase - sprintWeight) * (1 - Math.exp(-dt * 9));
+    const boom = aimHeld ? cameraSettings.adsBoom : cameraSettings.hipBoom + SPRINT_PULL * sprintWeight;
+    const fovGoal = (aimHeld ? cameraSettings.adsFov : cameraSettings.fov + cameraSettings.sprintFov * sprintWeight) + camShake.fov;
+    if (Math.abs(camera.fov - fovGoal) > 0.01) {
+      camera.fov += (fovGoal - camera.fov) * (1 - Math.exp(-dt * 12));
+      camera.updateProjectionMatrix();
+    }
+    const orbitYaw = yaw + controls.orbitYaw;
+    const orbitPitch = Math.max(-1.35, Math.min(1.3, controls.pitch + controls.orbitPitch));
+    shoulderPoint(me.x, myRenderY, me.z, yaw, camAnchor);
+    aimOf(orbitYaw, orbitPitch, aimV);
+    const desiredX = camAnchor[0] - aimV[0] * boom;
+    const desiredY = camAnchor[1] - aimV[1] * boom;
+    const desiredZ = camAnchor[2] - aimV[2] * boom;
+    let camX = desiredX;
+    let camY = Math.max(desiredY, renderGround(desiredX, desiredZ) + 1.1);
+    let camZ = desiredZ;
+    for (let s = 1; s <= 6; s++) {
+      const t = s / 6;
+      const sx = camAnchor[0] + (desiredX - camAnchor[0]) * t;
+      const sz = camAnchor[2] + (desiredZ - camAnchor[2]) * t;
+      const sy = camAnchor[1] + (desiredY - camAnchor[1]) * t;
+      const ground = renderGround(sx, sz);
+      if (sy < ground + 0.7) {
+        const back = Math.max(0.15, (s - 1) / 6);
+        camX = camAnchor[0] + (desiredX - camAnchor[0]) * back;
+        camZ = camAnchor[2] + (desiredZ - camAnchor[2]) * back;
+        camY = Math.max(renderGround(camX, camZ) + 1.1, camAnchor[1] + (desiredY - camAnchor[1]) * back);
+        break;
+      }
+    }
+    camGoal.set(camX, camY, camZ);
+    const gdx = camGoal.x - camAnchor[0];
+    const gdy = camGoal.y - camAnchor[1];
+    const gdz = camGoal.z - camAnchor[2];
+    const goalDist = Math.hypot(gdx, gdy, gdz);
+    camDistSmooth += (goalDist - camDistSmooth) * (1 - Math.exp(-dt * (goalDist < camDistSmooth ? 34 : 10)));
+    const distScale = goalDist > 1e-3 ? camDistSmooth / goalDist : 1;
+    camera.position.set(
+      camAnchor[0] + gdx * distScale,
+      camAnchor[1] + gdy * distScale,
+      camAnchor[2] + gdz * distScale,
+    );
+
+    stepCameraShake(camShake, dt);
+    bobPhase += (meAvatar.legCycles - bobPhase) * (1 - Math.exp(-dt * 18));
+    cameraBob(bobPhase, sprintWeight, aimHeld && meAlive, camBob);
+    camFwd.set(aimV[0], aimV[1], aimV[2]);
+    camRight.set(-camFwd.z, 0, camFwd.x).normalize();
+    camUp.crossVectors(camRight, camFwd);
+    camera.position
+      .addScaledVector(camRight, camShake.x + camBob.x)
+      .addScaledVector(camUp, camShake.y + camBob.y)
+      .addScaledVector(camFwd, camShake.z);
+    lookAt.set(
+      camera.position.x + camFwd.x * 10,
+      camera.position.y + camFwd.y * 10,
+      camera.position.z + camFwd.z * 10,
+    );
+    camera.lookAt(lookAt);
+    const camRoll = camShake.roll + camBob.roll;
+    if (camRoll) camera.rotateZ(camRoll);
+    camera.updateMatrixWorld();
+
+    // Listener last: matrixWorld is final now, so azimuth/up are exact for the
+    // sounds that were fired earlier in this same frame.
+    audio.update(camera);
+
+    hudTick(dt);
+  };
+
+  const game: TerrafrontGame = {
+    bindSceneLights: () => {
+      scene.traverse((obj: any) => {
+        if (obj?.isLight && obj !== (meAvatar as any).torchSpot) registerLight(obj);
+      });
+    },
+    update,
+    setPose: (p, y, pitch) => {
+      me.x = p[0];
+      me.y = p[1];
+      me.z = p[2];
+      if (y !== undefined) {
+        controls.yaw = y;
+        poseYaw = y;
+      }
+      if (pitch !== undefined) controls.pitch = pitch;
+      truthSmoothX = me.x;
+      truthSmoothZ = me.z;
+    },
+    getPose: () => ({
+      p: [camera.position.x, camera.position.y, camera.position.z],
+      yaw: controls.yaw,
+      pitch: controls.pitch,
+      fov: camera.fov,
+    }),
+    lowCarry: (on) => {
+      if (typeof on === 'boolean') lowCarryForce = on;
+      return lowCarryForce ?? wallHolstered;
+    },
+    raiseReadyMs: () => Math.round(raiseReady * 1000),
+    setRaiseReady: (seconds) => {
+      raiseReady = Math.max(0.02, Math.min(0.4, seconds));
+      // One number, two consumers: the trigger gate and the idle<->stance
+      // crossfade. Keep them locked or the rifle fires before it looks ready.
+      setStandAimFade(raiseReady);
+    },
+    refs: { engine, controls, net, me, meAvatar, tracers, bulletHoles, remotes, mobs },
+  };
+
+  engine.onUpdate((dt) => game.update(dt));
+
+  // QA surface, mirrors the original global for existing verification scripts.
+  Object.defineProperty(window, 'terrafront', {
+    configurable: true,
+    get: () => ({
+      ...game.refs,
+      audio,
+      lowCarry: game.lowCarry,
+      wallHolster: (v?: boolean) => (v === undefined ? wallHolstered : (wallHolstered = v)),
+      teleport: (x: number, z: number) => game.setPose([x, terrainHeight(x, z), z]),
+      freezeTruth: (v?: boolean) => {
+        if (typeof v === 'boolean') truthFrozen = v;
+        return truthFrozen;
+      },
+    }),
+  });
+
+  return game;
+}

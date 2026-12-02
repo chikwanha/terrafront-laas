@@ -1,0 +1,258 @@
+/**
+ * The wire. Server snapshots are the truth for everyone but the local player,
+ * whose position the client predicts and then quietly corrects.
+ */
+export interface NetPlayer {
+  id: number;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  pitch: number;
+  hp: number;
+  alive: boolean;
+  /** Trigger level from the server input; drives the remote body facing. */
+  fire: boolean;
+  /** Authoritative loadout weapon type (shared/weapons.js). */
+  weapon: string;
+  /** ADS level; remotes mirror the `aim` pose while this is true. */
+  aiming: boolean;
+  /** P146: chest flashlight on (cosmetic; the server just echoes it). */
+  torch: boolean;
+}
+
+/**
+ * P223: enemies use a separate id space and a separate Map. 8 columns:
+ * [id,x,y,z,yaw,hp,alive,kind]. `kind` is reserved for future archetypes.
+ */
+export interface NetEnemy {
+  id: number;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  hp: number;
+  alive: boolean;
+  kind: number;
+}
+
+type Input = {
+  mx: number;
+  mz: number;
+  yaw: number;
+  pitch: number;
+  sprint: boolean;
+  fire: boolean;
+  reload: boolean;
+  aiming: boolean;
+  /** P146: flashlight level, toggled on F. */
+  torch: boolean;
+  /**
+   * P218: the visual muzzle crown in world space, sampled from the live hand
+   * bone. The authority fires from this instead of its skeleton-free fixed
+   * offset, so the round actually leaves the barrel on screen in every pose.
+   * Millimetre-rounded to keep the 30 Hz uplink small; absent for old clients.
+   */
+  muzzle?: [number, number, number];
+  /**
+   * P256: predicted-shot event count since the last uplink. The authority
+   * drains it one round per tick against its own cooldown/ammo — a held
+   * trigger level alone let the client and authority metronomes drift, so
+   * heard shots and spent rounds parted company. `fire` remains the stance
+   * level; `shot` is what actually spends rounds.
+   */
+  shot?: number;
+};
+
+export class Net {
+  id = 0;
+  players = new Map<number, NetPlayer>();
+  /** P223: authority-owned mobs, never merged into `players`. */
+  mobs = new Map<number, NetEnemy>();
+  connected = false;
+  onWelcome?: (id: number) => void;
+  onHit?: (msg: { id: number; by: number; hp: number }) => void;
+  onDown?: (msg: { id: number; by: number }) => void;
+  /** A round left the muzzle: origin, unit direction, speed, round id. The
+   *  client replays the flight locally — no per-bullet position stream. */
+  onShot?: (msg: { id: number; b: number; o: number[]; d: number[]; s: number; k?: number; w?: string; n?: number; g?: number; ds?: number[][] }) => void;
+  /** Where a round stopped (`v` = victim id, 0 for terrain; `t` is the packet type). */
+  onImpact?: (msg: { b: number; o: number[]; v: number; k: number; s?: number; n?: number[] }) => void;
+  /**
+   * Authoritative ammo state, owner-only: `a` = rounds in the magazine, `r` =
+   * spare rounds, `rl` = reload in flight, `d` = the reload duration the server
+   * is using. Sent on every change (shot, reload start/finish, respawn), so the
+   * HUD is corrected instead of merely predicted.
+   */
+  onAmmo?: (msg: { a: number; r: number; rl: number; d: number; w?: string; m?: number }) => void;
+  /** A player equipped a different weapon. */
+  onWeapon?: (msg: { id: number; w: string }) => void;
+  /** Authoritative day/night clock. The client predicts between these packets. */
+  onTime?: (msg: { h: number; s: number; lat: number; d: number; a: number; az: number; el: number }) => void;
+  /** A mob took a hit / died. Death is where a ragdoll will attach later. */
+  onMobHit?: (msg: { id: number; by: number; hp: number; k?: number }) => void;
+  onMobDown?: (msg: { id: number; by: number }) => void;
+
+  private ws?: WebSocket;
+  private queue: string[] = [];
+  /** Last muzzle tuning, replayed after every reconnect (see sendMuzzle). */
+  private muzzlePayload: string | null = null;
+  /** Last shoulder framing, replayed after every reconnect (see sendShoulder). */
+  private shoulderPayload: string | null = null;
+  /** Last bloom tuning, replayed after every reconnect (see sendBloom). */
+  private bloomPayload: string | null = null;
+
+  connect() {
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    const ws = new WebSocket(`${proto}://${location.host}/ws`);
+    this.ws = ws;
+
+    ws.onopen = () => {
+      this.connected = true;
+      for (const msg of this.queue.splice(0)) ws.send(msg);
+      // Panel tuning is client state; replay it on every (re)connect, otherwise
+      // a page load before the socket was up would leave the server on defaults.
+      if (this.muzzlePayload) ws.send(this.muzzlePayload);
+      if (this.shoulderPayload) ws.send(this.shoulderPayload);
+      if (this.bloomPayload) ws.send(this.bloomPayload);
+    };
+    ws.onclose = () => {
+      this.connected = false;
+      setTimeout(() => this.connect(), 1200);
+    };
+    ws.onerror = () => ws.close();
+    ws.onmessage = (event) => {
+      let msg: any;
+      try {
+        msg = JSON.parse(event.data as string);
+      } catch {
+        return;
+      }
+      switch (msg.t) {
+        case 'welcome':
+          this.id = msg.id;
+          this.onWelcome?.(msg.id);
+          break;
+        case 'state': {
+          const seen = new Set<number>();
+          for (const p of msg.players as (number | string)[][]) {
+            const [id, x, y, z, yaw, pitch, hp, alive, fire, weapon, aiming, torchRaw] = p;
+            seen.add(Number(id));
+            const w = String(weapon ?? 'carbine');
+            const ads = aiming === 1;
+            const torch = torchRaw === 1;
+            const cur = this.players.get(Number(id));
+            if (cur) {
+              cur.x = Number(x);
+              cur.y = Number(y);
+              cur.z = Number(z);
+              cur.yaw = Number(yaw);
+              cur.pitch = Number(pitch);
+              cur.hp = Number(hp);
+              cur.alive = alive === 1;
+              cur.fire = fire === 1;
+              cur.weapon = w;
+              cur.aiming = ads;
+              cur.torch = torch;
+            } else {
+              this.players.set(Number(id), { id: Number(id), x: Number(x), y: Number(y), z: Number(z), yaw: Number(yaw), pitch: Number(pitch), hp: Number(hp), alive: alive === 1, fire: fire === 1, weapon: w, aiming: ads, torch });
+            }
+          }
+          for (const id of [...this.players.keys()]) if (!seen.has(id)) this.players.delete(id);
+          // Mobs arrive in their own array; an old server that omits it simply
+          // clears the local list (no enemies exist there anyway).
+          const mobSeen = new Set<number>();
+          for (const m of (Array.isArray(msg.mobs) ? msg.mobs : []) as (number | string)[][]) {
+            const [id, x, y, z, yaw, hp, alive, kind] = m;
+            mobSeen.add(Number(id));
+            const cur = this.mobs.get(Number(id));
+            if (cur) {
+              cur.x = Number(x); cur.y = Number(y); cur.z = Number(z);
+              cur.yaw = Number(yaw); cur.hp = Number(hp);
+              cur.alive = alive === 1; cur.kind = Number(kind) || 1;
+            } else {
+              this.mobs.set(Number(id), { id: Number(id), x: Number(x), y: Number(y), z: Number(z), yaw: Number(yaw), hp: Number(hp), alive: alive === 1, kind: Number(kind) || 1 });
+            }
+          }
+          for (const id of [...this.mobs.keys()]) if (!mobSeen.has(id)) this.mobs.delete(id);
+          break;
+        }
+        case 'hit':
+          this.onHit?.(msg);
+          break;
+        case 'down':
+          this.onDown?.(msg);
+          break;
+        case 'mobHit':
+          this.onMobHit?.(msg);
+          break;
+        case 'mobDown':
+          this.onMobDown?.(msg);
+          break;
+        case 'shot':
+          this.onShot?.(msg);
+          break;
+        case 'impact':
+          this.onImpact?.(msg);
+          break;
+        case 'ammo':
+          this.onAmmo?.(msg);
+          break;
+        case 'weapon':
+          this.onWeapon?.(msg);
+          break;
+        case 'time':
+          this.onTime?.(msg);
+          break;
+        default:
+          break;
+      }
+    };
+  }
+
+  sendInput(input: Input) {
+    const payload = JSON.stringify({ t: 'input', ...input });
+    if (this.ws?.readyState === 1) this.ws.send(payload);
+    else if (this.queue.length < 4) this.queue.push(payload);
+  }
+
+  sendSwitch(weapon: string) {
+    const payload = JSON.stringify({ t: 'switch', w: weapon });
+    if (this.ws?.readyState === 1) this.ws.send(payload);
+  }
+
+  /**
+   * F1 clock control. There is no optimistic replay here on purpose: the room
+   * server is the only writer, and its `time` broadcast reaches every client.
+   */
+  sendTime(patch: { h?: number; s?: number; lat?: number; d?: number; a?: boolean; az?: number; el?: number }) {
+    if (this.ws?.readyState === 1) this.ws.send(JSON.stringify({ t: 'timeSet', ...patch }));
+  }
+
+  /** Move the authoritative muzzle to match the debug panel's tuning. */
+  sendMuzzle(right: number, fwd: number, up: number) {
+    this.muzzlePayload = JSON.stringify({ t: 'muzzle', r: right, f: fwd, u: up });
+    if (this.ws?.readyState === 1) this.ws.send(this.muzzlePayload);
+  }
+
+  /**
+   * Framing offsets of the camera shoulder. The authoritative crosshair ray
+   * starts at that point (`viewPoint`), so a client-only slider would put the
+   * local crosshair on a line parallel to the server's — same direction, but
+   * every hit point shifted sideways by the offset.
+   */
+  sendShoulder(right: number, up: number) {
+    this.shoulderPayload = JSON.stringify({ t: 'shoulder', r: right, u: up });
+    if (this.ws?.readyState === 1) this.ws.send(this.shoulderPayload);
+  }
+
+  /**
+   * P213g: mirror the F1 panel's quick-fire bloom to the authority. The cone
+   * is computed on BOTH ends (client reticle, server hit calc), so a local-only
+   * slider would leave the drawn circle smaller than the real spread.
+   */
+  sendBloom(v: number) {
+    this.bloomPayload = JSON.stringify({ t: 'bloom', v });
+    if (this.ws?.readyState === 1) this.ws.send(this.bloomPayload);
+  }
+}

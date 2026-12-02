@@ -30,6 +30,16 @@ const PERIODS = [1, 2, 3, 6];
 const PHASES = [0, 1, 2, 5];
 /** fraction of the cascade span the fit center may drift before a forced refresh */
 const DRIFT_FRAC = 0.04;
+/**
+ * Sun jump (rad) that hard-invalidates every cascade at once. Below it the
+ * per-cascade cadence catches up on its own.
+ *
+ * The old test was `distanceToSquared > 1e-10` ≈ 0.0006°, i.e. ANY motion. A
+ * continuously advancing clock therefore wiped the cache every single frame and
+ * the whole point of this class (13–19 ms/frame of cascade re-render) was gone.
+ * 2° is a panel edit / server snap; a predicted clock moves 0.025°/frame.
+ */
+const SUN_JUMP_RAD = 0.035;
 
 const _lightDirection = new Vector3();
 const _lightOrientationMatrix = new Matrix4();
@@ -88,7 +98,12 @@ export class CachedCsmShadowNode extends CSMShadowNode {
     }
 
     _lightDirection.subVectors(light.target.position, light.position).normalize();
-    if (_lightDirection.distanceToSquared(this.lastSunDir) > 1e-10) {
+    // A moving sun must NOT invalidate every frame: the frozen light pose and
+    // the frozen map have to stay together, so each cascade picks up the new
+    // sun direction when its own cadence slot comes round (≤6 frames of lag,
+    // ≈0.15° of shadow swing). Only a real jump wipes the cache.
+    if (this.lastSunDir.lengthSq() === 0
+      || _lightDirection.angleTo(this.lastSunDir) > SUN_JUMP_RAD) {
       this.lastSunDir.copy(_lightDirection);
       this.invalidate();
     }

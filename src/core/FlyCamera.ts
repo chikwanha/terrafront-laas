@@ -157,19 +157,8 @@ export class FlyCamera {
       this.pitch -= e.movementY * 0.0022;
       this.pitch = Math.max(-1.55, Math.min(1.55, this.pitch));
     });
-    window.addEventListener('keydown', (e) => {
-      if (e.code === 'KeyP') {
-        // eslint-disable-next-line no-console
-        console.log(`[pose] cam=${this.toCamString()}`);
-      }
-      if (e.code === 'KeyV' && this.enabled) {
-        this.setMode(this.modeV === 'walk' ? 'fly' : 'walk');
-      }
-      if (e.code === 'Space' && !e.repeat) this.jumpAt = performance.now();
-      this.keys.add(e.code);
-    });
-    window.addEventListener('keyup', (e) => this.keys.delete(e.code));
-    window.addEventListener('blur', () => this.keys.clear());
+    // LAAS walk/fly hotkeys (V/P/Space) removed — this derivative has no
+    // FlyCamera instance; Terrafront owns movement input.
     dom.addEventListener(
       'wheel',
       (e) => {

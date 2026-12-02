@@ -47,6 +47,7 @@ import {
   causticTintParts,
 } from '../render/Caustics';
 import { DISP, buildTerrainShading } from '../render/TerrainMaterial';
+import { terrainSpec } from './TerrainSpec';
 import { PERIOD_FBM, PERIOD_RID, PERIOD_VAL } from '../gpu/passes/NoiseBake';
 import type { Heightfield } from './Heightfield';
 import { macroTerrain } from './MacroMap';
@@ -110,6 +111,8 @@ export class TerrainTiles {
     // 'terrain gets too silvery'); rock keeps a modest glint
     const mat = new MeshPhysicalNodeMaterial();
     mat.specularIntensity = 0.35;
+    terrainSpec.mats.push({ mat, base: 0.35 });
+    terrainSpec.apply();
     const tile = this.tileBuf.element(instanceIndex);
     const tileOrigin = tile.xy; // world xz of tile center
     const tileSize = tile.z;
@@ -332,6 +335,8 @@ export class TerrainTiles {
     ring.rotateX(-Math.PI / 2);
     const farMat = new MeshPhysicalNodeMaterial();
     farMat.specularIntensity = 0.35;
+    terrainSpec.mats.push({ mat: farMat, base: 0.35 });
+    terrainSpec.apply();
     const fxz = positionLocal.xz;
     const farMacro = macroTerrain(fxz, hf.mp, 'far');
     const baked = hf.sampleHeight(fxz);

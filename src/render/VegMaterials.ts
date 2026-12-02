@@ -9,6 +9,7 @@
 
 import { Color, DoubleSide, type DirectionalLight, type Texture, Vector3 } from 'three';
 import { MeshPhysicalNodeMaterial, MeshStandardNodeMaterial } from 'three/webgpu';
+import { terrainSpec } from '../world/TerrainSpec';
 import {
   attribute,
   cameraPosition,
@@ -88,6 +89,8 @@ export interface BarkMatParams {
 export function barkMaterial(p: BarkMatParams): MeshStandardNodeMaterial {
   const mat = new MeshPhysicalNodeMaterial();
   mat.specularIntensity = 0.45;
+  terrainSpec.mats.push({ mat, base: 0.45 });
+  terrainSpec.apply();
   const d = vdata();
   const base = vec3(p.color.r, p.color.g, p.color.b);
   mat.colorNode = hueShift(base, d.x, 0.18).mul(d.w.mul(0.75).add(0.25));
@@ -106,6 +109,8 @@ export function barkTexturedMaterial(tex: {
 }): MeshStandardNodeMaterial {
   const mat = new MeshPhysicalNodeMaterial();
   mat.specularIntensity = 0.45;
+  terrainSpec.mats.push({ mat, base: 0.45 });
+  terrainSpec.apply();
   const d = vdata();
   const a = texture(tex.texA, uv() as never) as unknown as NV4;
   const b = texture(tex.texB, uv() as never) as unknown as NV4;
@@ -134,6 +139,8 @@ export function rockMaterial(opts?: {
 }): MeshStandardNodeMaterial {
   const mat = new MeshPhysicalNodeMaterial();
   mat.specularIntensity = 0.4;
+  terrainSpec.mats.push({ mat, base: 0.4 });
+  terrainSpec.apply();
   const d = vdata();
   const wp = positionWorld;
   const strataT = d.y;
@@ -194,6 +201,8 @@ export function deadwoodMaterial(
 ): MeshStandardNodeMaterial {
   const mat = new MeshPhysicalNodeMaterial();
   mat.specularIntensity = 0.45;
+  terrainSpec.mats.push({ mat, base: 0.45 });
+  terrainSpec.apply();
   const d = vdata();
   const a = texture(tex.texA, uv() as never) as unknown as NV4;
   const b = texture(tex.texB, uv() as never) as unknown as NV4;
@@ -268,6 +277,8 @@ export function foliageMaterial(p: FoliageMatParams): MeshStandardNodeMaterial {
   // read color-first; translucency + diffuse carry the lit look
   const mat = new MeshPhysicalNodeMaterial();
   mat.specularIntensity = 0.3;
+  terrainSpec.mats.push({ mat, base: 0.3 });
+  terrainSpec.apply();
   const d = vdata();
   const base = vec3(p.color.r, p.color.g, p.color.b);
   const tinted = hueShift(base, d.x, p.color.hueVar).mul(d.w.mul(0.8).add(0.2));
