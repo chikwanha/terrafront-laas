@@ -205,6 +205,13 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 - Verified after the fix: `server=PASS A=PASS B=PASS B_slider=PASS` (`B_slider` is the regression that started this). The probe restores the saved hour before exiting.
 - Same run doubles as the multi-client smoke test: two WebGPU clients on one room, both ready, both following one authority.
 
+**P277 — a swap flashed a weapon placeholder: only ONE gun was ever preloaded.** FIXED.
+- Reported: "换枪的时候有瞬间出现武器占位符". The placeholder is `gunGeo`/`gunMat` — a 0x2b2f36 block rifle built inside `buildWeapon()` when `weaponTemplateFor(type)` returns null, then silently replaced by the real GLB once `preloadWeapon(type)` resolves.
+- Cause: `preloadAvatarModel()` called `preloadWeapon()` with no argument, i.e. only the DEFAULT slot (`mk14.glb`). `carbine` got fetched because the first body builds with it; `shotgun` had been fetched by a prior session path; **`smg.glb` was never requested at all**. First switch to SMG therefore built the block gun and swapped it ~1 frame later (it is the smallest of the four at 143 KB), which is exactly the "instant placeholder" the user saw.
+- Fix: preload every slot, not just the default — `for (const type of WEAPON_TYPES) void preloadWeapon(type);` (idempotent, the cache is keyed by URL).
+- Verified `tools/probe-weapon-preload.mjs` (fresh page, request log + server truth): startup now fetches all four at **+1.2 s** (`m4a1, mk14, smg, ks7`), and each of the four slot keys switches the server weapon (`shotgun/smg/rifle/carbine`, 2.5 s apart because a swap owns the hands for 1.95 s) with **zero fetches at swap time** → the procedural path is unreachable in a normal session.
+- Also added `weapon` to the `/health` roster row: the swap probe needs server-side truth (the roster had no way to tell "switched" from "request refused"), and it is the first number to read for any future swap bug.
+
 
 **P271b — same band, second pass (2026-12-02 late). Superseded by P272; the retractions below still stand.**
 - Shape/position nailed down (1280×720, pose 200,3,200 yaw 1.6 pitch 0.02, HOUR 18, day207): a **lens** with a dead-flat bottom edge, an arced top and tapered ends, bbox `(730,336)-(1061,353)`, world elevation **0.18–0.88°**, azimuth within ~15° of the sun. Pixel values inside: exactly `(0,0,0)` for 16 rows; the row above is 249–255, the row below 241. It fades in only around 18h (17h and noon are clean).

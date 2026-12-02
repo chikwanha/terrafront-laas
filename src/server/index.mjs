@@ -810,6 +810,7 @@ const handler = async (req, res) => {
             vel: [player.vx.toFixed(2), player.vz.toFixed(2)],
             hp: Math.round(player.hp),
             dead: player.dead,
+            weapon: player.weapon,
             lastFire: +player.lastFire.toFixed(2),
             ammo: player.ammo,
             reserve: player.reserve,

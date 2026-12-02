@@ -82,7 +82,7 @@ import { MuzzleFx } from './muzzleFx.js';
 import { SelfShadowNode } from './selfShadowNode.js';
 import { lightsVersion, registeredLights, registerLight } from './lightRegistry.js';
 import { torchAirDust } from './sky/atmosphere.js';
-import { rigFor, type WeaponBone } from './weaponRig.js';
+import { rigFor, WEAPON_TYPES, type WeaponBone } from './weaponRig.js';
 
 const PALETTE = [
   0xf2b134, 0x5ad1ff, 0xff7a7a, 0x8ef0a3, 0xc79bff, 0xffd166, 0x4ecdc4, 0xff9ff3,
@@ -554,7 +554,12 @@ export function preloadAvatarModel(): Promise<void> {
   // the first built avatar already has the real rifle instead of flashing the
   // procedural placeholder for a few hundred ms. Idempotent: later calls are a
   // no-op once the template is in.
-  void preloadWeapon();
+  // P277: fetch EVERY slot's GLB, not just the default. Only the default used
+  // to be preloaded, so the first switch to a slot that had never been fetched
+  // (`smg` in practice — 143 KB, so the wrong model only flashed for a frame or
+  // two) built the procedural block-gun and swapped it for the real GLB once the
+  // load finished. Idempotent: `preloadWeapon` is a no-op once the URL is cached.
+  for (const type of WEAPON_TYPES) void preloadWeapon(type);
   if (template || templateFailed) return Promise.resolve();
   if (loading) return loading;
   loading = Promise.all([
