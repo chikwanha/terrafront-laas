@@ -194,6 +194,8 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
       grade: { saturation: number; contrast: number; shadowAmt: number; highlightAmt: number };
       refreshGrade(): void;
       gradeLocked?: boolean;
+      /** P279 film-grain amplitude (0 = clean) */
+      grainAmount: number;
     };
   };
   const laas = (window as unknown as { __laasDbg?: LaasDbg }).__laasDbg;
@@ -289,6 +291,8 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
       get: () => p.grade.shadowAmt, set: (v) => { p.grade.shadowAmt = v; p.refreshGrade(); } });
     add({ key: 'grade.highlightAmt', label: '高光染色', min: 0, max: 1, step: 0.01, persist: false,
       get: () => p.grade.highlightAmt, set: (v) => { p.grade.highlightAmt = v; p.refreshGrade(); } });
+    add({ key: 'post.grain', label: '胶片噪点', min: 0, max: 0.06, step: 0.001, persist: false,
+      get: () => p.grainAmount, set: (v) => { p.grainAmount = v; p.refreshGrade(); } });
   }
   add({ key: 'wind.strength', label: '风 强度', min: 0, max: 2, step: 0.01, persist: false,
     get: () => Number(windU.strength.value), set: (v) => { windU.strength.value = v; } });

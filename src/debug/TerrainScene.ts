@@ -149,8 +149,7 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
   }
 
   // Phase 6: stream/lake water clipmap (?ablate=water to A/B)
-  let waterRef: WaterSurface | null = null;
-  if (view !== 'split' && !ablate.has('water')) {
+  let waterRef: WaterSurface | null = null;  if (view !== 'split' && !ablate.has('water')) {
     const water = new WaterSurface(
       hf,
       sunSky.atmosphere,
@@ -161,6 +160,12 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
     engine.scene.add(water.group);
     engine.onUpdate(() => water.update(engine.camera));
   }
+
+  // P279: the grass ring is the second-largest frame-time consumer after the
+  // forests, but it has no URL flag of its own and no live handle — every
+  // measurement of it cost a page reload, which is why the numbers never
+  // agreed. Exposed so the perf probe can toggle it in-page.
+  let grassRingRef: GroundRing | null = null;
 
   // Phase 5: variant pools + GPU cull → compacted indirect draws
   let forestsRef: Forests | null = null;
@@ -189,6 +194,7 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
       const ring = new GroundRing(hf, canopyTex, seed, ablate.has('gi') ? null : gi);
       ring.init(lib.atlases.get('beech') ?? null);
       engine.scene.add(ring.group);
+      grassRingRef = ring;
       engine.onUpdate(() => {
         ring.update(engine.renderer, engine.camera);
         Object.assign(engine.stats.counters, ring.counterSnapshot());
@@ -359,6 +365,7 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
     // through this instead of faking packets
     dayNight,
     forests: forestsRef,
+    grassRing: grassRingRef,
   });
 
   ctx.progress(1, 'terrain ready');

@@ -97,6 +97,14 @@ export class PostStack {
   /** Live grade targets — the QA panel edits these and calls refreshGrade(). */
   readonly grade = new GradeUniforms();
   /**
+   * P279: film-grain amplitude (0 = clean, 0.012 = the old hard-coded look).
+   * Baked as a literal for a year; it is the difference between "filmic" and
+   * "my GPU is dithering", and both are legitimate tastes, so it is a slider
+   * now. Static in screen space (hash of UV, not of time) so the grain does
+   * not crawl — a moving grain reads as compression artefacts at 30 fps.
+   */
+  grainAmount = 0.012;
+  /**
    * Ceiling on the metered gain. The meter normalises to mid-grey, which is
    * right in daylight but wrong at night: a moonless night has almost no light,
    * and metering it up to ×4 turned "dark" into "dim daylight" — the single
@@ -685,11 +693,14 @@ export class PostStack {
     const uHighlightAmt = runiform(0.2);
     const uSat = runiform(1.0);
     const uContrast = runiform(1.03);
+    // P279: grain used to be a literal in the shader; now panel-driven.
+    const uGrain = runiform(this.grainAmount);
     this.uniformsRefresh = (): void => {
       uShadowAmt.value = this.grade.shadowAmt;
       uHighlightAmt.value = this.grade.highlightAmt;
       uSat.value = this.grade.saturation;
       uContrast.value = this.grade.contrast;
+      uGrain.value = this.grainAmount;
     };
 
     const graded = Fn((): NV3 => {
@@ -714,7 +725,7 @@ export class PostStack {
       // restrained vignette + static grain (freeze-deterministic)
       const v = screenUV.sub(0.5);
       const vig = float(1).sub(dot(v, v).mul(0.42));
-      const grain = hash12(screenUV.mul(vec2(1923.7, 1671.3))).sub(0.5).mul(0.012);
+      const grain = hash12(screenUV.mul(vec2(1923.7, 1671.3))).sub(0.5).mul(float(uGrain));
       return c.mul(vig).add(grain);
     })();
 
