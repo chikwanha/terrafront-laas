@@ -239,6 +239,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   const splash = footSplash();
   scene.add(splash.mesh);
   let lastFootHalf = Math.floor(meAvatar.legCycles * 2);
+  // P287: splash is gated by effort + cooldown (Jedi Fallen Order breakdown —
+  // a gentle step barely wets the boot, a stride throws a crown). A ripple
+  // still prints for every footfall; only a real stride pays for a burst.
+  let splashCooldown = 0;
 
   // ---------------------------------------------------------------- weapon state
   let weaponType = 'carbine';
@@ -782,6 +786,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     // water grid the renderer uses (not the SEA_LEVEL reference), so this
     // fires in rivers and lakes at their real (relief-scaled) level.
     ripples.setCenter(me.x, me.z);
+    splashCooldown = Math.max(0, splashCooldown - dt);
     const footHalf = Math.floor(meAvatar.legCycles * 2);
     if (footHalf !== lastFootHalf) {
       lastFootHalf = footHalf;
@@ -793,9 +798,12 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       if (meAlive && depth > 0.02 && depth < 1.6 && mySpeed > 0.25) {
         const gain = Math.min(1, mySpeed / 2.2);
         ripples.addDrop(me.x, me.z, 2.2 + gain * 0.8, -0.22 - gain * 0.16);
-        // P285b: airborne droplets at the same footfall — the ring alone
-        // reads as "something moved", the splash reads as "a boot hit water".
-        splash.spawn(renderer, me.x, waterY, me.z, 0.85 + gain * 0.45);
+        // P287: crown + droplets + foam at the same footfall. Threshold and
+        // cooldown keep a gentle potter from throwing a spray every frame.
+        if (mySpeed > 1.1 && splashCooldown <= 0) {
+          splash.spawn(renderer, me.x, waterY, me.z, 0.85 + gain * 0.45);
+          splashCooldown = 0.26;
+        }
       }
     }
     ripples.tick(renderer);

@@ -26,6 +26,7 @@ import { buildTerrainShadowProxy } from '../world/ShadowProxy';
 import { TerrainTiles } from '../world/TerrainTiles';
 import { terrainSpec } from '../world/TerrainSpec';
 import { WaterSurface } from '../world/WaterSurface';
+import { footSplash } from '../render/FootSplash';
 import { PostStack } from '../render/PostStack';
 import { setupSunShadows } from '../render/ShadowSetup';
 import { Clouds } from '../sky/Clouds';
@@ -91,6 +92,12 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
   await gi.init(engine.renderer);
   sunSky.dimAmbientForGI();
   engine.onUpdate(() => gi.tick(engine.renderer));
+
+  // P287: the foot-splash material must sample the SAME sky LUT, probe GI and
+  // screen refraction as the water surface. The game is installed before the
+  // scene is built, so its singleton splash mesh exists but has no light
+  // handles yet — bind them here, before the first render compiles the graph.
+  footSplash().bindLighting(sunSky.atmosphere, ablate.has('gi') ? null : gi);
 
   // Phase 6 caustics: per-frame analytic bake + module context — MUST be
   // set before any material factory runs (terrain tiles, rocks, debris all

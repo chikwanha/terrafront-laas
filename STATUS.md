@@ -124,6 +124,15 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P287 — 按绝地武士案例重做踏水水花 + 匹配场景光照管线（user: "水花不够真实，请找效果最好的案例" + "记得要跟当前光照管线匹配"）。** DONE (functional; owner visual review pending).
+- 案例评审：`docs/20261203_042644_foot-splash-case-review.md`。最贴切的是《星球大战 绝地：陨落的武士团》踩水拆解（Simon Trümpler）——小尺度水花 95% 是有体积的 mesh 水片 + 折射 shader，只有小水滴用粒子，且有强度阈值 + 冷却。Epic Niagara 拆解给三层法（飞溅/水面泡沫/气泡）；`threejs-particle-fluids`（同版本 MIT 真流体）因容器固定 + 1 万粒子就卡被硬排除。
+- 旧版错在：圆 billboard + 硬编码淡青自发光 + 只有水滴一层 + 每步都溅——违反 AGENT.md §5/§9（无自发光贴片、scene-linear 交给 AgX）。
+- 重做 `src/render/FootSplash.ts`：一个 InstancedMesh（仍**一个 draw call**）按 per-instance `type` 分三层——6 冠片（世界空间竖直花瓣、外翻杯状，**非 billboard**，侧看有轮廓）+ 18 水滴（小 billboard 球、重力弹道）+ 8 泡沫盘（贴水面扩散淡出）。compute spawn/step 双 kernel，空闲休眠。
+- **光照管线匹配**：`MeshStandardNodeMaterial`；diffuse 只给泡沫 albedo（受光）；水滴/冠片走 `mix(屏幕折射 viewportSharedTexture, 天空 LUT atm.skyColor, Fresnel)` 作 emissive；GI `irradiance` 注入 `setupLightMap`——阴影里变暗但带色不发黑；全 scene-linear，由 PostStack 统一 AgX + 自动曝光。`bindLighting(atm, gi)` 在 `TerrainScene` 建好 sky/probe 后、首帧编译前注入（game 比 scene 先安装）。
+- 触发门控（案例的阈值 + 冷却）：涟漪仍每脚落都出；水花只在 `mySpeed > 1.1` 且 0.26 s 冷却结束时溅，慢走不冒水。
+- 坑：把 0/1 f32 掩码 `isFoam` 当 `.select()` 的布尔条件 → WGSL 编成 `if (f32)` 整条 render pipeline 失效（`Invalid ShaderModule fragment`）；改成 `mix()` 后归零。已记入下方 Gotchas。
+- 验证：typecheck + build 通过；`node tools/probe-foot-ripple.mjs` 零 console 错误，真实走路 cursor 32→160（4 次脚落各溅一簇），涟漪帧同步增长。截图 `.shots/foot-ripple-<stamp>-wading.png` 交 owner 目视。
+
 **P286 — 取消接近边缘的浓雾，仅保留雾色卡滤镜（user: "取消玩家接近边缘时的浓雾效果，仅保留雾色卡滤镜"）。** DONE (owner visual review pending).
 - 改动：删掉 `PostStack.ts` aerial 节点里随半径渐变的浓雾合成（光程雾 `1−exp(−distKm·edge·420)` + 天空 `edge²·0.985`）——玩家从腹地走向边界时不再逐渐起雾、 scenery 不再被雾吞。清掉死常量 `EDGE_FOG_K` 与只写不读的 `atmosphere.edgeFog`。
 - 保留：`gradedWithEdge`（链路末端 `outputNode` 的 `mix(graded, edgeFogColor(dir), uEdgeSolid)`）——`uEdgeSolid = smoothstep(0.7,1.0,edge)` 仍由 body 半径驱动，贴到夹紧半径时画面仍是纯雾色。QA `__edgeFogForce` / `__edgeFogValue` 不变。
@@ -1739,3 +1748,4 @@ split view, ground-clamped camera helper, silhouette/tiling gate + DELTA.md.
   `chrome.exe` count = 0; relative before/after ratios survive the noise.
   Never quote a single sample as a baseline, and never compare a page
   loaded before a change with one loaded after it.
+- TSL SELECT-VS-MIX (P287): a 0/1 **f32 mask** (e.g. `type.greaterThan(1.5).select(1, 0)`) must NEVER be reused as the boolean condition of another `.select()`. WGSL compiles it to `if (nodeVarN)` where nodeVarN is f32 → `Error while parsing WGSL: if statement condition must be bool, got f32`, and the whole MeshStandardNodeMaterial render pipeline becomes invalid (`Invalid ShaderModule fragment` / `Invalid RenderPipeline`). Use `mix(a, b, maskF32)` for mask-driven branching. Only a genuine bool node (`x.greaterThan(y)`) may feed `.select()`/`If()`.

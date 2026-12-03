@@ -159,6 +159,7 @@ docs/            THREE-NOTES / DELTA / DEVIATIONS
   两个远景壳开关、GI 确认为日间投影填充主因；P256–P259 射击后坐/弹药
   同步/自投影/火把环境照明修复（细节见 STATUS.md）。
 - **P285（2026-12-03）**：角色踏水涟漪已落地 —— `src/render/FootRipple.ts`（64 m 局部高度场，compute ping-pong，零 draw call）+ `WaterMaterial.ts` 法线/白沫接入 + `TerrafrontGame.ts` 步态相位触发（`legCycles` 跨半周期 + `waterLevel−me.y ∈ (0.02,1.6)`）。probe 实测自动触发、零报错；幅度观感待 owner 目视。详见 STATUS P285。
+- **P287（2026-12-03）**：踏水水花按绝地武士案例重做（评审 `docs/20261203_042644_foot-splash-case-review.md`）——`FootSplash.ts` 一个 InstancedMesh 分三层（世界空间冠片 + 水滴 + 泡沫），材质接场景管线：MeshStandard lit diffuse + 天空 LUT/屏幕折射 Fresnel emissive + GI irradiance，全 scene-linear 交给 AgX；`bindLighting()` 由 TerrainScene 在首帧前注入。速度阈值 1.1 + 0.26 s 冷却。probe 零报错、步态触发正常，观感待 owner 目视。详见 STATUS P287。
 - **P286（2026-12-03）**：按 owner 要求取消接近边缘的渐变浓雾光程合成，仅保留链路末端的雾色卡滤镜（`uEdgeSolid`/`edgeFogColor`）。边界圆盘夹紧没动。详见 STATUS P286。
 - **P285b（2026-12-03）**：踏水水花补齐 —— `src/render/FootSplash.ts`（512 粒子环形池，compute 重力积分，1 个 InstancedMesh lit billboard draw，空闲休眠）+ 同一脚落触发点 spawn。probe 实证：站真浅水 0.295 m、真实走路涟漪与水花均自动触发、零报错。观感待 owner 目视。详见 STATUS P285b。
 - **Phase 7 未完**：CPU submit ~13 ms 仍是 120fps 的绑定瓶颈，但 P281–P284 已经把
