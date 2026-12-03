@@ -94,6 +94,10 @@ export function depthPrepassTwin(mesh: Mesh, nodes: PrepassNodes): Mesh {
 
   const twin = new Mesh(mesh.geometry, m);
   twin.frustumCulled = false;
+  // P282: placement comes from the instance buffer, so the object transform is
+  // identity forever. Without this three recomputes matrixWorld for every veg
+  // mesh every frame — measured 0.9 ms of a 13.8 ms main thread for 863 meshes.
+  twin.matrixAutoUpdate = false;
   twin.castShadow = false;
   twin.receiveShadow = false;
   twin.renderOrder = -100; // before all opaque — later draws z-cull against it

@@ -395,8 +395,15 @@ export class Forests {
     const draws: DrawSpec[] = [];
     const meshes: Mesh[] = [];
 
+    // P283: the forest depth prepass is now OPT-IN (`?prepass=1`).
+    // Measured on this machine, same page, alternating: prepass on 14.4-14.7 ms
+    // CPU / 68-69 fps, off 13.1-13.7 ms / 72-73 fps. The 82 twins cost more
+    // main-thread submission than the overdraw they save is worth on the GPU —
+    // and the GPU has headroom (it renders the same scene in 9.8 ms with the
+    // vegetation hidden). Grass keeps its prepass: GroundRing's switch is
+    // separate and 800k blades of overdraw is a different animal.
     const prepassQ = new URLSearchParams(window.location.search).get('prepass');
-    const noPrepass = prepassQ === '0' || prepassQ === 'grass';
+    const noPrepass = !(prepassQ === '1' || prepassQ === 'forest');
     const addDraw = (
       geo: import('three').BufferGeometry,
       mat: MeshStandardNodeMaterial,
@@ -408,6 +415,10 @@ export class Forests {
       draws.push({ group: g, indexCount });
       const mesh = new Mesh(geo, mat);
       mesh.frustumCulled = false;
+      // P282: all placement lives in the instance buffer, so this node's own
+      // transform is identity and never changes. three otherwise recomputes
+      // matrixWorld for all ~860 veg meshes every frame (0.9 ms measured).
+      mesh.matrixAutoUpdate = false;
       if (shadowLayer === null) {
         // visible draw — casting is owned by the per-cascade sibling meshes
         this.groupTris[g] += tris;
