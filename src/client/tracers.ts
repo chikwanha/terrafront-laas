@@ -53,7 +53,7 @@ const MAX_SPARKS = 24;
  *  the eye actually sees is the burning compound, a hair wider than the bullet.
  *  45 mm stays legible at 100 m and is 2x thinner than the rod this used to
  *  draw. The old 85 mm read as a pipe because it was also unshaded. */
-const STREAK_WIDTH = 0.045;
+const STREAK_WIDTH = 0.055;
 /** How much of the recent path a tracer keeps, seconds. One frame alone is
  *  ~13 m at 780 m/s, which projects to a few pixels past 60 m; keeping a short
  *  tail makes the round read as a streak even against a bright sky. 50 ms is
@@ -62,11 +62,11 @@ const STREAK_WIDTH = 0.045;
 const TRAIL_SECONDS = 0.05;
 /** Diameter of the glowing point on the nose, metres. This is the burning tip;
  *  it is what a round flying straight at the camera collapses to. */
-const HEAD_DIAM = 0.05;
+const HEAD_DIAM = 0.062;
 /** Minimum on-screen size, in CSS pixels. A round 500 m out is sub-pixel at
  *  these diameters; without a floor it vanishes into the sky before it lands. */
-const MIN_HEAD_PX = 2.2;
-const MIN_STREAK_PX = 1.6;
+const MIN_HEAD_PX = 2.6;
+const MIN_STREAK_PX = 1.9;
 /** Seconds a spark stays visible. */
 const SPARK_LIFE = 0.17;
 
@@ -128,9 +128,13 @@ const CORE_RGB: [number, number, number] = [1.0, 0.46, 0.17];
  *  P295: core 20 → 26, body 3.4 → 3.6 (owner: "曳光弹稍微亮点"). Only the core
  *  moves much: it is the part that reads at range, and it is the one channel
  *  AgX can push to white without losing the orange body. Raising BODY_GAIN
- *  instead widens the streak and flattens the taper. */
-const BODY_GAIN = 3.6;
-const CORE_GAIN = 26.0;
+ *  instead widens the streak and flattens the taper.
+ *
+ *  P300: body 3.6 → 4.0, core 26 → 29, plus geometry 0.045 → 0.055 m across
+ *  (head 0.05 → 0.062) — owner: "更明显一点，轻微改粗一点". Width is the
+ *  primary lever; the gain nudge only keeps the wider card from reading faint. */
+const BODY_GAIN = 4.0;
+const CORE_GAIN = 29.0;
 
 const Z_AXIS = new Vector3(0, 0, 1);
 /** Scratch point for advancing the trailing bead through the shared integrator

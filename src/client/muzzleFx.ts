@@ -58,9 +58,13 @@ const STAR_SIZE = 0.5;
 const CONE_LENGTH = 0.55;
 const CONE_WIDTH = 0.17;
 /** Peak lamp output. Brief (75 ms) but bright: at full night it should paint
- *  the shooter's forearms and a patch of ground, like the reference footage. */
-const FLASH_CANDELA = 45;
-const FLASH_RADIUS = 16;
+ *  the shooter's forearms and a patch of ground, like the reference footage.
+ *  45 → 140 (P300): the lamp is gated by `darkness²`, which is only 0.31 at
+ *  sunset, so the old peak arrived as ~14 cd and the ground barely changed.
+ *  Range 16 → 22 m so the pool reaches the foreground instead of stopping at
+ *  the shooter's boots. */
+const FLASH_CANDELA = 140;
+const FLASH_RADIUS = 22;
 /** Whiter than the tracer's lamp: gas flash, not burning compound. */
 const FLASH_COLOR = 0xffd9a6;
 

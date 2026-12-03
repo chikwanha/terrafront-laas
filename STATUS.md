@@ -124,6 +124,14 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P300 — 枪口火光照明加强 + 曳光弹加粗（user: "枪口焰火的照明效果现在太弱了…曳光弹也要更明显一点，轻微改粗一点"）。** DONE (owner visual review pending).
+- **枪口灯**：`FLASH_CANDELA 45 → 140`、`FLASH_RADIUS 16 → 22 m`。原因是灯被 `darkness²` 门控，黄昏（太阳 +0.5°）时 `darkness≈0.52` → 门只剩 **0.27**，45 cd 到手只有 12 cd，地面基本没变化。现在黄昏首帧约 38 cd，夜间满 140 cd。
+- **曳光弹**：宽度 `0.045 → 0.055 m`（+22%）、弹头 `0.05 → 0.062`、远处屏幕下限 `MIN_STREAK_PX 1.6 → 1.9 / MIN_HEAD_PX 2.2 → 2.6` px；增益 `BODY 3.6 → 4.0 / CORE 26 → 29`（只为让加宽的卡片不发灰，主杠杆是几何宽度）。
+- **顺带修掉一个首发射击卡顿**：`warmupFx()` 原来只调 `tracers.impact()`，那只画火花卡；**曳光弹的 streak 卡、弹头、枪口星/射流是另外四套材质**，第一次真开枪才编译。program watch 实测开火期间 `compiles: 2`。现在预热里发射一发 12 m 外的曳光并空放一次扳机，`compiles: 2 → 0`（`probe-lazy-pipelines` 全项 `mid-play compiles: 0`）。
+- 探针：`tools/probe-muzzle-light.mjs`（真鼠标压枪打一轮，逐帧采所有 PointLight 峰值，再把峰值钉住截图看光斑）；`tools/probe-horizon-veil.mjs`（`?ablate=haze` 隔离空气透视，见下条）。
+
+**P300b — 地平线"光穿透树林与地形"**（user 问句，已定位未改）：不是穿透，是后处理 `Atmosphere.aerial()` 的**空气透视**——按距离把 `skyColor(视线方向)` 混到每个像素上，1 km 处混入 **27%**、2 km 47%。日落地平线那行是全画面最亮的东西，于是本近黑色的云杉被染成橙色。`?ablate=haze` 关掉后整条地平线立刻恢复深色剪影（天空像素完全不变，证明 `isSky` 判定是对的）。同一文件里 `edgeFogColor()` 早已为边界雾修过同一件事（抬 1.7° + 去饱和 40%，注释写着"不去饱和读起来像镜头眩光而不是雾"）。**待定**：要不要让 `aerial()` 也走这套源色。
+
 **P299 — 太阳盘的色相渐变（user: "现实里有太阳盘的色相变化？"）。** DONE (functional; owner visual review pending).
 - **现实里确实有，而且是纵向的**：AMS《Atmospheric Optical Phenomena and Radiative Transfer》原话是低太阳"a distinct color gradation from yellow at the top to red at the bottom"。原因是视线上下的**空气质量差**——1.6° 的盘在地平线附近，下缘穿过的空气比上缘多好几公里。我们原来整个盘只采**一个**透射率（日心方向），所以盘是单色的，看起来像贴纸。
 - 改成**逐像素** `sampleTransmittance(dir.y)`（`Atmosphere.backgroundNode()`）。实测太阳 −0.42°：上缘 `H23 S0.38 V0.97`（亮橙黄）→ 下缘 `H18 S0.72 V0.66`（深红、更暗）；太阳 +0.96° 时上 `S0.41` → 下 `S0.55`；+3.7° 时 `S0.39 → 0.60`。渐变的**方向、幅度、明度衰减**都与实拍一致。

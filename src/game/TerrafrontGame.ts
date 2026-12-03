@@ -1058,7 +1058,20 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     warmupFx: async () => {
       const p = new Vector3(0, terrainHeight(0, 0) + 0.2, 0);
       for (let i = 0; i < 20; i++) tracers.impact(p, false, 0);
-      await engine.settle(3);
+      // P300: impact() only ever draws the spark card. The streak card, the nose
+      // bead and the muzzle star/jet are separate materials that first draw on
+      // the first REAL shot — the program watch caught 2 lazy compiles mid-fire
+      // ("compiles: 2" while shooting), i.e. the old warm-up missed exactly the
+      // two things the player sees when they pull the trigger. Launch one round
+      // twelve metres out and dry-fire once, then let both expire under the
+      // boot overlay.
+      const from = new Vector3();
+      const dir = new Vector3();
+      camera.getWorldDirection(dir);
+      from.copy(camera.position).addScaledVector(dir, 12);
+      tracers.launch(from, dir, 300, 0, true);
+      meAvatar.triggerFire(0.1);
+      await engine.settle(6);
       tracers.update(2, []);
     },
     // P293 — first-encounter stutter. Verified cost: building one fresh enemy

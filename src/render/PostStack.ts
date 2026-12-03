@@ -352,7 +352,8 @@ export class PostStack {
         const fogDist = isSky.select(float(1e5), dist);
         col.assign(froxels.apply(col, fogDist, screenUV));
       }
-      const hazed = atmosphere.aerial(col, dirW, camAltKm, distKm);
+      // `ablate=haze` isolates the km-scale aerial veil from the froxel mist
+      const hazed = ablate.has('haze') ? col : atmosphere.aerial(col, dirW, camAltKm, distKm);
       // reversed-z: far plane clears to 0 → sky already carries the atmosphere
       const scenePart = isSky.select(col, hazed).toVar();
 
