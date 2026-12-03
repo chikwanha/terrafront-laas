@@ -304,7 +304,22 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
     // daylight/twilight keeps the original curve.
     const capBase = 1.35 + 2.65 * Math.pow(sunSky.skyLevel, 0.4);
     const nightGate = 1 - Math.min(1, sunSky.skyLevel / 0.25);
-    post.exposureCap.value = capBase * (1 + (sunSky.expCapScale - 1) * nightGate);
+    // P297 — twilight EV compensation.
+    // The sky LUT is physically correct: between sun +4 deg and -7 deg it
+    // really does lose ~10x of its radiance (civil twilight, ~400 lux vs a
+    // 100 klux noon). A camera — or an eye — adapts over that range; the
+    // historical cap only allowed 4x, so dusk collapsed to "dim overcast" about
+    // 15 minutes after the sun crossed the horizon, and AgX desaturated the
+    // survivors. `twi` peaks where the ramp is actually being looked at
+    // (sun -1 deg … -5 deg) and is exactly 0 at noon and in full night, so
+    // neither the daylight look nor the P255 night budget moves.
+    const ss = (e0: number, e1: number, x: number) => {
+      const t = Math.min(1, Math.max(0, (x - e0) / (e1 - e0)));
+      return t * t * (3 - 2 * t);
+    };
+    const twi = ss(0.1, 0.3, sunSky.skyLevel) * (1 - ss(0.55, 0.85, sunSky.skyLevel));
+    post.exposureCap.value =
+      capBase * (1 + 0.8 * twi) * (1 + (sunSky.expCapScale - 1) * nightGate);
   });
 
   // Authoritative packets correct the predicted clock; they never re-bake.

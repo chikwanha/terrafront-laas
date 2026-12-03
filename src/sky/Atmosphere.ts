@@ -353,7 +353,17 @@ export class Atmosphere {
           const sigmaS = betaR.mul(dr).add(vec3(BETA_M_S).mul(dm));
           const sigmaE = betaR.mul(dr).add(vec3(BETA_M_E).mul(dm)).add(betaO.mul(doz));
           const muSx = rx.mul(muS).add(t.mul(dir.dot(sunD))).div(rx).clamp(-1, 1);
-          const tSun = this.sampleTransmittance(rx, muSx);
+          // Earth occlusion at THIS sample's own altitude. The 2D transmittance
+          // LUT has no "below the horizon" answer — it clamps there to its
+          // grazing column, which is the longest and reddest path it stores — so
+          // without this gate Ψ stayed lit by a sun that was under the ground
+          // and every night sky carried a red floor. Gating per SAMPLE is what
+          // keeps the dusk ramp: the boundary layer is in shadow while the air
+          // above it is still lit, which is the orange→violet band of a real
+          // twilight.
+          const hzMu = sqrt(max(0, float(1).sub(float(RG * RG).div(rx.mul(rx))))).negate();
+          const sunVis = smoothstep(hzMu.sub(0.004), hzMu.add(0.004), muSx);
+          const tSun = this.sampleTransmittance(rx, muSx.max(0)).mul(sunVis);
           const stepT = vexp3(sigmaE.mul(dt).negate());
           // isotropic phase 1/4π; energy-conserving integration
           const Sint = sigmaS.mul(tSun).mul(1 / (4 * Math.PI));
@@ -427,7 +437,26 @@ export class Atmosphere {
         const horizonMu = sqrt(max(0, float(1).sub(float(RG * RG).div(rx.mul(rx))))).negate();
         const sunUp = smoothstep(horizonMu.sub(0.004), horizonMu.add(0.004), muSx);
         const tSun = this.sampleTransmittance(rx, muSx.max(0)).mul(sunUp);
-        const psi = this.sampleMultiScatter(rx, muSx).mul(sunUp);
+        // Ψ is the isotropic MULTIPLE-scattering irradiance, not the direct
+        // beam, so it must NOT be gated by whether this one sample can see the
+        // sun. Sun 2 deg below the horizon: the boundary layer is in the
+        // planet's shadow, the air above it is not, and the light that air
+        // scatters downward IS the twilight sky — the orange → pink → violet
+        // ramp that used to vanish within 15 minutes of sunset and leave a flat
+        // grey dome. The bake applies occlusion per sample (see `sunVis`), so Ψ
+        // still fades to nothing by full night.
+        //
+        // Ψ is baked per (altitude, sun elevation) and carries NO directional
+        // information, so used isotropically it painted the whole dome the same
+        // warm brown, zenith included — the opposite of a real twilight. Weight
+        // it by AIR MASS, the standard 1/sin(elevation) optical-path law: the
+        // horizon looks through ~1000 km of scattering air and keeps the warm
+        // light, the zenith looks through ~8 km and stays Rayleigh blue. The
+        // 0.12 leaves the zenith a shade under where the single-scatter bake
+        // put it (0.12x) while the horizon gains 2x, so this changes the
+        // GRADIENT without lifting the frame's overall exposure.
+        const airmass = float(1).div(max(dir.y, 0.06));
+        const psi = this.sampleMultiScatter(rx, muSx).mul(airmass.mul(0.12));
         const S = sigmaSR
           .mul(pR)
           .add(sigmaSM.mul(pM))
