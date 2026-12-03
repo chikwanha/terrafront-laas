@@ -123,6 +123,9 @@ async function boot(): Promise<void> {
   // boot overlay — otherwise the player's first swap to each slot stalls
   // 110–150 ms on a fresh session.
   await game.warmupWeapons();
+  // P292: same idea for impact dust/spark materials — a 10-round burst used
+  // to compile one new shader per hit, stuttering for its first second.
+  await game.warmupFx();
   bootUI.hide();
   hooks.ready = true;
   // eslint-disable-next-line no-console

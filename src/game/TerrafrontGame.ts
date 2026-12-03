@@ -95,6 +95,9 @@ export interface TerrafrontGame {
   /** P291: render all four guns once behind the boot overlay so their WebGPU
    *  pipelines are compiled before the player can swap. */
   warmupWeapons(): Promise<void>;
+  /** P292: cycle the impact dust/spark pools once behind the boot overlay so
+   *  the first hit of a burst doesn't pay a ~60 ms shader compile. */
+  warmupFx(): Promise<void>;
   /** Trigger-to-first-round posture gate, seconds. 0.07 = responsive, 0.22 = upstream. */
   raiseReadyMs(): number;
   setRaiseReady(seconds: number): void;
@@ -1035,6 +1038,19 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       }
       meAvatar.setWeapon(restore);
       await engine.settle(2);
+    },
+    // P292 — first-burst stutter. `puff()` gives EVERY dust card its own node
+    // material (16 instances, each with its own life/tint uniforms), and
+    // three/WebGPU compiles a pipeline the first time each one is drawn.
+    // A live burst therefore paid ~60 ms per ground hit until all 16 had
+    // appeared — measured as one 60–70 ms longtask per impact for the first
+    // ten rounds, then none. Cycle the pool behind the boot overlay and
+    // expire the warm-up puffs before the player gets control.
+    warmupFx: async () => {
+      const p = new Vector3(0, terrainHeight(0, 0) + 0.2, 0);
+      for (let i = 0; i < 20; i++) tracers.impact(p, false, 0);
+      await engine.settle(3);
+      tracers.update(2, []);
     },
     raiseReadyMs: () => Math.round(raiseReady * 1000),
     setRaiseReady: (seconds) => {

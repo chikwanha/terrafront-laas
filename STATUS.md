@@ -124,6 +124,12 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P292 — 连发卡顿：弹着灰尘材质首次绘制（user: "开火过程中好像有卡顿"）。** DONE (functional).
+- 诊断（`tools/probe-first-shot-stutter.mjs` 的 `HOLD=1` + CDP longtask observer）：长按 2.2 s，前十发每次 ground impact 后紧跟一个 **60–71 ms 主线程长任务**（共 7 个）；patch 证实 `tracers.impact()` 自身只有 **0.1 ms**，卡顿发生在首次**绘制** dust 的 WebGPU pipeline 编译。`puff()` 给 16 张 dust 卡各自独立的 node material（life/tint uniform），所以池轮完之前每发都付一次。
+- 修：`game.warmupFx()` 在 boot 遮罩期间打 20 次 impact 轮遍池子，渲染 3 帧后 `tracers.update(2, [])` 清掉预热烟尘。只碰特效池，弹药/网络/相机一概不动。
+- 验证：修前 **7 个 60–71 ms longtask / p99 66.2 ms / max 265.8 ms**；`FXWARM=1` 模拟预热 → longtasks **0** / p99 35.2 ms；真实 boot 预热后两次 HOLD 实测 longtasks **0** / p99 47.8 与 39.6 ms。`IDLE=1` 对照 5.5 s max 34.5 ms、零 longtask。残余偶发 66–98 ms 尖峰位置不固定，CDP 采样（`tools/probe-fire-profile.mjs`）显示这类 gap 落在 `(program)` 外部帧 → 平台噪声，不是开火路径。typecheck + build 通过，零 console 错误。
+- 工具：`probe-first-shot-stutter.mjs` 的 `HOLD / FXWARM / IDLE` 三分支 + `probe-fire-profile.mjs`（CDP 采样）。
+
 **P291 — 换枪卡顿：首次绘制新枪触发 WebGPU pipeline 编译（user: "角色进行换枪时会卡顿一下，再检查一下还有没有这类卡顿问题一并修复"）。** DONE (functional; owner 实机确认待回).
 - 诊断（`tools/probe-weapon-swap-stutter.mjs`，headed Chrome + rAF 逐帧 + patch `Avatar.buildWeapon`）：首次换到 rifle / shotgun / smg，各自在 mesh 重建后 200–470 ms 出现 **44 / 118 / 41 / 150 / 110 ms** 帧尖峰；第二次换回同枪为 0，默认 carbine 全程为 0。`buildWeapon()` 自身只有 **0.1–0.5 ms** —— 不是 CPU 克隆，P277 的 GLB 预加载也没问题。three 0.184 `Renderer.js:860` 的 `compileAsync()` 文档明确写了首次绘制新材质的 "shader compilation stutter"；本例就是新枪 node material 的 render + shadow pipeline 编译。
 - 修：`TerrafrontGame.warmupWeapons()` + `main.ts` 在 boot 遮罩仍显示时把四把枪各渲染 3 帧，再交还服务器槽位。只换 avatar 手里的 mesh，game 层武器/弹药/请求门控不碰。加载期多约 1 s，玩家侧首次换枪不再编译。

@@ -39,9 +39,41 @@ try {
   });
   await page.waitForTimeout(2000);
 
+  // FXWARM=1 simulates the proposed boot-time fix for impact-effect shader
+  // compilation: cycle every dust/spark pool slot once, wait for them to die.
+  if (process.env.FXWARM === '1') {
+    await page.evaluate(() => {
+      const t = window.terrafront.tracers;
+      const p = t.group.position.clone();
+      p.set(0, 1, 0);
+      for (let i = 0; i < 20; i++) t.impact(p, false, 0);
+    });
+    await page.waitForTimeout(1500);
+    console.log('fx warmup: 20 impacts, pools cycled');
+  }
+
   await page.evaluate(() => {
-    const log = { frames: [], marks: [], t0: performance.now() };
+    const log = { frames: [], marks: [], shots: [], events: [], tasks: [], t0: performance.now() };
     window.__shot = log;
+    const audio = window.terrafront.audio;
+    const origShot = audio.localShot.bind(audio);
+    audio.localShot = (...args) => {
+      log.shots.push(+(performance.now() - log.t0).toFixed(1));
+      return origShot(...args);
+    };
+    const tracers = window.terrafront.tracers;
+    for (const name of ['launch', 'impact']) {
+      const orig = tracers[name].bind(tracers);
+      tracers[name] = (...args) => {
+        const t = performance.now();
+        const r = orig(...args);
+        log.events.push({ kind: name, t: +(t - log.t0).toFixed(1), dur: +(performance.now() - t).toFixed(2) });
+        return r;
+      };
+    }
+    new PerformanceObserver((list) => {
+      for (const e of list.getEntries()) log.tasks.push({ t: +(e.startTime - log.t0).toFixed(1), dur: +e.duration.toFixed(1) });
+    }).observe({ entryTypes: ['longtask'] });
     let last = performance.now();
     const tick = () => {
       const n = performance.now();
@@ -57,24 +89,55 @@ try {
   };
   await mark('baseline-start');
   await page.waitForTimeout(1500);
-  await mark('shot1');
-  await page.mouse.down();
-  await page.waitForTimeout(70);
-  await page.mouse.up();
-  await page.waitForTimeout(2400);
-  await mark('shot2');
-  await page.mouse.down();
-  await page.waitForTimeout(70);
-  await page.mouse.up();
-  await page.waitForTimeout(2400);
+  if (process.env.IDLE === '1') {
+    // Control arm: same window, no trigger. Separates engine/driver noise
+    // from the one-off spike that still lands on the second round.
+    await mark('idle-start');
+    await page.waitForTimeout(5500);
+    await mark('idle-end');
+  } else if (process.env.HOLD === '1') {
+    // Sustained fire: a tap-only probe misses per-round cost that accumulates
+    // over a burst (tracer pool churn, audio node churn, hitmarker DOM writes).
+    await mark('hold-start');
+    await page.mouse.down();
+    await page.waitForTimeout(2200);
+    await page.mouse.up();
+    await mark('hold-end');
+    await page.waitForTimeout(1200);
+  } else {
+    await mark('shot1');
+    await page.mouse.down();
+    await page.waitForTimeout(70);
+    await page.mouse.up();
+    await page.waitForTimeout(2400);
+    await mark('shot2');
+    await page.mouse.down();
+    await page.waitForTimeout(70);
+    await page.mouse.up();
+    await page.waitForTimeout(2400);
+  }
 
   const out = await page.evaluate(() => window.__shot);
   const dts = out.frames.map((f) => f.dt).sort((a, b) => a - b);
   const q = (p) => dts[Math.min(dts.length - 1, Math.floor(dts.length * p))];
   console.log(`frames=${dts.length} p50=${q(0.5)} p95=${q(0.95)} p99=${q(0.99)} max=${dts[dts.length - 1]} ms`);
   console.log('marks:', out.marks.map((m) => `${m.label}@${m.t}`).join(' '));
+  console.log(`rounds=${out.shots.length}`);
   console.log('spikes >40 ms:');
-  for (const f of out.frames.filter((x) => x.dt > 40)) console.log(`  @${f.t} dt=${f.dt}`);
+  for (const f of out.frames.filter((x) => x.dt > 40)) {
+    const near = out.events.filter((e) => Math.abs(e.t - f.t) < 250).map((e) => `${e.kind}@${e.t}(${e.dur})`);
+    const task = out.tasks.filter((e) => Math.abs(e.t - f.t) < 250).map((e) => `task@${e.t}(${e.dur})`);
+    console.log(`  @${f.t} dt=${f.dt}  near: ${[...near, ...task].join(' ') || '(none)'}`);
+  }
+  console.log(`longtasks=${out.tasks.length}: ${out.tasks.slice(0, 12).map((e) => `task@${e.t}(${e.dur})`).join(' ')}`);
+  if (process.env.HOLD === '1') {
+    console.log('per-round worst frame in ±90 ms (t dt):');
+    for (const s of out.shots) {
+      const near = out.frames.filter((f) => f.t >= s - 90 && f.t <= s + 90);
+      const worst = near.reduce((a, b) => (b.dt > a.dt ? b : a), { t: s, dt: 0 });
+      console.log(`  shot@${s} worst=${worst.dt}@${worst.t}`);
+    }
+  }
   console.log(`console errors: ${errors.length}${errors.length ? ' -> ' + errors.join(' | ') : ''}`);
 } finally {
   await browser.close();
