@@ -53,6 +53,19 @@ const NIGHT_FLOOR = 0.0012;
 const SKY_BAKE_PERIOD = 0.2;
 /** minimum sun motion (deg, direction angle) before the LUT is worth re-baking */
 const SKY_BAKE_DEG = 0.15;
+/**
+ * Floor for that threshold near the horizon.
+ *
+ * The dome's colour is a function of sun ELEVATION, and its sensitivity is not
+ * constant: between +3 and -6 deg the sky loses ~100x of its radiance, so a
+ * 0.15 deg step is ~13 % of brightness, while at noon half a degree is barely a
+ * shade. A flat angle gate therefore refreshed the table far too rarely exactly
+ * where it mattered — with the default clock (6 game-min/s) the dusk sky was
+ * stepping ~25 % every fifth of a second. The gate now rides the sun's own
+ * height: tight at the horizon, loose overhead, where bakes cost nothing to
+ * skip.
+ */
+const SKY_BAKE_DEG_FLOOR = 0.002;
 /** minimum seconds between environment (IBL) re-bakes */
 const IBL_BAKE_PERIOD = 6;
 /** minimum sun motion (deg) before the env cube is re-baked */
@@ -204,6 +217,7 @@ export class SunSky {
   tick(dt: number, connected = true): void {
     advance(dt, connected);
     this.applyClock();
+    this.atmosphere.tickSkyBlend(dt);
     this.scheduleBakes(dt);
   }
 
@@ -381,7 +395,7 @@ export class SunSky {
     this.skyClock += dt;
     this.iblClock += dt;
 
-    if (this.skyClock >= SKY_BAKE_PERIOD && skyMoved >= SKY_BAKE_DEG) {
+    if (this.skyClock >= SKY_BAKE_PERIOD && skyMoved >= this.skyBakeDeg()) {
       this.skyClock = 0;
       this.lastSkyDir.copy(this.sunDirWorld);
       void this.atmosphere.bakeSkyView();
@@ -393,6 +407,14 @@ export class SunSky {
       this.iblDirty = true;
       void this.refreshIBL();
     }
+  }
+
+  /** Current sky-view angle gate — tight near the horizon, loose overhead. */
+  private skyBakeDeg(): number {
+    const y = this.sunDirWorld.y;
+    const t = Math.min(1, Math.max(0, (y + 0.02) / 0.32));
+    const s = t * t * (3 - 2 * t);
+    return SKY_BAKE_DEG_FLOOR + (SKY_BAKE_DEG - SKY_BAKE_DEG_FLOOR) * s;
   }
 
   /** probe GI active: hemisphere becomes a small safety floor only */
@@ -423,6 +445,7 @@ export class SunSky {
     this.lastSkyDir.copy(this.sunDirWorld);
     this.lastIblDir.copy(this.sunDirWorld);
     await this.atmosphere.bakeSkyView();
+    this.atmosphere.snapSkyBlend();
     this.iblDirty = true;
     await this.refreshIBL();
   }

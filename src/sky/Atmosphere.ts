@@ -97,6 +97,12 @@ const T_H = 64;
 const MS_RES = 32;
 const SV_W = 192;
 const SV_H = 108;
+/**
+ * Seconds a freshly baked sky-view table takes to fade in. Must stay just
+ * under SunSky's SKY_BAKE_PERIOD: if a bake landed while the previous fade was
+ * still running it would overwrite the table being shown and step the dome.
+ */
+const SKY_BLEND_SECONDS = 0.18;
 
 /**
  * Sun irradiance at the top of atmosphere in RENDER UNITS. LUTs are baked
@@ -172,6 +178,20 @@ export class Atmosphere {
   readonly transmittanceLUT: StorageTexture;
   readonly multiScatterLUT: StorageTexture;
   readonly skyViewLUT: StorageTexture;
+  /** second sky-view table — see `skyMix` / `bakeSkyView` */
+  readonly skyViewLUTB: StorageTexture;
+  /**
+   * Cross-fade between the two sky-view tables, 0 = A, 1 = B.
+   *
+   * The bake is the only quantised thing left in the cycle: it holds the sun's
+   * ELEVATION (the disc, the clouds, the froxels and the haze all read the
+   * live `sunDir`), and at the default clock of 6 game-min/s the sun drops
+   * 1.4 deg per real second at dusk. A 0.2 s bake period therefore handed the
+   * dome 0.28 deg steps — the sky visibly ticked every fifth of a second. A
+   * new table is now written into the *back* buffer and faded in linearly over
+   * one bake period, so the shader reads a continuous function of time.
+   */
+  readonly skyMix = uniform(0);
   /** sun direction (world, normalized, y up) */
   readonly sunDir = uniform(new Vector3(0.3, 0.6, 0.2).normalize());
   /** moon direction (world, normalized, y up) — the only night light source */
@@ -235,11 +255,17 @@ export class Atmosphere {
   private readonly starCosLat = uniform(0.866);
   private renderer: Renderer | null = null;
   private skyCompute: ComputeNode | null = null;
+  private skyComputeB: ComputeNode | null = null;
+  /** true = the next bake writes table B (the shader is showing A) */
+  private skyNextIsB = false;
+  /** 0 → show A, 1 → show B; set only after the new table is fully written */
+  private skyMixTarget = 0;
 
   constructor() {
     this.transmittanceLUT = this.makeLUT(T_W, T_H);
     this.multiScatterLUT = this.makeLUT(MS_RES, MS_RES);
     this.skyViewLUT = this.makeLUT(SV_W, SV_H);
+    this.skyViewLUTB = this.makeLUT(SV_W, SV_H);
     // One 2048×1024 bake at boot (~100 ms). It has to exist before the
     // background node is built, so it cannot be deferred to the first night.
     this.starPano = bakeStarPano().texture;
@@ -391,97 +417,108 @@ export class Atmosphere {
     await renderer.computeAsync(msK);
 
     // --- sky-view kernel (re-run per sun change) ----------------------------------
+    // Two identical kernels, one per table: the store target is baked into the
+    // node graph, so a double buffer needs two nodes. Double buffering is what
+    // lets a new table fade in instead of snapping (see `skyMix`).
+    const buildSkyView = (target: StorageTexture, name: string): ComputeNode => {
     const svK = Fn(() => {
-      const i = instanceIndex;
-      If(i.greaterThanEqual(SV_W * SV_H), () => {
-        Return();
-      });
-      const x = i.mod(SV_W);
-      const y = i.div(SV_W);
-      const u = float(x).add(0.5).div(SV_W);
-      const v = float(y).add(0.5).div(SV_H);
-      // sqrt-warped elevation: horizon detail concentrated at v=0.5
-      const lRaw = v.mul(2).sub(1);
-      const elev = lRaw.abs().mul(lRaw.abs()).mul(Math.PI / 2).mul(sign(lRaw));
-      // azimuth relative to sun azimuth
-      const sunAz = atan(this.sunDir.z, this.sunDir.x);
-      const az = u.mul(2 * Math.PI).sub(Math.PI).add(sunAz);
-      const dir = vec3(cos(elev).mul(cos(az)), sin(elev), cos(elev).mul(sin(az)));
+        const i = instanceIndex;
+        If(i.greaterThanEqual(SV_W * SV_H), () => {
+          Return();
+        });
+        const x = i.mod(SV_W);
+        const y = i.div(SV_W);
+        const u = float(x).add(0.5).div(SV_W);
+        const v = float(y).add(0.5).div(SV_H);
+        // sqrt-warped elevation: horizon detail concentrated at v=0.5
+        const lRaw = v.mul(2).sub(1);
+        const elev = lRaw.abs().mul(lRaw.abs()).mul(Math.PI / 2).mul(sign(lRaw));
+        // azimuth relative to sun azimuth
+        const sunAz = atan(this.sunDir.z, this.sunDir.x);
+        const az = u.mul(2 * Math.PI).sub(Math.PI).add(sunAz);
+        const dir = vec3(cos(elev).mul(cos(az)), sin(elev), cos(elev).mul(sin(az)));
 
-      const r = float(RG + 0.35);
-      const mu = dir.y;
-      const dGround = distToGround(r, mu);
-      const dTop = distToTop(r, mu);
-      const dEnd = dGround.greaterThan(0).select(dGround, dTop).min(180);
+        const r = float(RG + 0.35);
+        const mu = dir.y;
+        const dGround = distToGround(r, mu);
+        const dTop = distToTop(r, mu);
+        const dEnd = dGround.greaterThan(0).select(dGround, dTop).min(180);
 
-      const sunDirN = this.sunDir.normalize();
-      const nu = dir.dot(sunDirN).clamp(-1, 1);
-      const pR = rayleighPhase(nu);
-      const pM = miePhase(nu);
+        const sunDirN = this.sunDir.normalize();
+        const nu = dir.dot(sunDirN).clamp(-1, 1);
+        const pR = rayleighPhase(nu);
+        const pM = miePhase(nu);
 
-      const STEPS = 40;
-      const dt = dEnd.div(STEPS);
-      const L = vec3(0).toVar();
-      const T = vec3(1).toVar();
-      Loop(STEPS, ({ i: si }: { readonly i: NI }) => {
-        const t = float(si).add(0.5).mul(dt);
-        const rx = sqrt(t.mul(t).add(r.mul(r)).add(t.mul(r).mul(mu).mul(2)));
-        const h = rx.sub(RG).max(0);
-        const { dr, dm, doz } = densities(h);
-        const sigmaSR = betaR.mul(dr);
-        const sigmaSM = vec3(BETA_M_S).mul(dm);
-        const sigmaE = betaR.mul(dr).add(vec3(BETA_M_E).mul(dm)).add(betaO.mul(doz)).max(1e-9);
-        const muSx = rx.mul(sunDirN.y).add(t.mul(nu)).div(rx).clamp(-1, 1);
-        // Earth occlusion as seen FROM ALTITUDE: the local horizon cosine is
-        // -sqrt(1-(RG/rx)^2), so a point at 30 km can still see a sun 4° below
-        // the sea-level horizon while ground level cannot. Without this gate a
-        // below-horizon sun kept feeding the LUT through its GRAZING column —
-        // the longest path, i.e. the reddest transmittance — which baked the
-        // night sky orange and lit the clouds like lava.
-        const horizonMu = sqrt(max(0, float(1).sub(float(RG * RG).div(rx.mul(rx))))).negate();
-        const sunUp = smoothstep(horizonMu.sub(0.004), horizonMu.add(0.004), muSx);
-        const tSun = this.sampleTransmittance(rx, muSx.max(0)).mul(sunUp);
-        // Ψ is the isotropic MULTIPLE-scattering irradiance, not the direct
-        // beam, so it must NOT be gated by whether this one sample can see the
-        // sun. Sun 2 deg below the horizon: the boundary layer is in the
-        // planet's shadow, the air above it is not, and the light that air
-        // scatters downward IS the twilight sky — the orange → pink → violet
-        // ramp that used to vanish within 15 minutes of sunset and leave a flat
-        // grey dome. The bake applies occlusion per sample (see `sunVis`), so Ψ
-        // still fades to nothing by full night.
-        //
-        // Ψ is baked per (altitude, sun elevation) and carries NO directional
-        // information, so used isotropically it painted the whole dome the same
-        // warm brown, zenith included — the opposite of a real twilight. Weight
-        // it by AIR MASS, the standard 1/sin(elevation) optical-path law: the
-        // horizon looks through ~1000 km of scattering air and keeps the warm
-        // light, the zenith looks through ~8 km and stays Rayleigh blue. The
-        // 0.12 leaves the zenith a shade under where the single-scatter bake
-        // put it (0.12x) while the horizon gains 2x, so this changes the
-        // GRADIENT without lifting the frame's overall exposure.
-        const airmass = float(1).div(max(dir.y, 0.06));
-        const psi = this.sampleMultiScatter(rx, muSx).mul(airmass.mul(0.12));
-        const S = sigmaSR
-          .mul(pR)
-          .add(sigmaSM.mul(pM))
-          .mul(tSun)
-          .add(psi.mul(sigmaSR.add(sigmaSM)));
-        const stepT = vexp3(sigmaE.mul(dt).negate());
-        L.addAssign(T.mul(S.sub(S.mul(stepT))).div(sigmaE));
-        T.mulAssign(stepT);
-      });
-      // rays that hit ground: add sun-lit distant land (hazy luminous horizon,
-      // not a black void below the horizon line)
-      const hitGround = dGround.greaterThan(0);
-      const muSg = clamp(sunDirN.y, 0, 1);
-      const tSunG = this.sampleTransmittance(float(RG + 0.05), muSg);
-      const groundL = T.mul(tSunG).mul(muSg).mul(0.32 / Math.PI);
-      L.addAssign(hitGround.select(groundL, vec3(0)));
-      textureStore(this.skyViewLUT, uvec2(x.toUint(), y.toUint()), vec4(L, 1)).toWriteOnly();
-    })().compute(SV_W * SV_H);
-    svK.setName('atmoSkyView');
-    this.skyCompute = svK;
-    await renderer.computeAsync(svK);
+        const STEPS = 40;
+        const dt = dEnd.div(STEPS);
+        const L = vec3(0).toVar();
+        const T = vec3(1).toVar();
+        Loop(STEPS, ({ i: si }: { readonly i: NI }) => {
+          const t = float(si).add(0.5).mul(dt);
+          const rx = sqrt(t.mul(t).add(r.mul(r)).add(t.mul(r).mul(mu).mul(2)));
+          const h = rx.sub(RG).max(0);
+          const { dr, dm, doz } = densities(h);
+          const sigmaSR = betaR.mul(dr);
+          const sigmaSM = vec3(BETA_M_S).mul(dm);
+          const sigmaE = betaR.mul(dr).add(vec3(BETA_M_E).mul(dm)).add(betaO.mul(doz)).max(1e-9);
+          const muSx = rx.mul(sunDirN.y).add(t.mul(nu)).div(rx).clamp(-1, 1);
+          // Earth occlusion as seen FROM ALTITUDE: the local horizon cosine is
+          // -sqrt(1-(RG/rx)^2), so a point at 30 km can still see a sun 4° below
+          // the sea-level horizon while ground level cannot. Without this gate a
+          // below-horizon sun kept feeding the LUT through its GRAZING column —
+          // the longest path, i.e. the reddest transmittance — which baked the
+          // night sky orange and lit the clouds like lava.
+          const horizonMu = sqrt(max(0, float(1).sub(float(RG * RG).div(rx.mul(rx))))).negate();
+          const sunUp = smoothstep(horizonMu.sub(0.004), horizonMu.add(0.004), muSx);
+          const tSun = this.sampleTransmittance(rx, muSx.max(0)).mul(sunUp);
+          // Ψ is the isotropic MULTIPLE-scattering irradiance, not the direct
+          // beam, so it must NOT be gated by whether this one sample can see the
+          // sun. Sun 2 deg below the horizon: the boundary layer is in the
+          // planet's shadow, the air above it is not, and the light that air
+          // scatters downward IS the twilight sky — the orange → pink → violet
+          // ramp that used to vanish within 15 minutes of sunset and leave a flat
+          // grey dome. The bake applies occlusion per sample (see `sunVis`), so Ψ
+          // still fades to nothing by full night.
+          //
+          // Ψ is baked per (altitude, sun elevation) and carries NO directional
+          // information, so used isotropically it painted the whole dome the same
+          // warm brown, zenith included — the opposite of a real twilight. Weight
+          // it by AIR MASS, the standard 1/sin(elevation) optical-path law: the
+          // horizon looks through ~1000 km of scattering air and keeps the warm
+          // light, the zenith looks through ~8 km and stays Rayleigh blue. The
+          // 0.12 leaves the zenith a shade under where the single-scatter bake
+          // put it (0.12x) while the horizon gains 2x, so this changes the
+          // GRADIENT without lifting the frame's overall exposure.
+          const airmass = float(1).div(max(dir.y, 0.06));
+          const psi = this.sampleMultiScatter(rx, muSx).mul(airmass.mul(0.12));
+          const S = sigmaSR
+            .mul(pR)
+            .add(sigmaSM.mul(pM))
+            .mul(tSun)
+            .add(psi.mul(sigmaSR.add(sigmaSM)));
+          const stepT = vexp3(sigmaE.mul(dt).negate());
+          L.addAssign(T.mul(S.sub(S.mul(stepT))).div(sigmaE));
+          T.mulAssign(stepT);
+        });
+        // rays that hit ground: add sun-lit distant land (hazy luminous horizon,
+        // not a black void below the horizon line)
+        const hitGround = dGround.greaterThan(0);
+        const muSg = clamp(sunDirN.y, 0, 1);
+        const tSunG = this.sampleTransmittance(float(RG + 0.05), muSg);
+        const groundL = T.mul(tSunG).mul(muSg).mul(0.32 / Math.PI);
+        L.addAssign(hitGround.select(groundL, vec3(0)));
+        textureStore(target, uvec2(x.toUint(), y.toUint()), vec4(L, 1)).toWriteOnly();
+      })().compute(SV_W * SV_H);
+      svK.setName(name);
+      return svK;
+    };
+
+    this.skyCompute = buildSkyView(this.skyViewLUT, 'atmoSkyViewA');
+    this.skyComputeB = buildSkyView(this.skyViewLUTB, 'atmoSkyViewB');
+    // first bake fills A, which is what the shader shows at skyMix = 0
+    this.skyNextIsB = false;
+    this.skyMixTarget = 0;
+    await this.bakeSkyView();
   }
 
   /**
@@ -551,15 +588,43 @@ export class Atmosphere {
   }
 
   /**
-   * Re-bake the sky-view LUT from the current `sunDir`. The LUT bakes the
-   * *azimuthal* scattering distribution around the sun, so it must follow the
-   * sun — but a fraction of a degree of lag is invisible, which is what lets
-   * the caller run this at a few Hz instead of every frame.
+   * Re-bake the sky-view LUT from the current `sunDir` into the BACK buffer,
+   * then make it the fade-in target.
+   *
+   * The bake stores the sun's elevation inside the table, so it cannot be
+   * computed live — but it can be *interpolated* live. Writing into the buffer
+   * the shader is not currently showing, and only publishing `skyMixTarget`
+   * after the compute has finished, keeps a half-written table off the screen.
+   * `tickSkyBlend` then walks the mix linearly over one bake period, so the
+   * dome is a continuous function of time instead of a 5 Hz staircase.
    */
   async bakeSkyView(): Promise<void> {
-    if (this.renderer && this.skyCompute) {
-      await this.renderer.computeAsync(this.skyCompute);
-    }
+    if (!this.renderer) return;
+    const toB = this.skyNextIsB;
+    const k = toB ? this.skyComputeB : this.skyCompute;
+    if (!k) return;
+    this.skyNextIsB = !toB;
+    await this.renderer.computeAsync(k);
+    this.skyMixTarget = toB ? 1 : 0;
+  }
+
+  /**
+   * Advance the sky-view cross-fade. Call every frame with the real frame dt;
+   * LINEAR, not exponential — an exponential tail never actually arrives, and
+   * the next bake would then land on a partly-faded buffer.
+   */
+  tickSkyBlend(dt: number): void {
+    const cur = this.skyMix.value;
+    const tgt = this.skyMixTarget;
+    if (cur === tgt) return;
+    const step = dt / SKY_BLEND_SECONDS;
+    this.skyMix.value =
+      tgt > cur ? Math.min(tgt, cur + step) : Math.max(tgt, cur - step);
+  }
+
+  /** Finish the cross-fade immediately (clock jumps: panel, bookmark, probe). */
+  snapSkyBlend(): void {
+    this.skyMix.value = this.skyMixTarget;
   }
 
   /** point the sun (unit world dir) and re-bake the sky-view LUT */
@@ -586,7 +651,15 @@ export class Atmosphere {
       .mul(moonUp)
       .mul(this.moonIllum)
       .mul(MOON_SKY_E * SUN_E);
-    const base = texture(this.skyViewLUT, vec2(u, v)).rgb.mul(SUN_E).add(moonT.mul(vec3(0.5, 0.66, 1.0)));
+    // Double-buffered: the tables hold the sun's ELEVATION, and at dusk that
+    // changes fast enough that a 5 Hz refresh alone reads as a staircase. The
+    // cross-fade turns the same bakes into a linear ramp in time.
+    const skyUv = vec2(u, v);
+    const base = mix(
+      texture(this.skyViewLUT, skyUv).rgb,
+      texture(this.skyViewLUTB, skyUv).rgb,
+      this.skyMix,
+    ).mul(SUN_E).add(moonT.mul(vec3(0.5, 0.66, 1.0)));
 
     // --- P298: Belt of Venus + the Earth's shadow -----------------------------
     // The scattering integral cannot produce these two: both are GEOMETRIC

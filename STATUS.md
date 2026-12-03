@@ -124,6 +124,13 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P305 — 天空颜色"一顿一顿"（user: "我目测是天空颜色的变化不够线性，目前是一顿一顿的"）。** DONE (owner visual review pending).
+- **不是曝光，是 sky-view LUT 的刷新量化**。那张表把太阳**高度**烘进去（盘、云、froxel、雾全读实时 `sunDir`，只有天穹壳吃这张表），而黄昏的敏感度极高：+3° 到 −6° 之间天光掉约 100 倍。默认时钟 6 游戏分/秒 → 太阳在黄昏每真实秒降 1.375°，`SKY_BAKE_PERIOD = 0.2 s` 就等于**每 0.2 秒把天穹换一版，单步约 25 %**；拍脑袋的 `SKY_BAKE_DEG = 0.15°` 在慢速时钟下更狠（37 秒才烘一次，一跳 13 %）。
+- **修法：双缓冲 + 线性交叉淡入**。两张 sky-view 表，bake 只写"当前没在显示的那张"，`computeAsync` 完成后才把 `skyMixTarget` 推到 0/1，`tickSkyBlend(dt)` 用 `dt / 0.18s` 线性推进 `skyMix`；`skyColor()` 采样处 `mix(A, B, skyMix)`。写后台表这一点很关键 —— 淡入到一半又来一次 bake 时，写的是隐藏那张，画面依然连续。
+- **门控改成随太阳高度自适应**：`skyBakeDeg()` 在 −0.02…0.30 的 `sunDir.y` 上从 **0.002°** 松到 **0.15°**。地平线附近按颜色敏感度卡得很紧，正午/夜间才允许跳过（省成本）。
+- **验证**（`tools/probe-sky-step.mjs`）：逐帧读 `skyMix` —— 60 fps 每帧 0.093、120 fps 每帧 0.046，端点无跳变（largest per-frame jump 0.047，即 1/N 帧的一步）；像素侧关云后 26→19 全程 `max step 1/255`。**开着云时会出现单步 +32/255 的跳，那是云自己在飘 + 200×140 裁剪区被云边切到，不是天穹**（`?ablate=clouds` 即消失）。
+- 代价：天空每帧多一次 192×108 纹理采样（background / aerial / edgeFog 三处共用 `skyColor`），bake 频率由 5 Hz 上限兜住。
+
 **P304 — 黄昏变暗"忽快忽慢"（user: "天光过渡不够线性，是自动曝光的问题？"→ 确认指时间轴）。** DONE (owner visual review pending).
 - **是，但不只一处，而且测量本身先错了两次**。`probe-twilight-curve` 原来 (a) 只 `settle(10)` 帧 —— 自动曝光是 `mix(prev,target,0.07)/frame`，10 帧只走到 51%，读数是半收敛值；(b) 用中心 600×420 的**均值** —— 月亮升进画面时那一小块高光把均值从 28.9 顶到 57.3，造出一个假尖峰。改成 `settle(90)` + **全幅中位数（p50）+ p10** 之后曲线才可信。
 - **元凶一：曝光上限曲线在暮光段"先涨后塌"**。旧 `cap = capBase·(1+0.8·twi)`，`twi` 用 `skyLevel` 做门：`skyLevel` 夜间底值是 0.046（月光项），而太阳 −8° 时它已经是 0.088 —— 同一个量级，所以这个门分不开"深暮"和"夜"。实测 18:30→19:00 的 cap 是 **4.6 → 6.9 → 2.1**：先抬高把画面顶住十分钟（平台），再撤走 → 三分钟内掉 40%/步（掉崖）。
