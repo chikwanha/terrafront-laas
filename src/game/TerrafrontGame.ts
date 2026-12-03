@@ -57,6 +57,7 @@ import { footRipple } from '../render/FootRipple';
 import { footSplash } from '../render/FootSplash';
 
 import { Avatar, TORCH_ADAPT_MIN, preloadAvatarModel, setStandAimFade, setTorchAdaptation, tintFor } from '../client/player.js';
+import { WEAPON_TYPES } from '../client/weaponRig.js';
 import { MuzzleFx } from '../client/muzzleFx.js';
 import { sunState } from '../sky/dayNight.js';
 import { Net } from '../client/net.js';
@@ -91,6 +92,9 @@ export interface TerrafrontGame {
   setPose(p: [number, number, number], yaw?: number, pitch?: number): void;
   getPose(): { p: [number, number, number]; yaw: number; pitch: number; fov: number };
   lowCarry(on?: boolean): boolean;
+  /** P291: render all four guns once behind the boot overlay so their WebGPU
+   *  pipelines are compiled before the player can swap. */
+  warmupWeapons(): Promise<void>;
   /** Trigger-to-first-round posture gate, seconds. 0.07 = responsive, 0.22 = upstream. */
   raiseReadyMs(): number;
   setRaiseReady(seconds: number): void;
@@ -1015,6 +1019,22 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     lowCarry: (on) => {
       if (typeof on === 'boolean') lowCarryForce = on;
       return lowCarryForce ?? wallHolstered;
+    },
+    // P291 — first-swap stutter. P277 preloads the GLBs, but three/WebGPU still
+    // builds a render + shadow pipeline the FIRST time a gun's node materials
+    // are drawn: measured 110–150 ms frame stalls at the swap boundary for
+    // rifle/shotgun/smg, zero after the same gun had been drawn once. Draw
+    // every slot for a few frames while the boot overlay is up, then give the
+    // hands back to the authoritative slot. Game-layer weapon state (ammo,
+    // request gate, uplink) is never touched — only the avatar's held mesh.
+    warmupWeapons: async () => {
+      const restore = weaponType;
+      for (const type of WEAPON_TYPES) {
+        meAvatar.setWeapon(type);
+        await engine.settle(3);
+      }
+      meAvatar.setWeapon(restore);
+      await engine.settle(2);
     },
     raiseReadyMs: () => Math.round(raiseReady * 1000),
     setRaiseReady: (seconds) => {

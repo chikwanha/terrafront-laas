@@ -124,6 +124,12 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P291 — 换枪卡顿：首次绘制新枪触发 WebGPU pipeline 编译（user: "角色进行换枪时会卡顿一下，再检查一下还有没有这类卡顿问题一并修复"）。** DONE (functional; owner 实机确认待回).
+- 诊断（`tools/probe-weapon-swap-stutter.mjs`，headed Chrome + rAF 逐帧 + patch `Avatar.buildWeapon`）：首次换到 rifle / shotgun / smg，各自在 mesh 重建后 200–470 ms 出现 **44 / 118 / 41 / 150 / 110 ms** 帧尖峰；第二次换回同枪为 0，默认 carbine 全程为 0。`buildWeapon()` 自身只有 **0.1–0.5 ms** —— 不是 CPU 克隆，P277 的 GLB 预加载也没问题。three 0.184 `Renderer.js:860` 的 `compileAsync()` 文档明确写了首次绘制新材质的 "shader compilation stutter"；本例就是新枪 node material 的 render + shadow pipeline 编译。
+- 修：`TerrafrontGame.warmupWeapons()` + `main.ts` 在 boot 遮罩仍显示时把四把枪各渲染 3 帧，再交还服务器槽位。只换 avatar 手里的 mesh，game 层武器/弹药/请求门控不碰。加载期多约 1 s，玩家侧首次换枪不再编译。
+- 同类审计：`tools/probe-first-shot-stutter.mjs` 首次开火 max **24.5 ms**、零 >40 ms 尖峰 → muzzle / tracer / decal 无需预热；换弹 / 贴墙收枪只切 animation clip，不新建材质。
+- 验证：`npm run typecheck` + `npm run build` 通过。新探针（**不带** `WARMUP` 环境变量、走真实 boot）连续 5 次换枪：max **33.8 ms**、p99 **22.8 ms**、零 >40 ms 尖峰、零 console 错误（修前 max 149.8 ms / 5 个尖峰）。探针的 `WARMUP=1` 分支保留做 before/after 复现。
+
 **P290 — 冠片细化 + 修残余裁切（owner 目视反馈："冠片形状太大不够细腻，另外还是存在裁切"）。** DONE (functional; owner visual review pending).
 - 冠片：`FootSplash.ts` 缩放 0.24–0.40 m → 0.09–0.16 m、数量 8→12（PER_DROP 32→36，16 水滴 + 8 泡沫不变）、几何从矩形片改成**顶端收窄的尖片**（`u·s·(1−0.62v)`）、高度系数 1.5→1.9、杯口弯曲 0.55→0.7。更细碎、更像破碎水片。
 - **裁切根因（确定，代码事实）**：水滴落水后被钉在 `waterY + 0.03 m`，但水滴半径最大 0.065 m → **下半身必然沉到 depthWrite 水面以下被切掉**。修：落水抬升量按自身半径 `M.z + 0.025`（冠片保持 0.03）。

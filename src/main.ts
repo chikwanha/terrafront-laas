@@ -119,6 +119,10 @@ async function boot(): Promise<void> {
 
   engine.start();
   await engine.settle(6);
+  // P291: pay the shader/pipeline compilation of all four guns behind the
+  // boot overlay — otherwise the player's first swap to each slot stalls
+  // 110–150 ms on a fresh session.
+  await game.warmupWeapons();
   bootUI.hide();
   hooks.ready = true;
   // eslint-disable-next-line no-console

@@ -158,6 +158,7 @@ docs/            THREE-NOTES / DELTA / DEVIATIONS
   空气透视/GI 反弹光，全部自动保存+可导出）、反光旋钮覆盖全地表材质、
   两个远景壳开关、GI 确认为日间投影填充主因；P256–P259 射击后坐/弹药
   同步/自投影/火把环境照明修复（细节见 STATUS.md）。
+- **P291（2026-12-03）**：换枪卡顿修复 —— 首次绘制新枪的 WebGPU pipeline 编译会让换枪后 0.2–0.5 s 出现 110–150 ms 帧尖峰（不是 GLB 预加载、不是 buildWeapon CPU）。`main.ts` 在 boot 遮罩期间调 `game.warmupWeapons()` 把四把枪各渲染 3 帧，实测 max 149.8→33.8 ms、零 >40 ms 尖峰。首次开火已审计无同类问题。详见 STATUS P291。
 - **P285（2026-12-03）**：角色踏水涟漪已落地 —— `src/render/FootRipple.ts`（64 m 局部高度场，compute ping-pong，零 draw call）+ `WaterMaterial.ts` 法线/白沫接入 + `TerrafrontGame.ts` 步态相位触发（`legCycles` 跨半周期 + `waterLevel−me.y ∈ (0.02,1.6)`）。probe 实测自动触发、零报错；幅度观感待 owner 目视。详见 STATUS P285。
 - **P290（2026-12-03）**：owner 目视「冠片太大不细腻 + 仍裁切」。冠片 0.24–0.4→0.09–0.16 m、8→12 片、矩形改收窄尖片；裁切三处根因：①水滴 pin 高度没算自身半径（下半身沉到 depthWrite 水面下）→ 按 M.z+0.025 抬；②泡沫盘扩散 0.72 m 斜坡沉入 → 扩散收紧 + 抬高；③落水 life 硬砍导致 fade 按 life/ttl 一帧跳到 34% → 改按绝对寿命。详见 STATUS P290。
 - **P289（2026-12-03）**：水花 bug 审计 + 修复（文档 `docs/20261203_124719_foot-splash-bug-audit.md`）。P0：径向 alpha 把冠片杯口抹成全透明，改冠片独立 alpha；P1：`live` 由帧改秒（120fps 下原 105 帧仅 0.875 s < 1.5 s 寿命，粒子冻结）；P1：单例 `uOrigin` 当所有簇 kill plane → 改用空闲的 `meta.w` 存每簇水位；P2：钉扎余量 8→30 mm、roughness 分层；泡沫 fbm 破形 + 冠片 4×4 细分。仍一个 draw call。probe 零报错、秒计递减、步态触发正常。详见 STATUS P289。
