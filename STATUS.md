@@ -1749,3 +1749,10 @@ split view, ground-clamped camera helper, silhouette/tiling gate + DELTA.md.
   Never quote a single sample as a baseline, and never compare a page
   loaded before a change with one loaded after it.
 - TSL SELECT-VS-MIX (P287): a 0/1 **f32 mask** (e.g. `type.greaterThan(1.5).select(1, 0)`) must NEVER be reused as the boolean condition of another `.select()`. WGSL compiles it to `if (nodeVarN)` where nodeVarN is f32 → `Error while parsing WGSL: if statement condition must be bool, got f32`, and the whole MeshStandardNodeMaterial render pipeline becomes invalid (`Invalid ShaderModule fragment` / `Invalid RenderPipeline`). Use `mix(a, b, maskF32)` for mask-driven branching. Only a genuine bool node (`x.greaterThan(y)`) may feed `.select()`/`If()`.
+
+**P288 — 踏水效果四项微调（owner 目视反馈："涟漪范围太大速度太快，水花消失改慢点，水花不要被裁切，冠片没看出来"）。** DONE (owner visual review pending).
+- 涟漪：`FootRipple.ts` WAVE_K 0.5→0.42、VISCOSITY 0.992→0.972、STEPS 2→1、wake 170→90（波速约减半、1.5 s 内衰减完）；`TerrafrontGame` 注入半径 2.2–3.0 m → 1.3–1.8 m（初始圈收紧）。
+- 水花寿命：`FootSplash.ts` 冠片 0.32–0.52→0.7–1.05 s、水滴 0.42–0.78→0.9–1.45 s、泡沫 0.45–0.8→0.9–1.5 s；`live` 60→105 帧覆盖最长 TTL。
+- 裁切根因：出生点贴水面（y≈0）被 depthWrite 的水面切掉下半部 + 落水瞬间 life 归 0 硬切。修：出生抬到 0.14–0.26 m，落水时 y 钉在水面 +0.008 并保留 0.18 s 尾巴交 opacity 渐隐。
+- 冠片不可见根因：`colorNode` 只有泡沫有 diffuse，冠片是纯折射 → 和背景水一样透明。修：冠片加淡青受光反照率 `vec3(0.56,0.74,0.78)×0.85`（太阳/CSM/GI 现在会照亮杯状轮廓），emissive 的 Fresnel 对冠片 +0.35（天空边缘高光）、折射权重 0.9→0.75；冠片数 6→8、尺寸 0.16–0.26→0.24–0.4 m。
+- 验证：typecheck + build 通过；probe 零 console 错误，wake 90 帧正常归零、splash live 105 帧、步态 cursor 32→160 自动触发。截图 `.shots/foot-ripple-<stamp>-wading.png` 交 owner 目视。

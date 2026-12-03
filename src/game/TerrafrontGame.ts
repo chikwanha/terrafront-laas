@@ -797,7 +797,9 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       // and a footfall there should not print on the surface overhead.
       if (meAlive && depth > 0.02 && depth < 1.6 && mySpeed > 0.25) {
         const gain = Math.min(1, mySpeed / 2.2);
-        ripples.addDrop(me.x, me.z, 2.2 + gain * 0.8, -0.22 - gain * 0.16);
+        // P288: tighter initial ring (owner: "涟漪范围太大") — energy is
+        // concentrated near the foot instead of a wide, slow disc.
+        ripples.addDrop(me.x, me.z, 1.3 + gain * 0.5, -0.26 - gain * 0.12);
         // P287: crown + droplets + foam at the same footfall. Threshold and
         // cooldown keep a gentle potter from throwing a spray every frame.
         if (mySpeed > 1.1 && splashCooldown <= 0) {

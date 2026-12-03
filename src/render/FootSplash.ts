@@ -88,6 +88,7 @@ export class FootSplash {
   /** cached node inputs for bindLighting() — set once in the constructor */
   private nWorld!: NV3;
   private foamMask!: NF;
+  private crownMask!: NF;
 
   constructor() {
     // pos = (x,y,z,life), vel = (vx,vy,vz,ttl), meta = (type, angle, scale, seed)
@@ -106,32 +107,37 @@ export class FootSplash {
         const r3 = hash13(vec3(float(i).mul(1.93), 11.3, time.mul(53.9)));
         const r4 = hash13(vec3(float(i).mul(0.77), 31.7, time.mul(29.1)));
         // 0 = crown sheet, 1 = droplet, 2 = foam disc
-        const type = k.lessThan(6).select(0, k.lessThan(24).select(1, 2));
+        const type = k.lessThan(8).select(0, k.lessThan(24).select(1, 2));
         const ang = r1.mul(Math.PI * 2);
-        const crown = k.lessThan(6);
+        const crown = k.lessThan(8);
         const foam = type.greaterThan(1.5);
         // Crown sheets are placed AROUND the foot, each facing outward at a
         // distinct angle — a ring of petals, not a single centred disc.
-        const petal = k.div(6).floor().add(r1.mul(0.3)).mul(Math.PI / 3);
+        const petal = k.div(8).floor().add(r1.mul(0.3)).mul(Math.PI / 4);
         const dir = crown.select(petal, ang);
-        const rad = crown.select(float(0.08).add(r2.mul(0.1)), r2.mul(0.32));
+        const rad = crown.select(float(0.1).add(r2.mul(0.12)), r2.mul(0.32));
         const px = dir.cos().mul(rad);
         const pz = dir.sin().mul(rad);
-        const py = foam.select(float(0.008), r4.mul(0.05));
+        // P288: spawn ABOVE the water plane. At y≈0 a sheet/droplet has its
+        // lower half clipped by the depth-writing water surface (owner:
+        // "水花不要被裁切") — lifting the base fixes the silhouette.
+        const py = foam.select(float(0.008), float(0.14).add(r4.mul(0.12)));
         // Droplets launch up and out; crown sheets lean out but barely rise;
         // foam only spreads horizontally.
         const rise = crown
-          ? float(0.5).add(r3.mul(0.7))
-          : (foam ? float(0) : float(1.5).add(r3.mul(1.5)));
+          ? float(0.7).add(r3.mul(0.6))
+          : (foam ? float(0) : float(1.7).add(r3.mul(1.8)));
         const out = crown
-          ? float(0.8).add(r2.mul(0.7))
+          ? float(0.9).add(r2.mul(0.8))
           : (foam ? float(0.35).add(r2.mul(0.5)) : float(0.5).add(r2.mul(1.0)));
+        // P288: longer lives (owner: "水花消失改慢点") — sheets 0.7–1.05 s,
+        // droplets 0.9–1.45 s, foam 0.9–1.5 s.
         const life = foam
-          ? float(0.45).add(r3.mul(0.35))
-          : (crown ? float(0.32).add(r3.mul(0.2)) : float(0.42).add(r3.mul(0.36)));
+          ? float(0.9).add(r3.mul(0.6))
+          : (crown ? float(0.7).add(r3.mul(0.35)) : float(0.9).add(r3.mul(0.55)));
         const scale = crown
-          ? float(0.16).add(r4.mul(0.1))
-          : (foam ? float(0.12).add(r4.mul(0.12)) : float(0.025).add(r4.mul(0.03)));
+          ? float(0.24).add(r4.mul(0.16))
+          : (foam ? float(0.15).add(r4.mul(0.15)) : float(0.03).add(r4.mul(0.035)));
         pos.element(i).assign(vec4(
           this.uOrigin.x.add(px), this.uOrigin.y.add(py), this.uOrigin.z.add(pz), life,
         ));
@@ -165,8 +171,16 @@ export class FootSplash {
         v.z.mulAssign(foam.select(0.94, 1));
         p.y.assign(foam.select(this.uOrigin.y.add(0.008), p.y));
         const next = life.sub(this.uDt);
-        const dead = next.lessThanEqual(0).or(p.y.lessThan(this.uOrigin.y));
-        pos.element(i).assign(vec4(p, dead.select(float(0), next)));
+        // P288: a droplet hitting the water used to snap to life=0 in one
+        // frame — a visible hard cut. On contact, keep a short 0.18 s tail and
+        // let opacityNode fade it; pin y to the surface so it can't sink
+        // THROUGH the depth-writing water (that was the "裁切" clipping).
+        const hit = p.y.lessThan(this.uOrigin.y).and(foam.not());
+        p.y.assign(hit.select(this.uOrigin.y.add(0.008), p.y));
+        const tail = next.min(float(0.18));
+        const remain = hit.select(tail, next);
+        const dead = remain.lessThanEqual(0);
+        pos.element(i).assign(vec4(p, dead.select(float(0), remain)));
         vel.element(i).assign(vec4(v, V.w));
       });
     })().compute(COUNT);
@@ -184,6 +198,7 @@ export class FootSplash {
     const isDroplet = M.x.greaterThan(0.5).and(M.x.lessThan(1.5)).select(float(1), float(0));
     const isFoam = M.x.greaterThan(1.5).select(float(1), float(0));
     this.foamMask = isFoam as NF;
+    this.crownMask = isCrown as NF;
 
     const u = positionLocal.x;
     const v = positionLocal.y.add(0.5); // 0 at base → 1 at tip
@@ -238,9 +253,15 @@ export class FootSplash {
     this.nWorld = nWorld;
     mat.normalNode = transformNormalToView(nWorld);
 
-    // Diffuse = foam ALBEDO (lit, never emissive). Water sheets/droplets carry
-    // no diffuse; their look comes from refraction + sky reflection below.
-    mat.colorNode = vec3(0.78, 0.84, 0.86).mul(isFoam) as unknown as NV3;
+    // Diffuse = LIT ALBEDO (never emissive). P288: the crown sheets used to
+    // carry zero diffuse and were pure refraction — which renders them almost
+    // identical to the water behind, i.e. invisible (owner: "冠片没看出来").
+    // Giving them a pale teal albedo lets the scene sun/CSM/GI actually shade
+    // their cupped silhouette, so they read as water SHEETS, not empty holes.
+    const albedo = vec3(0.78, 0.84, 0.86)
+      .mul(isFoam)
+      .add(vec3(0.56, 0.74, 0.78).mul(isCrown.mul(0.85))) as unknown as NV3;
+    mat.colorNode = albedo;
     // Default emissive until bindLighting() wires the atmosphere: a very dim
     // neutral, scene-linear value so an unbound scene still shows something.
     mat.emissiveNode = vec3(0.05, 0.055, 0.058).mul(isCrown.add(isDroplet)) as unknown as NV3;
@@ -281,7 +302,14 @@ export class FootSplash {
     const fres = float(0.04).add(float(0.96).mul(cosT.oneMinus().pow(5)));
     // Only water sheets/droplets refract+reflect; foam stays a lit albedo.
     const water = this.foamMask.oneMinus();
-    this.mat.emissiveNode = mix(refr, sky, fres).mul(water).mul(0.9) as unknown as NV3;
+    // P288: crown sheets get a stronger sky term and weaker refraction than
+    // droplets — pure refraction makes them transparent against the water
+    // behind. A grazing sky rim makes the cupped petals catch the light.
+    const crownMask = this.crownMask;
+    const crownFres = fres.add(float(0.35).mul(crownMask)).clamp(0, 1);
+    const sheet = mix(refr, sky, crownFres).mul(0.75);
+    const drop = mix(refr, sky, fres).mul(0.9);
+    this.mat.emissiveNode = mix(drop, sheet, crownMask).mul(water) as unknown as NV3;
     if (gi) {
       const irr = gi.irradiance(positionWorld as unknown as NV3, vec3(0, 1, 0) as unknown as NV3);
       (this.mat as unknown as { setupLightMap: () => unknown }).setupLightMap = () =>
@@ -295,7 +323,7 @@ export class FootSplash {
     this.uPower.value = Math.max(0.5, Math.min(1.4, power));
     this.uCursor.value = this.cursor;
     this.cursor = (this.cursor + PER_DROP) % COUNT;
-    this.live = 60; // 1 s at 60 fps — longer than the longest sprite TTL
+    this.live = 105; // ~1.75 s at 60 fps — past the longest 1.5 s sprite TTL
     renderer.compute(this.spawnK);
   }
 

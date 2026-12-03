@@ -45,12 +45,13 @@ import type { NF, NV2, NV4 } from '../gpu/TSLTypes';
 export const FOOT_RIPPLE_PATCH = 64;
 /** cells per side (256² = 65k threads) */
 const RES = 256;
-/** velocity gain per step: 0.5 is the CFL-friendly value for this stencil */
-const WAVE_K = 0.5;
-/** velocity damping per step; ripples visibly persist ~2–3 s */
-const VISCOSITY = 0.992;
-/** compute steps per frame — 2 matches the source demo's propagation speed */
-const STEPS = 2;
+/** velocity gain per step: 0.42 stays CFL-stable but slows the wavefront */
+const WAVE_K = 0.42;
+/** velocity damping per step: 0.972 kills the ring early so it stays LOCAL
+ *  (0.992 let it crawl across the whole 64 m patch — owner: "范围太大") */
+const VISCOSITY = 0.972;
+/** compute steps per frame — 1 halves the on-screen wave speed vs the demo */
+const STEPS = 1;
 
 export class FootRipple {
   /**
@@ -147,7 +148,7 @@ export class FootRipple {
   addDrop(x: number, z: number, radius = 2.2, strength = -0.35): void {
     this.uDrop.value.set(x, z, radius, strength);
     this.uDropActive.value = 1;
-    this.wake = 170; // ~2.8 s at 60 fps; enough for the ring to dissipate
+    this.wake = 90; // ~1.5 s at 60 fps — with 0.972 damping the ring is gone already
   }
 
   /**
