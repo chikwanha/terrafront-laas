@@ -18,7 +18,6 @@ try {
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
   const errors = [];
   page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text().slice(0, 160)); });
-  await page.waitForFunction(() => Boolean(window.__laas?.ready), null, { timeout: 240000 }).catch(() => {});
   await page.goto(`${BASE}/`, { waitUntil: 'domcontentloaded', timeout: 90000 });
   await page.bringToFront();
   await page.waitForFunction(() => Boolean(window.__laas?.ready), null, { timeout: 240000 });
