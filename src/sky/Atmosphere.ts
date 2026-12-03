@@ -582,7 +582,47 @@ export class Atmosphere {
       .mul(moonUp)
       .mul(this.moonIllum)
       .mul(MOON_SKY_E * SUN_E);
-    return texture(this.skyViewLUT, vec2(u, v)).rgb.mul(SUN_E).add(moonT.mul(vec3(0.5, 0.66, 1.0)));
+    const base = texture(this.skyViewLUT, vec2(u, v)).rgb.mul(SUN_E).add(moonT.mul(vec3(0.5, 0.66, 1.0)));
+
+    // --- P298: Belt of Venus + the Earth's shadow -----------------------------
+    // The scattering integral cannot produce these two: both are GEOMETRIC
+    // features of the planet's shadow projected on the sky, and our sky-view
+    // LUT is an azimuthal scattering table with no notion of "the air behind
+    // that direction is in the umbra". With only the integral, the anti-solar
+    // horizon goes smoothly from warm to neutral grey — real twilight instead
+    // shows a DARK blue-grey band right on the horizon (the shadow, whose top
+    // rises ~1.1x the sun's depression) capped by a PINK band a few degrees
+    // higher (the Belt of Venus: the last sunlight, reddened, lighting the air
+    // above the shadow's edge).
+    //
+    // Analytic form, the one every game uses because the integral is 100x the
+    // cost for the same picture:
+    //   shadowTop = -sunY * 1.15   (sin elevation of the umbra's top edge)
+    //   shadow    = 1 below shadowTop, 0 above
+    //   belt      = Gaussian-ish band just above shadowTop
+    // Both are gated to (a) the anti-solar half-space, so they never bleed onto
+    // the sunset side, and (b) a sun depth window, so they cannot appear at
+    // noon or in the middle of the night.
+    const sN = this.sunDir.normalize();
+    const muS = clamp(dir.dot(sN), -1, 1);
+    // 1 at the anti-solar point, 0 towards the sun; wide ramp so it does not
+    // pop as the camera turns.
+    const anti = smoothstep(-0.10, -0.70, muS);
+    // window: fully on from sun -3 deg to -9 deg, off by +1 deg and -16 deg
+    const twi = smoothstep(0.020, -0.028, sN.y).mul(smoothstep(-0.28, -0.12, sN.y));
+    const gate = anti.mul(twi);
+    const shadowTop = clamp(sN.y.negate().mul(1.15), 0.012, 0.30);
+    const aboveHor = smoothstep(-0.006, 0.010, dir.y);
+    const inShadow = smoothstep(shadowTop.mul(1.12), shadowTop.mul(0.55), dir.y).mul(aboveHor);
+    const beltBand = smoothstep(shadowTop.mul(0.92), shadowTop.mul(1.55), dir.y).mul(
+      smoothstep(shadowTop.mul(2.80), shadowTop.mul(1.80), dir.y),
+    );
+    // Proportional to the local sky, not a fixed radiance: the belt is the same
+    // light the sky already carries, only re-tinted and re-distributed, so this
+    // cannot blow out when the exposure cap lifts during twilight.
+    const lum = base.x.mul(0.2126).add(base.y.mul(0.7152)).add(base.z.mul(0.0722));
+    const belt = vec3(1.0, 0.30, 0.40).mul(lum.mul(1.40)).mul(beltBand).mul(gate);
+    return base.mul(float(1).sub(inShadow.mul(gate).mul(0.55))).add(belt);
   }
 
   /**

@@ -394,8 +394,15 @@ export class Clouds {
     // warm but not single-channel — multiple scattering and aerosols refill G/B.
     // Keep the red channel, pull the others up as the sun drops.
     const lowSun = float(1).sub(smoothstep(0.0, 0.16, sunDir.y));
-    const ember = vec3(beamRaw.x.mul(0.46), beamRaw.x.mul(0.22), beamRaw.x.mul(0.10));
-    const sunT = mix(beamRaw, ember, lowSun.mul(0.85)).mul(cloudSunVis);
+    // P298: hue separation, not a brightness boost. At el +2 deg the deck was
+    // measured at RGB 183/160/146 against a sky of 195/170/155 — i.e. exactly
+    // as saturated as the sky it sits in, which is what reads as "grey". Real
+    // sunset clouds are much FURTHER from neutral than the sky because they are
+    // directly lit while the sky is scattered light. Pushing the ember's red up
+    // and its G/B down (same luminance, wider spread) survives the AgX
+    // highlight desaturation that a global brightness boost would not.
+    const ember = vec3(beamRaw.x.mul(0.60), beamRaw.x.mul(0.155), beamRaw.x.mul(0.050));
+    const sunT = mix(beamRaw, ember, lowSun.mul(0.92)).mul(cloudSunVis);
 
     // Night key light: the moon. Same treatment as the sun (transmittance at
     // the layer altitude, phase, illumination fraction) but a small fraction of
