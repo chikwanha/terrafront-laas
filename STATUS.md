@@ -124,6 +124,13 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P306 — 地形环境光"不自然不线性"（user: "我目测是地形环境光过渡不自然不线性"）。** DONE (owner visual review pending).
+- **先排除了两个假嫌疑**：① 空间块状 —— 探针场是 256²×6（16 m 间距）的 3D 纹理三线性采样，300 m 垂直俯视 + 200 行中值去纹理后，二阶差分均值只有 **0.028/255**、自相关在 16 m（≈59 px）处无峰 → 插值本身是平滑的；② IBL —— 把 `scene.environment` 置空，亮度序列形状完全不变。
+- **手搓曲线一：探针 GI 的亮度门** `gi.lightScale = 0.04 + 0.96·smoothstep(-0.18, 0.10, sunY)`。smoothstep 是**线性亮度**上的 S 曲线：上端平（+5.7° 以上恒 1）、下端平（−10.3° 以下恒 0.04，从此彻底冻住），最陡处在太阳 −2°。所以地面先"撑住"，再在 2° 内掉掉三分之一，然后不再变化 —— 天穹却还在继续暗。改成 **log 空间直线**：`pow(nightFloor, fade)`，`fade` 均摊在 0.10 → −0.18 这 10.3° 上。夜间端改为随月光（`0.04 + 0.048·moonSky`，`SunSky` 新增公开 `moonSky`），否则无月夜地面会亮两倍（P255 倒退）。
+- **手搓曲线二：曝光上限是硬截断** `target = clamp(0.1/avgLum, 0.18, cap)`。黄昏时测光 target 恰好贴着 cap 走，一旦穿越就是拐点：实测地面 p50 走 **34 → 58 → 28**，而 GI 和天穹都在单调下降。改成 polynomial smooth-min（k = 0.35·cap），带外与硬 clamp 完全一致（白天/夜间标定不变），带内值与斜率都连续。**坑：IQ 那个 h 的符号** `h = clamp(0.5 + 0.5·(cap − raw)/k)`，写成 `(raw − cap)` 会让全天按 cap 曝光（画面亮 1.7 倍）。
+- **还没动的**：自动曝光本身在黄昏会把地面**主动提亮 ~70%**（content metering 的固有能力，测光要维持中间调）。这与"环境光应该越来越暗"的直觉冲突；要压下去得降低 key 或改幂律，会整体变暗 —— 属于画面基调决策，等 owner。
+- 探针：`tools/probe-ground-step.mjs`（上下两块分别取 p50 + R−B 色温，并打印 `gi/envI/hemi`；`NOENV=1` 分离 IBL、`EXTRA=&lockexp=1` 分离曝光）、`tools/probe-gi-block.mjs`（垂直俯视检测探针网格）。
+
 **P305 — 天空颜色"一顿一顿"（user: "我目测是天空颜色的变化不够线性，目前是一顿一顿的"）。** DONE (owner visual review pending).
 - **不是曝光，是 sky-view LUT 的刷新量化**。那张表把太阳**高度**烘进去（盘、云、froxel、雾全读实时 `sunDir`，只有天穹壳吃这张表），而黄昏的敏感度极高：+3° 到 −6° 之间天光掉约 100 倍。默认时钟 6 游戏分/秒 → 太阳在黄昏每真实秒降 1.375°，`SKY_BAKE_PERIOD = 0.2 s` 就等于**每 0.2 秒把天穹换一版，单步约 25 %**；拍脑袋的 `SKY_BAKE_DEG = 0.15°` 在慢速时钟下更狠（37 秒才烘一次，一跳 13 %）。
 - **修法：双缓冲 + 线性交叉淡入**。两张 sky-view 表，bake 只写"当前没在显示的那张"，`computeAsync` 完成后才把 `skyMixTarget` 推到 0/1，`tickSkyBlend(dt)` 用 `dt / 0.18s` 线性推进 `skyMix`；`skyColor()` 采样处 `mix(A, B, skyMix)`。写后台表这一点很关键 —— 淡入到一半又来一次 bake 时，写的是隐藏那张，画面依然连续。
