@@ -40,6 +40,22 @@ const DRIFT_FRAC = 0.04;
  * 2° is a panel edit / server snap; a predicted clock moves 0.025°/frame.
  */
 const SUN_JUMP_RAD = 0.035;
+/**
+ * FOV change (deg) that actually refits the cascades.
+ *
+ * The recoil FOV punch adds 1° per shot and decays over a few frames, so during
+ * sustained fire the camera FOV changes EVERY frame. The old test was `!==`,
+ * which turned that into `updateFrustums() + invalidate()` per frame — the
+ * whole cascade set refit and re-rendered continuously. Measured at 1280x720:
+ * holding the trigger cost +6.8 ms/frame; freezing `camera.fov` dropped it to
+ * +1.5 ms, and `?ablate=shadows` to +1.1 ms — i.e. the recoil punch, not the
+ * rounds or the FX, was paying for a full shadow refresh.
+ *
+ * 1.5° is above the punch (≤1°) and below any real fov change: sprint kick,
+ * ADS zoom, resize, settings all exceed it, and a transition that crosses it
+ * once just refits once.
+ */
+const FOV_JUMP_DEG = 1.5;
 
 const _lightDirection = new Vector3();
 const _lightOrientationMatrix = new Matrix4();
@@ -112,7 +128,7 @@ export class CachedCsmShadowNode extends CSMShadowNode {
     // CSM extents derive from the camera frustum and would silently go stale
     const pc = camera as unknown as { fov?: number; aspect?: number };
     if (typeof pc.fov === 'number' && typeof pc.aspect === 'number') {
-      if (pc.fov !== this.lastFov || pc.aspect !== this.lastAspect) {
+      if (Math.abs(pc.fov - this.lastFov) > FOV_JUMP_DEG || pc.aspect !== this.lastAspect) {
         this.lastFov = pc.fov;
         this.lastAspect = pc.aspect;
         this.updateFrustums(); // calls invalidate() via our override

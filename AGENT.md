@@ -138,6 +138,18 @@ docs/            THREE-NOTES / DELTA / DEVIATIONS
      并记下当时帧耗时；`node tools/probe-lazy-pipelines.mjs` 是一键审计
      （地面射击 / 弹孔 / 水花 / 击杀各跑一遍，要求 `mid-play compiles: 0`）。
 
+9. **每帧都会变的相机参数，先查它会不会让 view-dependent 缓存失效（BINDING，
+   2026-12-03，P302）**：后坐力每发 `fov += 1°` 看着无害，但
+   `CachedCsmShadowNode` 把"fov 变了"当成立即 `updateFrustums() + invalidate()`，
+   于是持续开火时整套级联阴影每帧重贴重渲——**开火 +6.8 ms（−25% fps），比弹道和
+   所有枪口特效加起来还贵一个量级**。同类还有：相机位置/朝向驱动的剔除缓存
+   （`Forests` 的转头保护）、探针 GI、`bakeSkyView` 的 5 Hz 节流。
+   - 加任何 `fov` / 相机姿态的"效果"（冲击、呼吸、抖动、镜头摇晃）之前，先确认
+     消费方用的是**阈值**而不是 `!==`。
+   - 验收用 `node tools/probe-fire-ablate.mjs`：同会话 idle/fire 交替 A/B，报中位
+     增量；需要归因时加 `NOFOV=1`（冻结 fov）、`NODUST/NOSTREAK/NOSPARK/NOFLASH`
+     逐项消融，或 `?ablate=shadows` 对照。
+
 ---
 
 ## 5. 硬规则 digest（全文 = PROJECT_LAAS_v2.md）
@@ -170,6 +182,7 @@ docs/            THREE-NOTES / DELTA / DEVIATIONS
   空气透视/GI 反弹光，全部自动保存+可导出）、反光旋钮覆盖全地表材质、
   两个远景壳开关、GI 确认为日间投影填充主因；P256–P259 射击后坐/弹药
   同步/自投影/火把环境照明修复（细节见 STATUS.md）。
+- **P302（2026-12-03）**：开火掉帧。**不是弹道、不是特效，是后坐力的 FOV 冲击在逐帧作废级联阴影缓存。** 实测静止 17–18 ms → 开火 24–25 ms（+6.8 ms）；把曳光/尘土/火花/枪口火**全部停掉**仍 +6.2 ms，分项直驱各只 0.1–1.2 ms；CDP 差分显示开火与静止的 JS 占用几乎相同。真凶：`kickCamera()` 每发 `st.fov += 1°` 再衰减 → `CachedCsmShadowNode` 的判据 `fov !== lastFov` → `updateFrustums()` + `invalidate()` → 级联全刷。冻结 fov 增量降到 +1.5 ms，`?ablate=shadows` 降到 +1.1 ms，两者同时 +1.2 ms（同一路径）。修法：fov 判据加 `FOV_JUMP_DEG=1.5°` 迟滞（高于冲击、低于冲刺 kick/ADS 变焦/resize），修后 +2.0 ms。探针 `tools/probe-fire-ablate.mjs`（idle/fire 交替 + `NOFOV/NODUST/NOSTREAK/NOSPARK/NOFLASH` 消融）、`tools/probe-fire-parts.mjs`（部件直驱）、`tools/probe-fire-diff.mjs`（差分 CPU profile）。**教训：每发都改的相机参数（fov/位置）要检查会不会让 view-dependent 缓存失效；"1° 的 fov 抖动"等于一套级联阴影。**
 - **P301（2026-12-03）**：快速转离再回来，地上的石头消失再出现。根因是 **P265 的"空组隐藏"**，不是剔除：`Forests.readStats()` 每 20 帧异步回读组计数器，`count=0` → `mesh.visible=false`，恢复也要等下一轮回读（实测 273 ms）。而静止机位下被关的 33 个组里 **24 个是 boulders/slabs（组 82..145）**——这套优化本来想省远景空 draw，省到的全是玩家盯着的近景石头。修法：① extras/stones 带**永久退出**该机制（同列 hero / R1 树 / 灌木）；**代价实测为 0**，同会话 A/B 把 52 个 extras draw 全开反而快 0.65 ms（空组是 count=0 的 indirect draw，GPU 直接丢弃），所以"隐藏空组省时间"在石头带上根本不成立。② 剩下远环加转头保护：相机单帧方向变化 > `MOTION_FLICK_DEG` 1.2° 立刻恢复全部隐藏 draw、之后 `MOTION_HOLD_FRAMES` 32 帧内禁止隐藏，且要连续 `HIDE_STREAK` 3 次回读为空才允许关。③ caster 组（≥170）一并移出这个循环（visible 归阴影预算）。探针 `tools/probe-veg-pop.mjs`（逐帧数被隐藏 draw + `userData.vegGroup` 分带）、`tools/probe-veg-hide-cost.mjs`（同会话帧时间 A/B）。**教训：任何"异步回读驱动的可见性开关"，恢复延迟 = 回读周期；只要那个东西玩家会在 0.4 s 内转头看到，它就不该参与。**
 - **P300（2026-12-03）**：枪口照明 + 曳光弹可见度。① `FLASH_CANDELA 45→140`、`FLASH_RADIUS 16→22`：枪口灯被 `darkness²` 门控，黄昏只有 0.27 的门，45 cd 到手 12 cd。② 曳光弹宽度 `0.045→0.055 m`、弹头 `0.05→0.062`、远处屏幕下限 `1.6/2.2→1.9/2.6 px`、`BODY 3.6→4.0 / CORE 26→29`；**加粗靠几何宽度，别靠增益**（提 BODY 只会摊平锥度）。③ **预热漏项**：`warmupFx()` 只画 `tracers.impact()` 的火花卡，而曳光 streak / 弹头 / 枪口星 / 射流是四套独立材质，第一次真开枪才编译（实测开火期间 `compiles: 2`）。补一发 12 m 外的 `tracers.launch` + `meAvatar.triggerFire()` 后归零。**教训：预热要覆盖"玩家按下扳机那一刻出现的东西"，不是"这套系统的某个函数"。**
 - **P300b（2026-12-03，待定）**：地平线附近"光穿透树林/地形"不是穿透，是 `Atmosphere.aerial()` 的空气透视按距离把 `skyColor(视线方向)` 混进每个像素——1 km 混 27%、2 km 47%；日落地平线那行是全画面最亮值，于是近黑剪影被染橙。`?ablate=haze`（PostStack 新增）可整段关掉复现。修法方向：源色改走 `edgeFogColor()` 那套（抬 1.7° + 去饱和 40%），别再裸采 LUT。探针 `tools/probe-horizon-veil.mjs`。

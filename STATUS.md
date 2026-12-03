@@ -124,6 +124,13 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P302 — 开火掉帧的真正来源：不是弹道，是后坐力的 FOV 冲击把级联阴影缓存整组作废（user: "开火时帧率会降低是什么原因导致？是弹道吗？"）。** DONE (owner visual review pending).
+- **实测（1280×720，静止 vs 按住扳机，同机位交替 A/B）**：静止 17–18 ms → 开火 24–25 ms，**+6.8 ms（约 −25% fps）**，跨会话稳定复现（`tools/probe-fire-ablate.mjs`）。
+- **弹道与特效都不是主因**：CDP 差分采样里开火与静止的 JS 占用几乎相同（`probe-fire-diff.mjs`），每发只多几百 µs 的 `viewPoint`/散布/网络；把曳光弹 `launch`、尘土 `spawnDust`、火花 `puff`、枪口 `fire` **全部停掉**，增量仍有 **+6.2 ms**。分项直测（`probe-fire-parts.mjs`，各 10 Hz）：枪口火光 +0.3 / 曳光 +0.9 / 尘土 +0.1 / 音频 +0.9 / 开火动画 +1.2 ms。
+- **真正原因**：`kickCamera()` 每发给 `st.fov` 加 1°（`shared/camera.js:131`），随后几帧衰减。`CachedCsmShadowNode.updateBefore()` 里的判据是 `pc.fov !== this.lastFov` → `updateFrustums()` → `invalidate()` → **级联全部重新贴合 + 重渲阴影贴图**。持续开火时 fov 每帧都在变，于是阴影每帧全刷。**冻结 `camera.fov` 后增量 6.8 → 1.5 ms；`?ablate=shadows` 后 1.1 ms；两者同时 1.2 ms**（同一条路径，不叠加）。
+- **修法**：`CsmCached` 的 fov 判据改为 `Math.abs(pc.fov - lastFov) > FOV_JUMP_DEG (1.5°)`。1.5° 高于后坐力冲击（≤1°）、低于任何真实 fov 变化（冲刺 kick / ADS 变焦 / resize / 画质设置），过渡时只多刷一次。**修后开火增量 +2.0 ms**（剩音频 ~1 ms + 动画 ~1 ms），p95 帧 23.8 ms。
+- 探针：`tools/probe-fire-ablate.mjs`（同会话 idle/fire 交替，支持 `NOFOV/NODUST/NOSTREAK/NOSPARK/NOFLASH` 逐项消融）、`tools/probe-fire-parts.mjs`（各部件 10 Hz 直驱的净成本）、`tools/probe-fire-diff.mjs`（空闲/开火差分 CPU profile）。**教训：凡是"每发都改相机参数"的东西，都要检查它会不会让某个 view-dependent 缓存失效；FOV 冲击看起来只是 1°，代价是整套级联阴影。**
+
 **P301 — 视角快速转离再回来时，地上的石头会"消失再出现"（user 报告）。** DONE (owner visual review pending).
 - **根因不是剔除，是 P265 的空组隐藏**：`Forests.readStats()` 每 20 帧异步回读一次组计数器，`count == 0` 就把那组所有 draw 设 `visible = false`；恢复同样要等下一轮回读。实测（`tools/probe-veg-pop.mjs`）一次 120° 转头后，转回的第 0 帧仍有 4 个组是关着的，**要 16 帧（≈273 ms）才回来**——正好是肉眼能看到的一次"消失再出现"。
 - **石头正是被隐藏的主体**：普通机位静止后共有 33 个组被关，其中 **24 个是 boulders/slabs 组（82..145）**，R2 树只有 4 个、impostor 5 个。这套机制本意是省"空 draw"的 CPU 提交，结果省到的几乎全是玩家会盯着看的近景石头。
