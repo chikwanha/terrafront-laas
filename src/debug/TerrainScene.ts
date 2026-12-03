@@ -311,22 +311,48 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
     // daylight/twilight keeps the original curve.
     const capBase = 1.35 + 2.65 * Math.pow(sunSky.skyLevel, 0.4);
     const nightGate = 1 - Math.min(1, sunSky.skyLevel / 0.25);
-    // P297 — twilight EV compensation.
+    const ss = (e0: number, e1: number, x: number) => {
+      const t = Math.min(1, Math.max(0, (x - e0) / (e1 - e0)));
+      return t * t * (3 - 2 * t);
+    };
+    // P297/P304 — twilight EV compensation.
     // The sky LUT is physically correct: between sun +4 deg and -7 deg it
     // really does lose ~10x of its radiance (civil twilight, ~400 lux vs a
     // 100 klux noon). A camera — or an eye — adapts over that range; the
     // historical cap only allowed 4x, so dusk collapsed to "dim overcast" about
     // 15 minutes after the sun crossed the horizon, and AgX desaturated the
-    // survivors. `twi` peaks where the ramp is actually being looked at
-    // (sun -1 deg … -5 deg) and is exactly 0 at noon and in full night, so
-    // neither the daylight look nor the P255 night budget moves.
-    const ss = (e0: number, e1: number, x: number) => {
-      const t = Math.min(1, Math.max(0, (x - e0) / (e1 - e0)));
-      return t * t * (3 - 2 * t);
-    };
-    const twi = ss(0.1, 0.3, sunSky.skyLevel) * (1 - ss(0.55, 0.85, sunSky.skyLevel));
-    post.exposureCap.value =
-      capBase * (1 + 0.8 * twi) * (1 + (sunSky.expCapScale - 1) * nightGate);
+    // survivors.
+    //
+    // P304: the window is keyed on the SUN'S ELEVATION, not on skyLevel.
+    // skyLevel bottoms out at 0.046 once the moon term is the only light left,
+    // but it already reads 0.088 at sun -8 deg — the same neighbourhood — so a
+    // skyLevel gate could not tell "deep dusk" from "night", and the ramp it
+    // produced went RISE then COLLAPSE (cap 4.6 → 6.2 → 2.1 between 18:30 and
+    // 19:00). The frame therefore got brighter, then fell off a cliff in three
+    // minutes: the "not linear" dusk. Keyed on sun elevation the cap rises
+    // monotonically through the whole twilight and only hands over to the P255
+    // night budget below -9 deg.
+    const sunY = sunSky.sunDirWorld.y;
+    // P304 — an EXPLICIT dusk EV band instead of a multiplier on capBase.
+    //
+    // The sky really does lose ~10x between sun +4 deg and -7 deg, and the sky
+    // is what lights the frame once the beam is gone. Multiplying a base curve
+    // that is itself falling by a twilight bump produced a ceiling that rose
+    // and then collapsed (4.6 → 6.9 → 2.1 over 40 minutes), so the ramp had a
+    // plateau and then a cliff. Here the ceiling is held at one value through
+    // the whole band where the sky collapses, then handed to the night budget.
+    //
+    // The band is open ABOVE the horizon too: during daylight `target` is far
+    // below the cap, so a high ceiling costs nothing there, and starting the
+    // rise early means there is no corner where the compensation turns on.
+    const rise = ss(-0.03, 0.10, sunY); // 1 in daylight, 0 below -1.7 deg
+    // Hand-over to the night budget spread over 8 deg (-8 → -15): pulling the
+    // ceiling down at -6 deg, where the sky is still collapsing, stacked two
+    // 4x drops on top of each other (the last three minutes lost 40 % a step).
+    const fall = ss(-0.34, -0.15, sunY); // 0 below -20 deg, 1 above -8.6
+    const duskW = fall * (1 - rise);
+    const nightCap = 1 + (sunSky.expCapScale - 1) * nightGate;
+    post.exposureCap.value = (capBase + (9.5 - capBase) * duskW) * nightCap;
   });
 
   // Authoritative packets correct the predicted clock; they never re-bake.

@@ -65,7 +65,7 @@ for (const h of hours) {
     dbg.dayNight.speed = 0;
     dbg.dayNight.dayOfYear = 207;
     await window.__laas.setTimeOfDay(hours);
-    await window.__laas.settle?.(10);
+    await window.__laas.settle?.(90); // the exposure IIR is mix(prev,target,0.07)/frame: 10 frames read a half-converged value
   }, h);
 
   const m = await page.evaluate(() => {
@@ -75,33 +75,37 @@ for (const h of hours) {
       sunI: +s.sun.intensity.toFixed(5),
       hemi: +(s.hemi?.intensity ?? -1).toFixed(5),
       sky: +s.skyLevel.toFixed(4),
+      cap: +(window.__laasDbg.engine?.post?.exposureCap?.value ?? -1).toFixed(2),
       moon: s.lightIsMoon,
     };
   });
 
   const buf = await page.screenshot({ type: 'png' });
-  const { data, info } = await sharp(buf)
-    .extract({ left: 340, top: 150, width: 600, height: 420 })
-    .raw()
-    .toBuffer({ resolveWithObject: true });
-  let sum = 0, warm = 0;
+  // MEDIAN over the whole frame, not the mean of a centre crop: a rising moon
+  // (or the sun disc itself) is a tiny, very bright patch, and it doubled the
+  // centre mean at 18:50 while the rest of the frame kept getting darker.
+  const { data, info } = await sharp(buf).raw().toBuffer({ resolveWithObject: true });
   const n = info.width * info.height;
+  const lum = new Uint8Array(n);
+  let warm = 0;
   for (let i = 0; i < n; i++) {
     const r = data[i * info.channels];
     const g = data[i * info.channels + 1];
     const b = data[i * info.channels + 2];
-    sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    lum[i] = Math.round(0.2126 * r + 0.7152 * g + 0.0722 * b);
     if (r > b + 18 && r > 40) warm++;
   }
-  rows.push({ h, ...m, L: +(sum / n).toFixed(1), warm: +(warm / n).toFixed(4) });
+  const sorted = Array.from(lum).sort((a, b) => a - b);
+  const p = (q) => sorted[Math.min(n - 1, Math.floor(n * q))];
+  rows.push({ h, ...m, L: p(0.5), L10: p(0.1), warm: +(warm / n).toFixed(4) });
 }
 
-console.log('  hour   el     sunI      hemi     skyLevel  frameL  warm%  key');
+console.log('  hour   el     sunI      hemi     skyLevel  cap  p50  p10  warm%  key');
 for (const r of rows) {
   const key = r.moon ? 'moon' : '';
   console.log(
     `  ${r.h.toFixed(2)}  ${String(r.el).padStart(6)}  ${String(r.sunI).padStart(8)}  ` +
-    `${String(r.hemi).padStart(8)}  ${String(r.sky).padStart(8)}  ${String(r.L).padStart(6)}  ` +
+    `${String(r.hemi).padStart(8)}  ${String(r.sky).padStart(8)}  ${String(r.cap).padStart(5)}  ${String(r.L).padStart(4)} ${String(r.L10).padStart(4)}  ` +
     `${(r.warm * 100).toFixed(1).padStart(5)}  ${key}`,
   );
 }

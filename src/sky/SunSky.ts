@@ -276,6 +276,16 @@ export class SunSky {
     // One directional light, two owners. The handover happens where the two
     // budgets cross — at dusk the sun is already at ~0 there, so the shadow
     // direction jumps while the light carries no energy and nothing flashes.
+    //
+    // P304: the moon must arrive FADING IN, not at full budget. Its ground
+    // irradiance right after sunset is ~2 % of the civil-twilight sky; the only
+    // reason it reads strong here is MOON_E_REL (a night-visibility budget, not
+    // photometry). Handing the shared light straight over lit the ground at a
+    // grazing-sun vs oblique-moon ratio of ~27:1, and the auto-exposure turned
+    // that into a frame that got BRIGHTER as the sun set — the visible "bump"
+    // in the dusk ramp. Ramp over the first 6 deg below the horizon.
+    const mr0 = Math.max(0, Math.min(1, (-dir.y - 0.01) / 0.09));
+    const moonRamp = mr0 * mr0 * (3 - 2 * mr0);
     this.lightIsMoon = moonI > sunI;
     if (this.lightIsMoon) {
       const mm = Math.max(mr, mg, mb) || 1;
@@ -284,7 +294,7 @@ export class SunSky {
       const b = (mb / mm) * MOON_TINT[2];
       const peak = Math.max(r, g, b) || 1;
       this.sun.color.setRGB(r / peak, g / peak, b / peak);
-      this.sun.intensity = moonI;
+      this.sun.intensity = moonI * moonRamp;
       this.sun.position.copy(md).multiplyScalar(SUN_DISTANCE);
     } else {
       this.sun.intensity = sunI;
