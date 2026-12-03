@@ -124,6 +124,14 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P312 — "CPU 占用高、GPU 利用率低" 实测定性：不是 GPU 慢，是主线程提交把 GPU 饿死（user 报告）。** MEASURED, 优化方案待 owner 点头。
+- 环境：本机 Windows + Chrome，adapter = **nvidia / blackwell**，1280×720 dpr 1。**与 STATUS 里 M1 Max 的历史数字不可比**（同一 build 本机 20 fps / M1 70+ fps）。
+- `tools/probe-gpu-util.mjs`（新建，同页采样 CDP `TaskDuration` + `__laas.stats`）：base **22.8 fps / frame 43.8 ms / 主线程 43.62 ms（100% busy）/ upd 2.1 + sub 35.2 ms / 464 draws / 11.8M tris**。GPU 侧 timestamp 只覆盖少数 pass（`render` 0.87 + `compute` 0.49 ms），**不能当整帧 GPU 时间用**——P299 时代就知道这套 query 只插在部分 RT 上。
+- `tools/probe-gpu-bound.mjs`（新建，分辨率消融，最硬的一条证据）：dpr 1.0 → 0.25（**像素少 16 倍**）帧时间 48.4 → 47.9 ms（**−1%**），CPU 47.18 → 47.66 ms。⇒ **GPU 几乎整帧空闲，减像素等于免费；瓶颈 100% 在主线程**。同页把 `backend.trackTimestamp=false`（去掉每帧 query resolve + mapAsync 回读）：43.8 → 43.0 ms，**在噪声内（0 收益, 别拿它当优化）**。
+- `tools/probe-render-profile.mjs`（新建，CDP 100 µs 采样，冻结 truth + 固定机位）：JS 自耗 top = `updateForRender` 96 ms + `_update`/`update` 97 ms + `updateValue` 28 ms（**NodeMaterial 逐对象 uniform 节点刷新链**）、`writeBuffer`(native) 27 ms、`setVertexBuffer` 21 ms、`setBindGroup` 8 ms、`_projectObject` 35 ms、`updateMatrixWorld`+`multiplyMatrices` 56 ms、GC 12 ms（5 s 采样窗口）。⇒ 与 P284 同一结论，但本机每 draw 约 **70–90 µs**（M1 是 21 µs），逐 draw 状态占比更高。
+- **结论（回给用户的那句话）**：GPU 利用率是症状不是指标；要它上去只能砍主线程提交。**给 GPU 加活（提分辨率/加后处理）只会更慢**，而 spec 禁止降质量换帧率的反向操作。
+- 排序后的方案（收益/风险见 chat）：① P284 step 1 材质合并（250→~20，M1 实测主线程 −18%）；② 阴影 caster 批次（612/863 个 draw，本机估 ~1/2 提交时间）；③ 后处理 pass 合并（per-pass encoder 开销）；④ 只有前三项不够才考虑 OffscreenCanvas + worker 解耦。**execution order 待 owner 拍板，别擅自动 P284。**
+
 **P311 — 画幅锁定 16:9（user: "游戏画幅比例锁定16:9"）。** DONE.
 - 新增 `src/core/frame.ts`：`FRAME_ASPECT=16/9` + `frameBox()` 返回窗口内最大的居中 16:9 盒（整数 px，宽取整后由宽推高，避免半像素模糊）。**所有需要和画面保持一致的数字都从这里取**。
 - `Engine`：相机 aspect 用 `FRAME_ASPECT`；`renderer.setSize(box)` 而不是窗口；resize/orientationchange 走同一个 `applyFrame()`，并挂到 `engine.applyFrame`。
@@ -1098,6 +1106,7 @@ cov 0.62), contact shadows (?ablate=contact to A/B), black facets root-caused to
 
 ## Next actions (always keep current)
 
+- **P312 — perf plan awaiting go/no-go (2026-12-04).** Frame is CPU-submit bound (measured: 16× fewer pixels = −1 % frame), so "raise GPU utilisation" = cut main-thread draw submission. Order: ① P284 step 1 material consolidation; ② shadow-caster batch (612 of 863 draws); ③ post-pass consolidation; ④ OffscreenCanvas worker only if ①–③ fall short. Re-baseline on an idle machine before promising numbers — this box reads 20–24 fps where M1 reads 70+.
 - **P284 — awaiting a go/no-go on atlas step 1 (2026-12-03).** Measured prize: killing material count takes 18 % off the main thread (25.32 → 20.87 ms, materials 250 → 4). Step 1 = move `groupBase` + fade distances out of the material uniform into vertex data, so materials collapse to ~20; price 1–2 days, risk = a second vertex attribute in every `VegLibrary.make()` + per-species LOD-fade cross-check. Steps 2 (texture atlas) and 3 (geometry mega-buffer) are measured as not worth it. Do NOT start without the owner's word, and re-baseline with the browser closed (13 tabs of Chrome moved the reading 39 vs 71 fps).
 - **P267 follow-up (2026-12-02)**: visual re-review of the halved relief at the reference bookmarks / golden-hour alpine frame — snow line, treeline and gorge walls now sit at compressed elevations; mechanical threshold scaling preserves ratios but not a pixel match. If the user wants a different datum (e.g. 0 instead of LAKE_LEVEL=142), change `RELIEF_SCALE`/`reliefAltitude()` in `WorldConst.ts` and rebake both bins.
 - **USER DETOUR COMPLETE (2026-06-14, commit e790e07): WALK MODE +
