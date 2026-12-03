@@ -124,6 +124,12 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P286 — 取消接近边缘的浓雾，仅保留雾色卡滤镜（user: "取消玩家接近边缘时的浓雾效果，仅保留雾色卡滤镜"）。** DONE (owner visual review pending).
+- 改动：删掉 `PostStack.ts` aerial 节点里随半径渐变的浓雾合成（光程雾 `1−exp(−distKm·edge·420)` + 天空 `edge²·0.985`）——玩家从腹地走向边界时不再逐渐起雾、 scenery 不再被雾吞。清掉死常量 `EDGE_FOG_K` 与只写不读的 `atmosphere.edgeFog`。
+- 保留：`gradedWithEdge`（链路末端 `outputNode` 的 `mix(graded, edgeFogColor(dir), uEdgeSolid)`）——`uEdgeSolid = smoothstep(0.7,1.0,edge)` 仍由 body 半径驱动，贴到夹紧半径时画面仍是纯雾色。QA `__edgeFogForce` / `__edgeFogValue` 不变。
+- 验证：typecheck + build 通过；`SKIP_WALK=1 NOON=1 node tools/probe-boundary-walk.mjs` 五档 0/0.35/0.6/0.85/1.0 全拍、零 console 错误。截图 `.shots/boundary-<stamp>-ramp-06.png`（应清晰）与 `ramp-1.png`（应仍纯雾色）交 owner 目视。
+- 备注：边界仍是圆盘夹紧 + 玩家到 r≈460 停住（几何约束没动），只是视觉上不再用浓雾提示。
+
 **P285 — 角色踏水涟漪（user: "角色走进水要有踏水效果，效果要真实"）。** DONE (functional; owner visual review pending).
 - 案例调研：three.js 官方 `webgpu_compute_water.html`（Evan Wallace 波动方程 → jeantimex MIT 移植）是算法源头；`prag-matt-ic/magic-floor-player-movement-three-webgpu` 是"脚步驱动涟漪"的现成范例（viscosity 0.93 / impact 0.24）；本地兄弟项目 `terrafront/src/client/waterSim.ts` 已移植到 three/WebGPU+TSL，但**默认关 + 定时在前方 14 m 丢滴**，不是脚步触发。结论：算法直接搬，触发器换成 LAAS 真实步态。
 - 实现：新 `src/render/FootRipple.ts` —— 64 m 局部高度场跟随玩家，256² StorageTexture 双缓冲 ping-pong，`renderer.compute` 每帧 2 步（零额外 draw call），波速 0.5 / 阻尼 0.992 / 边缘软吸收。通道 r=高度 g=速度，脚落注入负脉冲。空闲 wake=0 时 `tick()` 直接返回，不占 GPU。

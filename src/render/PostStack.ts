@@ -77,13 +77,6 @@ const EDGE_FOG_BAND = 150;
  */
 const EDGE_FOG_FULL_INSET = 25;
 /**
- * Extinction per km at full strength. viewDist(km) · 420 → 5 m away is 88 %
- * covered, 10 m is 98.5 %, 20 m is 99.98 %. At half strength (edge ≈ 0.5, ~50 m
- * before the wall) the 20 m view is still 15 % clear, so the approach visibly
- * thickens instead of snapping to white.
- */
-const EDGE_FOG_K = 420;
-/**
  * P278b: optical depth alone can never be a true white-out — the chase camera
  * sits ~4 m behind the character, and even at edge = 1 that reads 81 %, so the
  * player still sees their own body inside the mist. The last stretch of the
@@ -183,9 +176,10 @@ export class PostStack {
       uCamWorld.value.copy(camera.matrixWorld);
       uProj.value.copy(camera.projectionMatrix);
       uView.value.copy(camera.matrixWorldInverse);
-      // P268 boundary mist: driven by the FINAL body distance from the world
-      // axis (movers run before render, so the camera-space copies above are the
-      // ones this frame will use). Body, not camera — see `focusRadius`.
+      // P286: the in-scene boundary mist is OFF (owner request). This ramp now
+      // drives ONLY the opaque fog-colour card at the very end of the chain —
+      // no gradual veil over terrain/clouds/sky while approaching the edge.
+      // Still body radius, not camera — see `focusRadius`.
       const camR = this.focusRadius > 0
         ? this.focusRadius
         : Math.hypot(camera.position.x, camera.position.z);
@@ -432,29 +426,12 @@ export class PostStack {
         // context probe: R/G = screenUV gradients, B = raw depth ×100
         scenePart.assign(vec3(screenUV.x, screenUV.y, clamp(d.mul(100), 0, 1)));
       }
-      // --- P268 boundary mist (last, so it eats clouds and sky alike) --------
-      // Terrain/AO/clouds are already composited: dense fog belongs in front of
-      // all of them. Coverage on geometry integrates optical depth along the
-      // ray; the sky has no depth to integrate, so it takes the strength
-      // directly (a sky pixel's "distance" is the far plane — using it would
-      // white the whole dome the instant the band is entered).
-      if (cloudview === null || cloudview === '') {
-        const edge = atmosphere.edgeFog;
-        const optical = float(1).sub(
-          exp(distKm.mul(edge).mul(float(EDGE_FOG_K)).negate()),
-        );
-        // A sky pixel's "distance" is the far plane; integrating it would white
-        // the whole dome the instant the band is entered, so the dome takes the
-        // strength directly.
-        const sky = edge.mul(edge).mul(float(0.985));
-        scenePart.assign(
-          mix(
-            scenePart,
-            atmosphere.edgeFogColor(dirW),
-            clamp(isSky.select(sky, optical), 0, 1),
-          ),
-        );
-      }
+      // P286 (owner): the gradual boundary mist is OFF — the approach to the
+      // play-disc edge no longer thickens into fog. Only the opaque fog-colour
+      // card at the very end of the chain remains (see gradedWithEdge below),
+      // which still paints solid fog colour once the player is fully at rest
+      // against the boundary. Kept as a no-op block so the cloudview debug
+      // branches above keep their original shape.
       return scenePart;
     })();
 
