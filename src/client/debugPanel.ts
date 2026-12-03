@@ -340,7 +340,13 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
       get: () => p.grade.shadowAmt, set: (v) => { p.grade.shadowAmt = v; p.refreshGrade(); } });
     add({ key: 'grade.highlightAmt', label: '高光染色', min: 0, max: 1, step: 0.01, persist: false,
       get: () => p.grade.highlightAmt, set: (v) => { p.grade.highlightAmt = v; p.refreshGrade(); } });
-    add({ key: 'post.grain', label: '胶片噪点', min: 0, max: 0.06, step: 0.001, persist: false,
+    // P310: this one PERSISTS even though its neighbours do not. `grade.*` is
+    // overwritten every frame by `gradeParamsAt(tod)` (unless the lock is on),
+    // so saving it would only persist a value the clock immediately discards.
+    // Grain amplitude is multiplied in after that curve and nothing else writes
+    // it, so "how grainy do I want this" is a real, durable preference — it was
+    // session-only by grouping accident, and every restart reset it to 0.012.
+    add({ key: 'post.grain', label: '胶片噪点', min: 0, max: 0.06, step: 0.001,
       get: () => p.grainAmount, set: (v) => { p.grainAmount = v; p.refreshGrade(); } });
   }
   add({ key: 'wind.strength', label: '风 强度', min: 0, max: 2, step: 0.01, persist: false,
@@ -415,6 +421,8 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
       <label class="hint">改动 1 s 后自动保存到 debug-settings.json</label></div>
     <div class="grp"><h3>自动曝光</h3>${bindings.filter((b) => b.key.startsWith('exp.')).map(rowHtml).join('')}
       <label class="hint">key 越大越亮；黄昏负补偿越大越暗</label></div>
+    <div class="grp"><h3>画面</h3>${bindings.filter((b) => b.key.startsWith('post.')).map(rowHtml).join('')}
+      <label class="hint">0 = 干净；改动 1 s 后自动保存</label></div>
     <div class="grp"><h3>地形</h3>${bindings.filter((b) => b.key.startsWith('terrain.')).map(rowHtml).join('')}</div>
     <div class="grp"><h3>LAAS 渲染 / 音频（仅本次会话）</h3>${bindings.filter((b) => b.persist === false).map(rowHtml).join('')}
       <label><input type="checkbox" id="qa-grade-lock"> 锁定调色（不被时钟覆盖）</label></div>

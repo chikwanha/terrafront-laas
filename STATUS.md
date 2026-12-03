@@ -124,6 +124,11 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P310 — 胶片噪点滑块不持久化（user: "每次重开游戏都是那个默认值"）。** DONE.
+- 根因：`post.grain` 注册时带了 `persist: false`（和 `grade.*` 一起被归到"仅本次会话"组）。而它其实**不**该是会话级：`grade.*` 每帧被 `gradeParamsAt(tod)` 覆盖（除非锁定调色），所以存了也没用；噪点是乘在调色**之后**的独立项，没有任何东西写它。
+- 修：去掉 `persist: false` → 进 autosave 的 `collect()` 与开机 restore；新增「画面」分组承载 `post.*`（原来它会被"仅本次会话"以外的所有分组过滤掉，改完不建组就会直接消失）。
+- 验证 `tools/probe-grain-persist.mjs`：拖真 slider → 快照 0.012→0.03 → **reload 后 grainAmount 与滑块都是 0.03**（PASS），跑完把 `post.grain` 从快照删掉、JS 值还原。
+
 **P309 — 白天→夜晚"环境光跳变了几下"（user）。** DONE (owner visual review pending).
 - **主因：PMREM 环境立方体每 6 s 才重烘一次，硬切。** 它只渲染天空（64 px，无场景），成本很低，却被 `IBL_BAKE_PERIOD=6` / `IBL_BAKE_DEG=4°` 门控。默认时钟 6 游戏分/秒 → 黄昏只持续约 20 真实秒，于是**整段黄昏只发生 3~5 次换图**，每次一步。同机位实测（speed 6）：6 s 版 `L 8 → 5`（**单步 −37 %**，正是第 5 次重烘那一帧），0.1 s 版同段每步 ≤ −18 %、尖峰 0 个、13 s 内重烘 109 次。改成 0.1 s / 0.05° 后帧率不变（30 fps，软件后端）。
 - **次因①：曝光补偿是"窗口"，有两个折点。** `ss(0.10,-0.02)·(1-ss(-0.14,-0.26))` 在 −1° 结束下降 —— 正好是天空掉得最快的地方，两者叠加把斜率翻倍（实测 dL/dh −318/h，而一小时前是 −74/h）；−15° 之后又**回升**到 nominal，此时环境光已冻住 → 画面反而变亮（+16/h）。改成 **+5.7° → −20° 单段单调**（乘法器上的直线 = log 空间直线，同 P306 教训），全程速率恒定、永不反向。
