@@ -66,10 +66,19 @@ const SKY_BAKE_DEG = 0.15;
  * skip.
  */
 const SKY_BAKE_DEG_FLOOR = 0.002;
-/** minimum seconds between environment (IBL) re-bakes */
-const IBL_BAKE_PERIOD = 6;
+/**
+ * Minimum seconds between environment (IBL) re-bakes.
+ *
+ * P309: was 6 s / 4 deg. The cube is only 64 px and only renders the sky
+ * background (no scene), so a bake is cheap — while the 6 s gate meant that
+ * through the whole dusk the ambient cube was replaced in ~4 discrete swaps,
+ * each one a visible step ("the ambient jumps a few times"). At 0.1 s the
+ * swap interval is 0.14 deg of sun motion, i.e. below perception, and the
+ * cost is a 6x64x64 sky render plus the PMREM chain per 100 ms.
+ */
+const IBL_BAKE_PERIOD = 0.1;
 /** minimum sun motion (deg) before the env cube is re-baked */
-const IBL_BAKE_DEG = 4;
+const IBL_BAKE_DEG = 0.05;
 
 const _dir = new Vector3();
 
@@ -141,6 +150,9 @@ export class SunSky {
   private iblCam: CubeCamera;
   private renderer: Renderer | null = null;
   private iblDirty = true;
+  /** diagnostic counters (probe-transition-steps): how often each bake ran */
+  iblBakes = 0;
+  skyBakes = 0;
   private hemi!: HemisphereLight;
   /** ambient floor scale: dropped to ~0.15 when probe GI is active */
   private ambientScale = 1;
@@ -332,7 +344,17 @@ export class SunSky {
     // bright as moonlit ones. Real night-sky irradiance is orders below
     // moonlight; 0.008 keeps shadow sides readable but clearly darker than the
     // lit faces.
-    const day = above * lum;
+    // P309: the ambient's daylight term gets a WIDER gate than the beam does.
+    // `above` is the beam's horizon crossing (+-1.7 deg) and it is right for
+    // `sunI` — sunlight really does switch off at the limb. Reusing it for the
+    // hemisphere put the whole ambient day term through those same 3.4 deg, on
+    // top of an IBL that is already falling at its steepest: the measured
+    // steady-state curve had a one-step d2 of -0.33 and then +0.21 (the "jump")
+    // right at sun -1.5 deg. Sky irradiance does not cut off at the limb — it
+    // keeps coming from the lit half of the dome down to -5 or -6 deg — so the
+    // ambient term gets its own +-5.7 deg gate.
+    const aboveSky = Math.max(0, Math.min(1, (dir.y + 0.10) / 0.20));
+    const day = aboveSky * lum;
     const moonSky = this.moonIllum * mAbove;
     const night = 1 - Math.min(1, day * 2.2);
 
@@ -383,6 +405,7 @@ export class SunSky {
       if (this.forceBake === 2) {
         this.lastSkyDir.copy(this.sunDirWorld);
         this.skyClock = 0;
+        this.skyBakes++;
         void this.atmosphere.bakeSkyView();
       } else {
         this.lastIblDir.copy(this.sunDirWorld);
@@ -402,6 +425,7 @@ export class SunSky {
 
     if (this.skyClock >= SKY_BAKE_PERIOD && skyMoved >= this.skyBakeDeg()) {
       this.skyClock = 0;
+      this.skyBakes++;
       this.lastSkyDir.copy(this.sunDirWorld);
       void this.atmosphere.bakeSkyView();
     } else if (this.iblClock >= IBL_BAKE_PERIOD && iblMoved >= IBL_BAKE_DEG) {
@@ -432,6 +456,7 @@ export class SunSky {
   async refreshIBL(): Promise<void> {
     if (!this.renderer || !this.iblDirty) return;
     this.iblDirty = false;
+    this.iblBakes++;
     this.iblCam.update(this.renderer as unknown as Parameters<CubeCamera['update']>[0], this.iblScene);
     // WebGPU environment pipeline PMREMs cube textures internally
     this.engine.scene.environment = this.iblCube.texture;

@@ -124,6 +124,13 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P309 — 白天→夜晚"环境光跳变了几下"（user）。** DONE (owner visual review pending).
+- **主因：PMREM 环境立方体每 6 s 才重烘一次，硬切。** 它只渲染天空（64 px，无场景），成本很低，却被 `IBL_BAKE_PERIOD=6` / `IBL_BAKE_DEG=4°` 门控。默认时钟 6 游戏分/秒 → 黄昏只持续约 20 真实秒，于是**整段黄昏只发生 3~5 次换图**，每次一步。同机位实测（speed 6）：6 s 版 `L 8 → 5`（**单步 −37 %**，正是第 5 次重烘那一帧），0.1 s 版同段每步 ≤ −18 %、尖峰 0 个、13 s 内重烘 109 次。改成 0.1 s / 0.05° 后帧率不变（30 fps，软件后端）。
+- **次因①：曝光补偿是"窗口"，有两个折点。** `ss(0.10,-0.02)·(1-ss(-0.14,-0.26))` 在 −1° 结束下降 —— 正好是天空掉得最快的地方，两者叠加把斜率翻倍（实测 dL/dh −318/h，而一小时前是 −74/h）；−15° 之后又**回升**到 nominal，此时环境光已冻住 → 画面反而变亮（+16/h）。改成 **+5.7° → −20° 单段单调**（乘法器上的直线 = log 空间直线，同 P306 教训），全程速率恒定、永不反向。
+- **次因②：半球光的"白天项"被 3.4° 窄窗门控。** `day = above·lum` 复用了太阳直射的 `above`（±1.7°），把整个环境光白天项塞进这 3.4°。天空辐照不会在地平线截止，现在单独给 ±5.7° 的窗（`aboveSky`）；直射光 `sunI` 仍用原来的窄窗（物理正确）。
+- 探针：`tools/probe-transition-steps.mjs`（时间推进 + 逐采样 p50/hemi/gi/sun/IBL 计数，二阶残差找尖峰）、`tools/probe-tod-curve.mjs`（**每步跳时间并 settle**，测稳态亮度曲线，排除 IIR 滞后；`NOENV=1` 关 IBL、`ABLATE=` 关子系统）。
+- **测量教训**：p50 在暗部（<10/255）不可靠，±50 % 波动出现过两次（同点重复性测试 ±2 才可信）；判断"台阶"要用 L90（天空）或稳态曲线，别用近黑中位数。
+
 **P308 — 自动曝光参数进 F1 面板（user: "这个自动曝光相关参数能放到调试面板里自定义吗"）。** DONE.
 - **10 个 `exp.*` 滑块**，全部实时生效、写入 debug-settings.json：`key`（测光基准）、`duskComp`（黄昏负补偿）、`comp`（全局曝光补偿）、`duskCap`（暮光上限）、`dayCap`（白天上限基数）、`skyGain`（天光上限增益）、`capScale`（上限总倍率）、`min`（最低增益）、`softK`（软上限带宽）、`adapt`（适应速度/帧）。面板 stat 区新增 `exposure key · cap · comp` 实时读数。
 - **P307 的补偿位置错了，已改**：原来缩 `key`，但 `raw = key/avgLum` 在黄昏早就顶在 ceiling 上，缩 key 不改变 `target`（实测 key 0.10→0.03 只让 p50 19→18）；改成乘 **测得的增益**（`PostStack.exposureComp`，位于 min/cap 之后），全亮度段都有效（duskComp 0.4→0 让 p50 46→66）。

@@ -437,7 +437,19 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
     // the scene is dark enough that it sits above it, so the P307 slider went
     // dead on exactly the minutes it existed for (verified: key 0.10 → 0.03
     // moved the frame median 19 → 18, i.e. nothing).
-    const keyComp = ss(0.10, -0.02, sunY) * (1 - ss(-0.14, -0.26, sunY));
+    //
+    // P309: ONE monotonic ramp, +5.7 deg down to -20 deg, no return leg.
+    // The P307/P308 shape was a window (`ss(0.10,-0.02) * (1-ss(-0.14,-0.26))`)
+    // and a window has two kinks: the compensation finished falling at -1 deg
+    // — exactly where the sky is falling fastest, so the two added up into a
+    // 2x steeper drop (measured dL/dh -318/h against -74/h an hour earlier) —
+    // and then it climbed BACK to nominal after -15 deg while the ambient was
+    // already flat, so the frame brightened by +16/h in the dark. Perceived as
+    // "the ambient jumps a few times".
+    // A single linear ramp in the multiplier (i.e. a straight line in log
+    // space, same lesson as P306) spreads the 0.4 over the whole 26 deg at a
+    // constant rate and never reverses, so it cannot add a corner to the curve.
+    const keyComp = Math.min(1, Math.max(0, (0.10 - sunY) / (0.10 + 0.34)));
     post.exposureKey.value = exposureTuning.key;
     post.exposureComp.value =
       exposureTuning.comp * (1 - exposureTuning.duskComp * keyComp);
