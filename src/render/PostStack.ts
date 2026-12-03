@@ -106,6 +106,12 @@ export class PostStack {
    */
   readonly exposureCap = runiform(4.0);
   /**
+   * Metering key: the mid-grey the frame is normalised to (0.1 sRGB-ish).
+   * Driven by the scene clock so dusk can be given a negative exposure
+   * compensation — see the driver in TerrainScene (P307).
+   */
+  readonly exposureKey = runiform(0.1);
+  /**
    * Horizontal radius of the BODY, not the camera. The chase camera sits up to
    * ~5 m behind the shoulder anchor, so keying the boundary mist off
    * `camera.position` makes the same full-strength spot read 0.86 when looking
@@ -666,7 +672,7 @@ export class PostStack {
       // is identical to the hard clamp outside the band, so the daylight and
       // night calibrations are untouched, and continuous in value AND slope
       // where the two meet.
-      const raw = float(0.1).div(avgLum);
+      const raw = (this.exposureKey as unknown as NF).div(avgLum);
       const cap = this.exposureCap as unknown as NF;
       const k = cap.mul(0.35);
       const h = clamp(float(0.5).add(cap.sub(raw).mul(0.5).div(k)), 0, 1);

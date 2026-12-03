@@ -50,6 +50,12 @@ const AMBIENT_FADE_BOTTOM = -0.18;
 /** the span the fade is distributed over */
 const AMBIENT_FADE_SPAN = AMBIENT_FADE_TOP - AMBIENT_FADE_BOTTOM;
 
+/**
+ * How far the metering key drops at dusk, as a fraction of the daylight key
+ * (0.1 → 0.1·(1−0.4) = 0.06 ≈ −0.74 EV). See the driver in the update loop.
+ */
+const DUSK_KEY_DROP = 0.4;
+
 export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
   const { engine, params, seed } = ctx;
 
@@ -385,6 +391,23 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
     const duskW = fall * (1 - rise);
     const nightCap = 1 + (sunSky.expCapScale - 1) * nightGate;
     post.exposureCap.value = (capBase + (9.5 - capBase) * duskW) * nightCap;
+
+    // P307 — dusk EXPOSURE COMPENSATION (the meter, not the ceiling).
+    //
+    // Raising the ceiling in P304 fixed the collapse, but it also let the meter
+    // normalise dusk back to mid-grey: the frame got BRIGHTER for ten minutes
+    // after the sun left while every physical quantity fell. That is content
+    // metering doing exactly what it is told — and it is why the ground ramp
+    // still reads "too bright / not linear" even though the light field itself
+    // is now a straight line in log space.
+    //
+    // A camera does not shoot dusk at its noon calibration; it sits ~1 EV under,
+    // because the point of the shot is that it is dusk. Same here: the key is
+    // pulled down through the twilight band and returned to nominal before the
+    // moon takes over (below -15 deg `target` is pinned to the night ceiling, so
+    // moving the key there changes nothing and P255 stays put).
+    const keyComp = ss(0.10, -0.02, sunY) * (1 - ss(-0.14, -0.26, sunY));
+    post.exposureKey.value = 0.1 * (1 - DUSK_KEY_DROP * keyComp);
   });
 
   // Authoritative packets correct the predicted clock; they never re-bake.

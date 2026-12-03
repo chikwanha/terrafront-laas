@@ -77,6 +77,8 @@ const readDrivers = () =>
       hemi: +(d.sunSky?.hemi?.intensity ?? -1),
       gi: +(d.gi?.lightScale?.value ?? -1),
       skyL: +(d.sunSky?.skyLevel ?? -1),
+      key: +(eng?.post?.exposureKey?.value ?? -1),
+      cap: +(eng?.post?.exposureCap?.value ?? -1),
     };
   });
 
@@ -104,11 +106,11 @@ while (Date.now() - t0 < DUR_MS) {
 }
 
 console.log(`sun el ${info.el}  az ${info.az}  speed ${SPEED} game-min/s`);
-console.log('    t  skyL  gndL   skyWarm  gndWarm   gi');
+console.log('    t  skyL  gndL   skyWarm  gndWarm   gi    key   cap');
 for (const r of rows) {
   console.log(
     `${String(r.t).padStart(5)} ${String(r.L).padStart(4)} ${String(r.Lg).padStart(5)}   ` +
-      `${r.wS.toFixed(1).padStart(7)} ${r.wG.toFixed(1).padStart(7)}   ${r.gi.toFixed(3)}`,
+      `${r.wS.toFixed(1).padStart(7)} ${r.wG.toFixed(1).padStart(7)}   ${r.gi.toFixed(3)}  ${r.key.toFixed(3)} ${r.cap.toFixed(2).padStart(5)}`,
   );
 }
 await ctx.close();
