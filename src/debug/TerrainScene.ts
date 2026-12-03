@@ -34,6 +34,22 @@ import { applyServerTime, dayNight } from '../sky/dayNight';
 import { SunSky } from '../sky/SunSky';
 import type { WorldContext } from './Scenes';
 
+/**
+ * Night end of the probe-GI gate: `AMBIENT_MOONLESS + AMBIENT_MOON_GAIN·moonSky`.
+ * Those two constants reproduce the old `0.04 + 0.96·skyLevel` exactly where
+ * `skyLevel` bottoms out (`0.045·skyLevel + 0.008·moonSky`), so the P255 night
+ * budget — moonless very dark, full moon ~2x — is unchanged. Only the PATH
+ * between noon and night became a constant rate (see the driver below).
+ */
+const AMBIENT_MOONLESS = 0.04;
+const AMBIENT_MOON_GAIN = 0.048;
+/** gate = 1 at this sun height (rad, as sin) — same top as the old smoothstep */
+const AMBIENT_FADE_TOP = 0.10;
+/** gate = the night floor at this sun height — civil twilight ends (−10.3°) */
+const AMBIENT_FADE_BOTTOM = -0.18;
+/** the span the fade is distributed over */
+const AMBIENT_FADE_SPAN = AMBIENT_FADE_TOP - AMBIENT_FADE_BOTTOM;
+
 export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
   const { engine, params, seed } = ctx;
 
@@ -239,7 +255,22 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
     clouds.setMoon(sunSky.moonDirWorld, sunSky.moonIllum);
     // the probe field is a slow IIR; gate what the materials SAMPLE so a night
     // does not keep sampling a daylight bounce (see ProbeGI.lightScale)
-    gi.lightScale.value = (0.04 + 0.96 * sunSky.skyLevel) * sunSky.giScale;
+    //
+    // P306: shape this gate in LOG space. The old one was
+    // `0.04 + 0.96·smoothstep(-0.18, 0.10, sunY)` — an S curve with a flat top,
+    // a flat bottom and its steepest point at sun −2°. A smoothstep in linear
+    // brightness is NOT a constant perceived rate: the ground held its daylight
+    // bounce, then dumped a third of it in two degrees, then stopped moving
+    // entirely below −10° while the dome kept darkening — "地形环境光过渡不自然".
+    // A straight line in log space is the constant-rate fall-off: 1 → the night
+    // floor, spread evenly over the 10.3° of civil twilight. Same two end
+    // points, so the noon look and the night budget (P255) are untouched.
+    const fade = Math.min(
+      1,
+      Math.max(0, (AMBIENT_FADE_TOP - sunSky.sunDirWorld.y) / AMBIENT_FADE_SPAN),
+    );
+    const nightFloor = AMBIENT_MOONLESS + AMBIENT_MOON_GAIN * sunSky.moonSky;
+    gi.lightScale.value = Math.pow(nightFloor, fade) * sunSky.giScale;
     clouds.tick(engine.renderer, wt - lastWt);
     lastWt = wt;
     cloudSunClock += dt;
@@ -263,6 +294,7 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
     terrainSpec,
     canopyShell: canopyShellRef,
     terrainFarShell: terrainFarShellRef,
+    gi,
   };
 
   // GPU particles: snow/pollen/leaves riding the wind (?ablate=particles)

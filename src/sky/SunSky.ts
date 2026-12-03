@@ -126,6 +126,10 @@ export class SunSky {
    * grey) and the baked GI field's gain.
    */
   skyLevel = 1;
+  /** moonlit-sky share of `skyLevel` (0 moonless … ~1 full moon overhead).
+   *  Published for the ambient gates: the night end of a fade must track the
+   *  moon, not a constant (P306). */
+  moonSky = 0;
   azimuthDeg = manualSun.azimuthDeg;
   elevationDeg = manualSun.elevationDeg;
   /** true = Spencer solar path; false = the old hand-tuned sin window. */
@@ -336,6 +340,7 @@ export class SunSky {
       const t = Math.min(1, Math.max(0, (x - e0) / (e1 - e0)));
       return t * t * (3 - 2 * t);
     };
+    this.moonSky = moonSky;
     this.skyLevel = Math.min(1, ss(-0.18, 0.1, dir.y) + moonSky * 0.05);
 
     const nightAmb =

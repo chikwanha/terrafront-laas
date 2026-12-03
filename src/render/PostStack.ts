@@ -657,7 +657,20 @@ export class PostStack {
       // dark frame (scene1 value structure: dark frame → lit mid → bright
       // bg) — at ×7 the meter dragged it to pastel mid-gray and noon
       // interiors read overcast.
-      const target = clamp(float(0.1).div(avgLum), 0.18, this.exposureCap as unknown as NF);
+      // P306: SOFT ceiling. The hard `min(raw, cap)` prints a kink the moment
+      // the metered target crosses the cap, and at dusk the two sit within a
+      // stop of each other for minutes: the meter chases the darkening frame up
+      // to the ceiling, tips over it, is cut back, tips over again — the frame
+      // pulses (measured: ground p50 42 → 60 → 28 while the probe-GI field and
+      // the dome both fell monotonically). Polynomial smooth-min (k = 0.35·cap)
+      // is identical to the hard clamp outside the band, so the daylight and
+      // night calibrations are untouched, and continuous in value AND slope
+      // where the two meet.
+      const raw = float(0.1).div(avgLum);
+      const cap = this.exposureCap as unknown as NF;
+      const k = cap.mul(0.35);
+      const h = clamp(float(0.5).add(cap.sub(raw).mul(0.5).div(k)), 0, 1);
+      const target = clamp(mix(cap, raw, h).sub(k.mul(h).mul(float(1).sub(h))), 0.18, cap);
       const prev = this.exposureBuf.element(0);
       this.exposureBuf.element(0).assign(mix(prev, target, 0.07));
     })().compute(1);
