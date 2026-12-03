@@ -124,6 +124,14 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P303 — 地平线的橙色光"穿过"山脊：两层都没做地形遮挡（user: "地平线这个光还是没被正确遮挡？"）。** DONE (owner visual review pending).
+- **先分清是哪一层**（同机位 18.25 h、太阳 el 0.54°、`tools/probe-horizon-veil.mjs`）：`?ablate=froxels` 让中景树林之间的整片橙雾消失，`?ablate=haze` 只让树线上方那层残留暖雾消失。→ **froxel 是近中景的主因，aerial 是远景/树线那层**。P300b 当时只看了 `ablate=haze`，把结论定成"全是 aerial"，不完整。
+- **froxel**：遮阳是在每个 froxel 沿太阳方向打 **5 个**地形探针，最远只到 **420 m**。太阳 0.5° 时射线每 100 m 才爬 0.9 m，挡光的山脊在 1–2 km 外 → 完全测不到，雾照样被点亮。现在尾段加 **900 / 1500 m** 两个探针（`If(sunDir.y < 0.25)` 包住，白天一条分支都不走；出图界外按"开阔海面"处理，不当遮挡物）。同机位实测：树林之间的橙雾整片消失，只剩贴近树线的一层薄暖色。
+- **aerial**：`Atmosphere.aerial()` 的 in-scatter 是 `skyColor(viewDir) × (1−T)`，而 sky-view LUT 里**没有地形**，视线朝下时它返回的是 180 km 掠射列（LUT 里最亮的一列，低太阳的 Mie 峰）→ 远景地面被涂上"被太阳照亮的天空"的亮度，山脊自然挡不住。两处改：① 采样方向抬到地平线以上（`max(viewDir.y, 0.02)`，与 `edgeFogColor` 同一招）；② 新增 `setTerrainOccluder(hf)`，按像素世界位置沿太阳方向打 160/400/800/1500 m 四个探针，阴影侧降到 **0.45**（对齐 froxel 的环境光地板，不砸黑洞）；太阳高于 13° 时整个 march 用 uniform 分支跳过。`?ablate=hazeocc` 只关这层遮挡，便于单独量化。
+- **成本**：froxel 百天只多走 2 次高度采样；aerial 的 march 只在低太阳角存在（1080p ≈ 4 次 storage load/像素）。本机无可用 GPU（`cpu.submit 34 ms`、WebGPU 走软件后端），**GPU 端成本未实测**，需要在真机上核。
+- **踩坑**：用 CPU 高度场手算 `y = h + 1.7` 摆机位会**埋进位移后的网格**（整屏糊成雾），必须 `terrafront.teleport(x,z)` 让游戏自己贴地，再只改 yaw/pitch。
+- 探针：`tools/probe-ridge-occlusion.mjs`（扫 CPU 高度场找"山脊刚好挡住太阳 1–5°"的机位再截图，支持与其他探针相同的 `ABLATE`）。
+
 **P302 — 开火掉帧的真正来源：不是弹道，是后坐力的 FOV 冲击把级联阴影缓存整组作废（user: "开火时帧率会降低是什么原因导致？是弹道吗？"）。** DONE (owner visual review pending).
 - **实测（1280×720，静止 vs 按住扳机，同机位交替 A/B）**：静止 17–18 ms → 开火 24–25 ms，**+6.8 ms（约 −25% fps）**，跨会话稳定复现（`tools/probe-fire-ablate.mjs`）。
 - **弹道与特效都不是主因**：CDP 差分采样里开火与静止的 JS 占用几乎相同（`probe-fire-diff.mjs`），每发只多几百 µs 的 `viewPoint`/散布/网络；把曳光弹 `launch`、尘土 `spawnDust`、火花 `puff`、枪口 `fire` **全部停掉**，增量仍有 **+6.2 ms**。分项直测（`probe-fire-parts.mjs`，各 10 Hz）：枪口火光 +0.3 / 曳光 +0.9 / 尘土 +0.1 / 音频 +0.9 / 开火动画 +1.2 ms。

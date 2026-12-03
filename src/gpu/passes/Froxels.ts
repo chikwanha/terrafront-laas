@@ -7,7 +7,7 @@
  *   SCATTER (per froxel): fog density = ground-hugging layer + altitude
  *   layer, boosted by hydrology moisture, broken up by wind-advected fbm,
  *   thicker at low sun. Sun visibility = terrain horizon march (5 nearest
- *   height fetches) × canopy crown-band occlusion (the sun ray pierces the
+ *   height fetches, out to 1.5 km for grazing sun) × canopy crown-band occlusion (the sun ray pierces the
  *   crown slab at a horizontal offset — the canopy map's gaps become real
  *   dappled shafts) × the Phase-2 cloud shadow map. In-scatter = sun ×
  *   Henyey–Greenstein(g=0.5) + zenith-sky ambient.
@@ -32,6 +32,7 @@ import {
   If,
   Loop,
   Return,
+  abs,
   clamp,
   exp,
   float,
@@ -53,7 +54,7 @@ import type { Atmosphere } from '../../sky/Atmosphere';
 import type { Heightfield } from '../../world/Heightfield';
 import { sunU } from '../../render/VegMaterials';
 import { windU } from '../../render/Wind';
-import { WORLD_SIZE } from '../../world/WorldConst';
+import { WORLD_HALF, WORLD_SIZE } from '../../world/WorldConst';
 import { PERIOD_FBM } from './NoiseBake';
 import { canopyAt } from './Scatter';
 import { hash13 } from '../noise/NoiseTSL';
@@ -156,11 +157,25 @@ export class Froxels {
 
       // --- sun visibility --------------------------------------------------------
       const vis = float(1).toVar();
-      // terrain horizon: log-spaced probes along the sun ray
+      // terrain horizon: log-spaced probes along the sun ray. The 1500 m tail
+      // is what catches a ridge at grazing sun elevation: at 0.5° the ray only
+      // climbs 13 m per km, so a 60 m ridge 1 km out blocks the sun — and the
+      // 420 m-only set never reached it, which is why the mist stayed lit
+      // behind a ridge that visibly hid the sun.
       for (const dSun of [12, 30, 75, 180, 420]) {
         const q = p.add(sunDirN.mul(dSun));
         vis.mulAssign(smoothstep(-10, 2, q.y.sub(hf.sampleHeightNearest(q.xz))));
       }
+      // The long tail only matters when the beam is grazing (above ~14° it
+      // climbs >350 m per km and no ridge in this world reaches it).
+      If(sunDirN.y.lessThan(0.25), () => {
+        for (const dSun of [900, 1500]) {
+          const q = p.add(sunDirN.mul(dSun));
+          const inside = abs(q.x).lessThan(WORLD_HALF).and(abs(q.z).lessThan(WORLD_HALF));
+          const hh = hf.sampleHeightNearest(clamp(q.xz, -WORLD_HALF + 1, WORLD_HALF - 1));
+          vis.mulAssign(inside.select(smoothstep(-10, 2, q.y.sub(hh)), float(1)));
+        }
+      });
       if (canopyTex) {
         // crown slab pierce point: gaps in the canopy map become shafts
         const dy = groundY.add(13).sub(p.y);

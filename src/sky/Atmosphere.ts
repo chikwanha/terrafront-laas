@@ -51,6 +51,8 @@ import {
 } from 'three/tsl';
 import { vexp3 } from '../gpu/TSLTypes';
 import type { NF, NI, NV2, NV3 } from '../gpu/TSLTypes';
+import type { Heightfield } from '../world/Heightfield';
+import { WORLD_HALF } from '../world/WorldConst';
 
 // --- physical constants (km) --------------------------------------------------
 const RG = 6360; // ground radius
@@ -183,6 +185,8 @@ export class Atmosphere {
    * toward the sky. Daylight is gated so daytime haze is untouched.
    */
   readonly nightHaze = uniform(0.65);
+  /** optional terrain occluder for the haze (see setTerrainOccluder) */
+  private occHf: Heightfield | null = null;
   /**
    * P268 boundary mist strength, 0..1. Written every frame by PostStack from
    * the camera's distance to the play disc (0 in the interior, 1 at the wall).
@@ -772,11 +776,23 @@ export class Atmosphere {
   }
 
   /**
+   * Terrain occluder for the haze (optional). The analytic atmosphere bakes a
+   * BARE planet — the sky-view LUT has no ridges in it — so as a haze source
+   * it keeps full sunlit brightness behind a ridge that visibly hides the
+   * sun. That is the "glow bleeds through the ridge" frame. With an occluder
+   * the shaded part of the haze is scaled down by a horizon march along the
+   * sun, the same test Froxels runs per froxel.
+   */
+  setTerrainOccluder(hf: Heightfield | null): void {
+    this.occHf = hf;
+  }
+
+  /**
    * Aerial perspective for post: altitude-aware analytic atmosphere PLUS a
    * boundary-layer haze term (humid valley mist — the references' depth
    * layering is this, not clean-air rayleigh, which is subtle under 15 km).
    */
-  aerial(color: NV3, viewDir: NV3, camAltKm: NF, distKm: NF): NV3 {
+  aerial(color: NV3, viewDir: NV3, camAltKm: NF, distKm: NF, camPosM: NV3 | null = null): NV3 {
     const fragAlt = camAltKm.add(viewDir.y.mul(distKm)).max(0);
     const hAvg = camAltKm.add(fragAlt).mul(0.5).max(0.02);
     const dr = exp(hAvg.div(-HR));
@@ -799,14 +815,49 @@ export class Atmosphere {
     const tauF = integ.mul(FOG_K).max(0);
 
     const T = vexp3(tauR.add(tauM).add(tauF).negate());
-    const sky = this.skyColor(viewDir);
+    // The sky-view LUT carries no terrain: sampled along a DOWNWARD view it
+    // returns the 180 km grazing ray, which is the brightest column in the
+    // table (the low sun's Mie peak). Blending that in as haze painted the
+    // distant ground with sunlit-sky radiance — the "glow bleeds through the
+    // ridge" frame. Sample the dome just above the horizon instead, the same
+    // lift edgeFogColor uses; the (1−T) energy exchange stays untouched.
+    const skyDir = vec3(viewDir.x, viewDir.y.max(0.02), viewDir.z).normalize();
+    const sky = this.skyColor(skyDir);
+    // The haze in a ridge's shadow is lit by the residual dome, not by the
+    // beam: 0.45 keeps the ambient read (matches the froxel floor) instead of
+    // punching a black hole where the geometry is already dark.
+    let sunVis: NF | null = null;
+    if (this.occHf !== null && camPosM !== null) {
+      const hf = this.occHf;
+      const sunN = this.sunDir.normalize();
+      const sUp = vec3(sunN.x, sunN.y.max(0.012), sunN.z).normalize();
+      const shadePoint = camPosM.add(viewDir.mul(distKm.mul(1000)));
+      const v = float(1).toVar();
+      // Above ~13° the beam clears any ridge in this world, so the march is
+      // skipped outright (uniform branch — every pixel takes the same side).
+      If(this.sunDir.y.lessThan(0.22), () => {
+        const vv = float(1).toVar();
+        for (const dSun of [160, 400, 800, 1500]) {
+          const q = shadePoint.add(sUp.mul(dSun));
+          // probes leaving the heightfield are open sea, never an occluder
+          const inside = abs(q.x).lessThan(WORLD_HALF).and(abs(q.z).lessThan(WORLD_HALF));
+          const h = hf.sampleHeightNearest(clamp(q.xz, -WORLD_HALF + 1, WORLD_HALF - 1));
+          vv.mulAssign(inside.select(smoothstep(-10, 2, q.y.sub(h)), float(1)));
+        }
+        v.assign(mix(float(1), vv, smoothstep(0.22, 0.14, this.sunDir.y)));
+      });
+      sunVis = v;
+    }
     // P252d: at night the dome (moonT term) reads brighter than moonlit
     // ground, so in-scatter LIFTS distant terrain above the near field.
     // Scale the whole blend by the knob inside the solar-elevation night gate.
     const nightF = float(1).sub(smoothstep(-0.12, 0.02, this.sunDir.y));
     const hazeK = mix(float(1), this.nightHaze, nightF);
     // per-channel energy exchange: blue extinguishes first → haze reads blue
-    return color.mul(T).add(sky.mul(vec3(1).sub(T)).mul(hazeK));
+    const inScatter = sky.mul(vec3(1).sub(T)).mul(hazeK);
+    return color.mul(T).add(
+      sunVis === null ? inScatter : inScatter.mul(mix(float(0.45), float(1), sunVis)),
+    );
   }
 
   /**

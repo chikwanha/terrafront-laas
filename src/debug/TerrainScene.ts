@@ -286,6 +286,13 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
   // HDR post stack: aerial perspective, clouds, GTAO, TRAA, bloom, exposure, grade
   ctx.progress(0.98, 'post: building pipeline');
   const post = new PostStack(engine, sunSky.atmosphere, bootTod, clouds, froxels);
+  // the haze must know where the ridges are, or it glows through them
+  // (?ablate=hazeocc keeps the haze but skips the 4-probe horizon march, so
+  // its cost can be measured on its own)
+  const noHazeOcc = (new URLSearchParams(window.location.search).get('ablate') ?? '').includes(
+    'hazeocc',
+  );
+  sunSky.atmosphere.setTerrainOccluder(noHazeOcc ? null : hf);
   engine.post = post;
 
   // The colour script is keyframed by time of day, but it used to be applied
