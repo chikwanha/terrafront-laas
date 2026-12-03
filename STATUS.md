@@ -124,6 +124,14 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P311 — 画幅锁定 16:9（user: "游戏画幅比例锁定16:9"）。** DONE.
+- 新增 `src/core/frame.ts`：`FRAME_ASPECT=16/9` + `frameBox()` 返回窗口内最大的居中 16:9 盒（整数 px，宽取整后由宽推高，避免半像素模糊）。**所有需要和画面保持一致的数字都从这里取**。
+- `Engine`：相机 aspect 用 `FRAME_ASPECT`；`renderer.setSize(box)` 而不是窗口；resize/orientationchange 走同一个 `applyFrame()`，并挂到 `engine.applyFrame`。
+- `index.html`：`#app` 变 flex 居中 + 黑底，canvas 去掉 `width/height:100%`（否则会把缓冲区拉回窗口大小、等于取消锁定）；`#hud` 用同一 16:9 盒居中（`min(100vw, 100vh*16/9)`），否则 21:9 窗口下血条/弹药会飘在黑边里。
+- 顺带两处"窗口尺寸 ≠ 画面尺寸"的读数：`tracers.pxScale` 用 `frameBox().height`（曳光弹最小像素门限）；面板 `render.dpr` 改成 `engine.applyFrame()`（原来 setSize 窗口会把画幅弄坏）。
+- 实测（`tools/probe-frame-aspect.mjs`，三种窗口 + dpr 路径）：2000×800 → 画布 1422×800@x289；1200×900 → 1200×675@y113；1600×900 → 1600×900 无黑边；相机 aspect 恒等于画布 aspect；HUD 盒与画布盒逐像素对齐；准星居中。
+- **探针注意**：非 16:9 视口下截图会带黑边，裁剪坐标要按 `__laasDbg.frameBox().barX/barY` 偏移。现有探针大多用 1280×720（正好 16:9），不受影响。
+
 **P310 — 胶片噪点滑块不持久化（user: "每次重开游戏都是那个默认值"）。** DONE.
 - 根因：`post.grain` 注册时带了 `persist: false`（和 `grade.*` 一起被归到"仅本次会话"组）。而它其实**不**该是会话级：`grade.*` 每帧被 `gradeParamsAt(tod)` 覆盖（除非锁定调色），所以存了也没用；噪点是乘在调色**之后**的独立项，没有任何东西写它。
 - 修：去掉 `persist: false` → 进 autosave 的 `collect()` 与开机 restore；新增「画面」分组承载 `post.*`（原来它会被"仅本次会话"以外的所有分组过滤掉，改完不建组就会直接消失）。

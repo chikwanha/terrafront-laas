@@ -32,6 +32,7 @@ import { setupSunShadows } from '../render/ShadowSetup';
 import { Clouds } from '../sky/Clouds';
 import { applyServerTime, dayNight } from '../sky/dayNight';
 import { SunSky } from '../sky/SunSky';
+import { frameBox } from '../core/frame';
 import type { WorldContext } from './Scenes';
 
 /**
@@ -523,6 +524,9 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
     grassRing: grassRingRef,
     // P308: live auto-exposure knobs (F1 panel `exp.*` rows)
     exposureTuning,
+    // P311: the fixed 16:9 box (width/height + half bar thickness) — probes
+    // that crop in window coordinates must offset by barX/barY now
+    frameBox,
   });
 
   ctx.progress(1, 'terrain ready');

@@ -42,6 +42,7 @@ import {
 import { abs, cameraViewMatrix, clamp, float, length, max, mix, pow, sin, time, texture, uniform, uv, vec3, vec4 } from 'three/tsl';
 import { BULLET_FLIGHT, DRAG_K, castSegment, stepBallistics } from '../shared/combat.js';
 import { registerLight } from './lightRegistry.js';
+import { frameBox } from '../core/frame';
 
 /** Rounds in flight at once. With a 5 s flight, 8 players at ~6 rps can have
  *  ~250 rounds alive — match the server's MAX_ROUNDS so a long sky shot is not
@@ -685,7 +686,10 @@ export class Tracers {
   /** Pixels per metre at unit distance, for one screen height. */
   private get pxScale(): number {
     const cam = this.camera;
-    return cam ? window.innerHeight / (2 * Math.tan((cam.fov * Math.PI) / 360)) : 1;
+    // P311: the picture is the fixed 16:9 frame, not the window — using
+    // innerHeight here made the "at least N px" floor a fraction too large
+    // (and wrong by the letterbox thickness on any non-16:9 window).
+    return cam ? frameBox().height / (2 * Math.tan((cam.fov * Math.PI) / 360)) : 1;
   }
 
   /**

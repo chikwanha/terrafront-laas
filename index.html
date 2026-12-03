@@ -14,8 +14,16 @@
       }
       * { box-sizing: border-box; }
       html, body { margin: 0; height: 100%; overflow: hidden; background: #0b1116; color: var(--ink); }
-      #app { position: fixed; inset: 0; width: 100%; height: 100%; outline: none; }
-      #app canvas { display: block; width: 100%; height: 100%; }
+      /* P311 — fixed 16:9 presentation. The canvas is the largest centred 16:9
+       * box inside the window (its px size is set by the renderer, see
+       * src/core/frame.ts) and the leftovers are letterbox bars, not stretched
+       * pixels. Do NOT put width/height:100% back on the canvas: that would
+       * rescale the drawing buffer to the window and undo the frame. */
+      #app {
+        position: fixed; inset: 0; width: 100%; height: 100%; outline: none;
+        display: flex; align-items: center; justify-content: center; background: #000;
+      }
+      #app canvas { display: block; }
       .hidden { display: none !important; }
 
       #overlay {
@@ -38,7 +46,13 @@
       }
       #play:hover { filter: brightness(1.08); }
 
-      #hud { position: fixed; inset: 0; pointer-events: none; z-index: 10; }
+      /* the HUD rides the same 16:9 box as the picture, so corner widgets do
+       * not end up floating in the bars on a 21:9 window */
+      #hud {
+        position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
+        width: min(100vw, calc(100vh * 16 / 9)); height: min(100vh, calc(100vw * 9 / 16));
+        pointer-events: none; z-index: 10;
+      }
       #vitals { position: absolute; left: 18px; bottom: 18px; width: 240px; }
       #vitals .hp-label { font-size: 11px; letter-spacing: 0.16em; color: var(--dim); margin-bottom: 5px; }
       #hp-bar { height: 10px; border-radius: 5px; background: rgba(255, 255, 255, 0.14); overflow: hidden; }

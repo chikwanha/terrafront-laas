@@ -8,6 +8,7 @@ import { ACESFilmicToneMapping, PerspectiveCamera, Scene } from 'three';
 import { TimestampQuery, WebGPURenderer } from 'three/webgpu';
 import { buildRequiredLimits } from './Diagnostics';
 import { installMaterialKeyMemo } from '../render/ThreePatches';
+import { FRAME_ASPECT, frameBox } from './frame';
 import { installPositionInvariance } from '../render/VegPrepass';
 import { GpuProfiler } from './GpuProfiler';
 import { watchPipelines } from './PipelineWatch';
@@ -31,6 +32,12 @@ export class Engine {
   /** wall-clock elapsed (sec) since start */
   elapsed = 0;
 
+  /**
+   * P311: recompute the fixed 16:9 frame (camera aspect + drawing buffer).
+   * Assigned by `create()`; the QA panel's dpr slider calls it after changing
+   * the pixel ratio so the canvas keeps the frame's size.
+   */
+  applyFrame: () => void = () => undefined;
   /** when set, the frame loop renders through this instead of renderer.render */
   post: {
     render(): void;
@@ -54,12 +61,9 @@ export class Engine {
     this.params = params;
     this.hooks = hooks;
     this.scene = new Scene();
-    this.camera = new PerspectiveCamera(
-      55,
-      window.innerWidth / window.innerHeight,
-      0.3,
-      30000,
-    );
+    // P311: the camera aspect is the FRAME's, not the window's — the canvas is
+    // the largest centred 16:9 box now (see core/frame.ts).
+    this.camera = new PerspectiveCamera(55, FRAME_ASPECT, 0.3, 30000);
     this.camera.position.set(0, 10, 30);
     this.stats = {
       fps: 0,
@@ -94,7 +98,8 @@ export class Engine {
     }
     const dprCap = params.dpr ?? Math.min(window.devicePixelRatio, 1.5);
     renderer.setPixelRatio(dprCap);
-    renderer.setSize(window.innerWidth, window.innerHeight);
+    const box = frameBox();
+    renderer.setSize(box.width, box.height);
     // Temporary Phase-0 output transform; replaced by the post stack (Phase 2).
     renderer.toneMapping = ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.0;
@@ -114,11 +119,20 @@ export class Engine {
     // frame (see ThreePatches) — memoize per material
     installMaterialKeyMemo(renderer);
 
-    window.addEventListener('resize', () => {
-      engine.camera.aspect = window.innerWidth / window.innerHeight;
+    // P311 — fixed 16:9 presentation. One place computes the frame box so the
+    // camera aspect, the drawing buffer and (in index.html) the HUD box can
+    // never disagree; a mismatch shows up as a stretched weapon or a crosshair
+    // that is off the aim point by the bar thickness.
+    const applyFrame = (): void => {
+      const b = frameBox();
+      engine.camera.aspect = b.width / b.height;
       engine.camera.updateProjectionMatrix();
-      renderer.setSize(window.innerWidth, window.innerHeight);
-    });
+      renderer.setSize(b.width, b.height);
+    };
+    applyFrame();
+    window.addEventListener('resize', applyFrame);
+    window.addEventListener('orientationchange', applyFrame);
+    engine.applyFrame = applyFrame;
     return engine;
   }
 

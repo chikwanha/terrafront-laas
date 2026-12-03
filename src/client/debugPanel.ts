@@ -353,7 +353,9 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     get: () => Number(windU.strength.value), set: (v) => { windU.strength.value = v; } });
   add({ key: 'render.dpr', label: '像素比 (dpr)', min: 0.5, max: 2, step: 0.05, persist: false,
     get: () => engine.renderer.getPixelRatio(),
-    set: (v) => { engine.renderer.setPixelRatio(v); engine.renderer.setSize(window.innerWidth, window.innerHeight); } });
+    // P311: keep the 16:9 frame — sizing to the window here would letterbox-break
+    // the picture until the next resize event.
+    set: (v) => { engine.renderer.setPixelRatio(v); engine.applyFrame(); } });
   // Speed-of-sound delay ceiling: 0 = every shot instant, 3 s = full realism
   // (343 m/s, uncapped across the 940 m map).
   add({ key: 'snd.maxDelay', label: '声音延迟上限 (s)', min: 0, max: 3, step: 0.05, persist: false,
