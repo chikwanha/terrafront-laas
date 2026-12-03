@@ -69,6 +69,7 @@ import type { NF, NI, NV2, NV3, NV4 } from '../gpu/TSLTypes';
 import type { Atmosphere } from '../sky/Atmosphere';
 import type { Heightfield } from '../world/Heightfield';
 import { WORLD_HALF } from '../world/WorldConst';
+import { FOOT_RIPPLE_PATCH, rippleHeight } from './FootRipple';
 
 /** clear alpine water: absorption per meter (r dies first → teal depths) */
 const SIGMA = { r: 0.42, g: 0.135, b: 0.095 };
@@ -146,7 +147,27 @@ export function waterMaterial(
   // (0.018+0.085·spd) tilted normals 8–30° everywhere, saturating fresnel
   // to ~1 and turning every stream into a sky mirror ("white sheet")
   const rippleAmp = float(0.007).add(spd.mul(0.028));
-  const slope = grad.mul(rippleAmp);
+  let slope = grad.mul(rippleAmp);
+
+  // ---- footstep ripples (P285) ---------------------------------------------
+  // A local 64 m height field follows the player; footfalls inject a wave
+  // packet there. Its slope is added to the flowmap ripple normal so the
+  // reflection/refraction bends with the passing ring, not just with the
+  // baked fbm. Finite differences at one field cell (64/256 = 0.25 m).
+  // Only the near clipmap levels sample it: far levels use min-reduced water
+  // and the player is never close enough to see a footfall there.
+  // PURE EXPRESSION ONLY — TSL assign()/addAssign() need a Fn() stack, which
+  // a material's node graph does not have (see AGENT.md gotcha #1).
+  if (!lvl.far) {
+    const fr = FOOT_RIPPLE_PATCH / 256;
+    const fh = rippleHeight(positionWorld.xz);
+    const dhdx = rippleHeight(positionWorld.xz.add(vec2(fr, 0))).sub(fh).div(fr);
+    const dhdz = rippleHeight(positionWorld.xz.add(vec2(0, fr))).sub(fh).div(fr);
+    // foot ripples are shallow (~0.3 m) but have a tight wavelength, so the
+    // raw gradient is large — clamp so a footfall tilts the surface ≤ ~20°.
+    const fSlope = vec2(dhdx, dhdz).mul(0.11).clamp(-0.36, 0.36) as unknown as NV2;
+    slope = slope.add(fSlope);
+  }
   const n = vec3(slope.x.negate(), 1, slope.y.negate()).normalize();
   mat.normalNode = transformNormalToView(n);
 
@@ -305,7 +326,15 @@ export function waterMaterial(
     .sub(sampleY(positionWorld.xz.add(fdir.mul(3))))
     .div(3);
   const rapidFoam = smoothstep(0.09, 0.24, drop).mul(smoothstep(0.18, 0.55, spd)).mul(0.8);
-  const foam = clamp(shoreFoam.add(rapidFoam), 0, 1).mul(foamPat).clamp(0, 0.68) as NF;
+  let foam = clamp(shoreFoam.add(rapidFoam), 0, 1).mul(foamPat).clamp(0, 0.68) as NF;
+  // Footstep crest foam: only the raised part of the ring froths, and only
+  // in the near clipmap. Multiplying by the local height keeps it a moving
+  // ring instead of a static patch that follows the feet. Pure expression —
+  // no addAssign outside a Fn() stack (AGENT.md gotcha #1).
+  if (!lvl.far) {
+    const fh = rippleHeight(positionWorld.xz);
+    foam = foam.add(fh.max(0).mul(0.9).clamp(0, 0.32)) as NF;
+  }
 
   // ---- compose --------------------------------------------------------------------
   mat.colorNode = vec3(0.74, 0.76, 0.74).mul(foam);

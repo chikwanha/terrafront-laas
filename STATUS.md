@@ -124,6 +124,16 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P285 — 角色踏水涟漪（user: "角色走进水要有踏水效果，效果要真实"）。** DONE (functional; owner visual review pending).
+- 案例调研：three.js 官方 `webgpu_compute_water.html`（Evan Wallace 波动方程 → jeantimex MIT 移植）是算法源头；`prag-matt-ic/magic-floor-player-movement-three-webgpu` 是"脚步驱动涟漪"的现成范例（viscosity 0.93 / impact 0.24）；本地兄弟项目 `terrafront/src/client/waterSim.ts` 已移植到 three/WebGPU+TSL，但**默认关 + 定时在前方 14 m 丢滴**，不是脚步触发。结论：算法直接搬，触发器换成 LAAS 真实步态。
+- 实现：新 `src/render/FootRipple.ts` —— 64 m 局部高度场跟随玩家，256² StorageTexture 双缓冲 ping-pong，`renderer.compute` 每帧 2 步（零额外 draw call），波速 0.5 / 阻尼 0.992 / 边缘软吸收。通道 r=高度 g=速度，脚落注入负脉冲。空闲 wake=0 时 `tick()` 直接返回，不占 GPU。
+- 触发：Avatar.legCycles（展开步态相位，1 cycle = 两步）跨半周期即一只脚落地；门控用 `waterLevel(me.x,me.z) − me.y ∈ (0.02, 1.6)` + 速度 >0.25 m/s，水深取自与渲染共用的 baked grid，不是 SEA_LEVEL 参考值。服务器 `clampToWorld` 本就把人挡在 1.5 m 等深线外，正好覆盖。
+- 材质：`WaterMaterial.ts` 把高度场梯度（±0.25 m 有限差分并入 slope，clamp ±0.36 ≈20°）叠加到法线，波峰高度 → 白沫；只在近景 clipmap（`!far`）采样，远处不付代价。
+- 坑（重犯 AGENT.md #1）：材质节点图里写 `slope.addAssign()` 触发 "No stack defined for assign" 6 连报错 —— 改成纯表达式 `slope = slope.add(...)` 后归零。已记入 gotchas 意识。
+- 验证：`tools/probe-foot-ripple.mjs`（带 D3D12 挂死重试）—— 手动注入后 compute 帧 1→25、wake 170→146；等 wake 归零后按 W 步行 2.5 s，帧 45→56 自动增长（真实步态确实触发）；两次成功运行均零 console 错误。截图 `.shots/foot-ripple-<stamp>-wading.png` 交 owner 目视。
+- QA：`window.terrafront.rippleDrop(x,z,radius,strength)` / `rippleStats()`。
+- 待确认：涟漪幅度/白沫强度观感（owner 实机目视）；D3D12/Dawn 启动抖动仍在（未改动的基线也复现，探针已重试）。
+
 **P278 — 边界从方块空气墙改成圆盘 + 浓雾收口（user: "先修A，然后当接近边界时，视角就会渐渐出现浓雾，直到浓雾完全遮盖视线"）。** DONE.
 - 旧边界是 `clampToWorld()` 逐轴夹紧到 `WORLD_HALF − 10 = ±562`，**方形**：轴向 562 停住、对角线能走到 795；而且 16 个方向里只有 +x 附近两处是先被深水挡住，其余都是在**干燥地面**上凭空停住。植被又在 560 就没了，所以玩家看得见"前面还有地"。
 - 改成半径夹紧：新增 `PLAY_RADIUS = 470`（`shared/terrain.js`，`ISLAND_RADIUS` 现在指向它）。360° 实测全部停在 r=460.0（radius − margin 10），无死角。深水后拉逻辑保留（39°–53° 扇区 236 m 就有湖，天然岸线先拦住）。

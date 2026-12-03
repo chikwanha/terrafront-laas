@@ -158,6 +158,7 @@ docs/            THREE-NOTES / DELTA / DEVIATIONS
   空气透视/GI 反弹光，全部自动保存+可导出）、反光旋钮覆盖全地表材质、
   两个远景壳开关、GI 确认为日间投影填充主因；P256–P259 射击后坐/弹药
   同步/自投影/火把环境照明修复（细节见 STATUS.md）。
+- **P285（2026-12-03）**：角色踏水涟漪已落地 —— `src/render/FootRipple.ts`（64 m 局部高度场，compute ping-pong，零 draw call）+ `WaterMaterial.ts` 法线/白沫接入 + `TerrafrontGame.ts` 步态相位触发（`legCycles` 跨半周期 + `waterLevel−me.y ∈ (0.02,1.6)`）。probe 实测自动触发、零报错；幅度观感待 owner 目视。详见 STATUS P285。
 - **Phase 7 未完**：CPU submit ~13 ms 仍是 120fps 的绑定瓶颈，但 P281–P284 已经把
   账做清楚了：GPU 地板 9.8 ms（藏树后 101fps），所以瓶颈是主线程每帧 ~860 次批次
   提交，不是三角形。已落地：静态矩阵 `matrixAutoUpdate=false`、森林深度预通道默认

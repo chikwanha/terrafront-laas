@@ -52,7 +52,8 @@ import {
   recoilScale,
   stepCameraShake,
 } from '../shared/camera.js';
-import { SEA_LEVEL, terrainHeight } from '../shared/terrain.js';
+import { SEA_LEVEL, terrainHeight, waterLevel } from '../shared/terrain.js';
+import { footRipple } from '../render/FootRipple';
 
 import { Avatar, TORCH_ADAPT_MIN, preloadAvatarModel, setStandAimFade, setTorchAdaptation, tintFor } from '../client/player.js';
 import { MuzzleFx } from '../client/muzzleFx.js';
@@ -228,6 +229,13 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   const camShake = makeCameraShake();
   let bobPhase = 0;
   let camDistSmooth = cameraSettings.hipBoom ?? 3.4;
+
+  // P285 footstep ripples. The field is a local 64 m patch that follows the
+  // body; a drop is injected on each footfall (legCycles crossing a half
+  // cycle) ONLY when the feet are below the baked water surface. The compute
+  // tick is registered once here and sleeps while the field is idle.
+  const ripples = footRipple();
+  let lastFootHalf = Math.floor(meAvatar.legCycles * 2);
 
   // ---------------------------------------------------------------- weapon state
   let weaponType = 'carbine';
@@ -765,6 +773,27 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     meAvatar.setPose(me.x, myRenderY, me.z, poseYaw, mySpeed, dt, controls.pitch, moveRel, torchAim);
     meAvatar.updateTorchGlare(camera, dt);
 
+    // P285: inject a ripple on every footfall while wading. `legCycles` is the
+    // avatar's UNWRAPPED stride phase — one cycle = two steps, so a crossing
+    // of each half cycle is one foot planting. Depth comes from the SAME baked
+    // water grid the renderer uses (not the SEA_LEVEL reference), so this
+    // fires in rivers and lakes at their real (relief-scaled) level.
+    ripples.setCenter(me.x, me.z);
+    const footHalf = Math.floor(meAvatar.legCycles * 2);
+    if (footHalf !== lastFootHalf) {
+      lastFootHalf = footHalf;
+      const waterY = waterLevel(me.x, me.z);
+      const depth = waterY - me.y;
+      // Feet under water: me.y is the ankle, so require a shallow submersion
+      // window. Deeper than ~1.5 m the body is swimming (not in this game),
+      // and a footfall there should not print on the surface overhead.
+      if (meAlive && depth > 0.02 && depth < 1.6 && mySpeed > 0.25) {
+        const gain = Math.min(1, mySpeed / 2.2);
+        ripples.addDrop(me.x, me.z, 2.2 + gain * 0.8, -0.22 - gain * 0.16);
+      }
+    }
+    ripples.tick(renderer);
+
     // Remote players and authority-owned mobs. Faithful terrafront main.ts
     // port (P260): the simplified first-pass sync dropped the death pose, the
     // swap gesture, torch glare, real travel speed and the yaw smoothing, so
@@ -991,6 +1020,11 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       lowCarry: game.lowCarry,
       wallHolster: (v?: boolean) => (v === undefined ? wallHolstered : (wallHolstered = v)),
       teleport: (x: number, z: number) => game.setPose([x, terrainHeight(x, z), z]),
+      // P285 QA: inject a footfall at an arbitrary world position, and read
+      // back the live field stats (frame counter proves the compute ran).
+      rippleDrop: (x: number, z: number, radius?: number, strength?: number) =>
+        ripples.addDrop(x, z, radius, strength),
+      rippleStats: () => ripples.stats(),
       freezeTruth: (v?: boolean) => {
         if (typeof v === 'boolean') truthFrozen = v;
         return truthFrozen;
