@@ -158,8 +158,14 @@ docs/            THREE-NOTES / DELTA / DEVIATIONS
   空气透视/GI 反弹光，全部自动保存+可导出）、反光旋钮覆盖全地表材质、
   两个远景壳开关、GI 确认为日间投影填充主因；P256–P259 射击后坐/弹药
   同步/自投影/火把环境照明修复（细节见 STATUS.md）。
-- **Phase 7 未完**：CPU submit ~12–15 ms 是 120fps 的绑定瓶颈（下一步：
-  runiform 扫荡、静态矩阵 `matrixAutoUpdate=false`、draw 数削减）；
+- **Phase 7 未完**：CPU submit ~13 ms 仍是 120fps 的绑定瓶颈，但 P281–P284 已经把
+  账做清楚了：GPU 地板 9.8 ms（藏树后 101fps），所以瓶颈是主线程每帧 ~860 次批次
+  提交，不是三角形。已落地：静态矩阵 `matrixAutoUpdate=false`、森林深度预通道默认
+  关（`?prepass=1` 恢复，同页 A/B 68→73fps）、LOD 距离运行时化（面板「植被 LOD
+  距离」）。**已被实测否决、别再试**：隐藏零实例近景组（2.9 ms 但全是 26 m 内 hero
+  环，换来 pop-in）、合并 caster 层级联（4→1 仅 1.6 ms）。**唯一剩下的杠杆是
+  atlas step 1**（把 `groupBase`+淡出距离从材质搬到顶点属性 → 材质 250→~20，实测
+  材质态占主线程 18%），1–2 天且等用户点头，见 STATUS P284。
   TRAA 自定义 resolve（4.4 ms + Catmull-Rom 恢复高频）；reduced preset 接线；
   完整 battery + 最终两帧测试 + 自评 rubric；bm7 重摆。
 - **已知未修（诊断完待修）**：bm2 黎明湖白色碎片 = 远处 shore foam 假浅水

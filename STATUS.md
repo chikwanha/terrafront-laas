@@ -271,6 +271,14 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 - `mesh.matrixAutoUpdate = false` on every veg mesh and prepass twin — placement comes from the instance buffer, so the transform is identity forever. Correct, but **not measurable** (±5 % load-to-load drift); kept because it is strictly less work.
 - **Probe traps, both cost a run.** `EqualDepth` is **4** and `LessEqualDepth` is **3** (I had them swapped, so the first A/B "hid the prepass" while leaving the materials on EQUAL — i.e. it measured *trees invisible*, not prepass on/off). And **screenshot diffing is useless in this scene**: two captures of the *same* state differed on **90.7 % of pixels** (TAA + wind), so any threshold-based image verdict here is noise. Use structural invariants or in-page timing instead.
 
+**P284 — sized the atlas prize before building it: it is ~18 % of the main thread, and only step 1 is worth paying for (user: "atlas 的路是什么").** DONE (measurement + a price list; no production code changed).
+- The solo purpose of an atlas is to collapse **250 main-view materials into a handful**. `probe-shared-mat.mjs` tests exactly that and nothing else: bucket the 250 meshes by *geometry signature* (attribute names + indexed + `alphaTest>0`, i.e. what a material must match to compile), then point every mesh in a bucket at one representative material. Visuals break on purpose — this is a timing probe.
+- Result: **materials 250 → 4**, main-thread CPU **25.32 → 20.87 ms (−18 %)**, frame stayed CPU-bound in both arms so the *ratio* holds. ⇒ the ~21 µs/draw is mostly **per-material state** (bind group, uniform buffer, pipeline lookup), not the draw call itself. That is what the refactor attacks.
+- **Step 1 (worth it): move `groupBase` + the fade distances out of the material uniform into vertex data.** Materials then collapse to ~20 (species × part) and most of that 18 % comes back. No texture work, no geometry work. Price: 1–2 days. Risk is `vdata` already occupies one vertex attribute — a second one touches every `make()` in `VegLibrary` — plus a per-species visual check that LOD fading did not cross-talk.
+- **Step 2 (texture atlas): not worth it.** After step 1 only ~20 materials remain, so it buys a few more and costs a full bake/UV rework.
+- **Step 3 (geometry mega-buffer): not worth it.** Draw count stays 250 — WebGPU has no multi-range draw — so it is pure memory, zero CPU.
+- **Sampling caveat, recorded because it misled the first read:** 13 of the owner's own `chrome.exe` processes were live during the run (one per tab as designed), so the absolute numbers are inflated — the same build read **39 fps** here vs **71 fps** on an idle machine. Only the in-page before/after ratio is usable; anything absolute must be re-taken with the browser closed (verified 0 `chrome.exe` afterwards).
+
 **P271b — same band, second pass (2026-12-02 late). Superseded by P272; the retractions below still stand.**
 - Shape/position nailed down (1280×720, pose 200,3,200 yaw 1.6 pitch 0.02, HOUR 18, day207): a **lens** with a dead-flat bottom edge, an arced top and tapered ends, bbox `(730,336)-(1061,353)`, world elevation **0.18–0.88°**, azimuth within ~15° of the sun. Pixel values inside: exactly `(0,0,0)` for 16 rows; the row above is 249–255, the row below 241. It fades in only around 18h (17h and noon are clean).
 - It is **sky, at the far plane**: `?cloudview=3` (output = `isSky ? 1 : 0`, immune to tone mapping) paints the ribbon white, i.e. `d` is the clear value there. Confirmed independently: replacing the background with flat magenta removes ~89 % of the black.
@@ -889,6 +897,7 @@ cov 0.62), contact shadows (?ablate=contact to A/B), black facets root-caused to
 
 ## Next actions (always keep current)
 
+- **P284 — awaiting a go/no-go on atlas step 1 (2026-12-03).** Measured prize: killing material count takes 18 % off the main thread (25.32 → 20.87 ms, materials 250 → 4). Step 1 = move `groupBase` + fade distances out of the material uniform into vertex data, so materials collapse to ~20; price 1–2 days, risk = a second vertex attribute in every `VegLibrary.make()` + per-species LOD-fade cross-check. Steps 2 (texture atlas) and 3 (geometry mega-buffer) are measured as not worth it. Do NOT start without the owner's word, and re-baseline with the browser closed (13 tabs of Chrome moved the reading 39 vs 71 fps).
 - **P267 follow-up (2026-12-02)**: visual re-review of the halved relief at the reference bookmarks / golden-hour alpine frame — snow line, treeline and gorge walls now sit at compressed elevations; mechanical threshold scaling preserves ratios but not a pixel match. If the user wants a different datum (e.g. 0 instead of LAKE_LEVEL=142), change `RELIEF_SCALE`/`reliefAltitude()` in `WorldConst.ts` and rebake both bins.
 - **USER DETOUR COMPLETE (2026-06-14, commit e790e07): WALK MODE +
   SPAWN + MINIMAL HUD.** FlyCamera is now a walk/fly rig — walk is the
@@ -1695,3 +1704,13 @@ split view, ground-clamped camera helper, silhouette/tiling gate + DELTA.md.
   `CHANNEL=chromium HEADED=1` — headless channel-chromium loses the WebGPU
   device during the height readback, and forcing SwiftShader ANGLE flags
   makes `requestAdapter()` return null.
+- PERF-MEASUREMENT HYGIENE (P281-P284): every timing number in this file was
+  taken with `tools/probe-thread-split.mjs` or a sibling that (a) clicks
+  `#play` first, (b) alternates the arms INSIDE one page load, and (c) is
+  read through CDP `TaskDuration`, not rAF deltas. Cross-page A/B drifts
+  ±5 % on an idle machine and worse when the owner's browser is open — 13
+  ordinary `chrome.exe` processes (one renderer per tab) moved one build's
+  reading from 71 fps to 39 fps. Absolute numbers are only valid with
+  `chrome.exe` count = 0; relative before/after ratios survive the noise.
+  Never quote a single sample as a baseline, and never compare a page
+  loaded before a change with one loaded after it.
