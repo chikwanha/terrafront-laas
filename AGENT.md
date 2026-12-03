@@ -158,6 +158,7 @@ docs/            THREE-NOTES / DELTA / DEVIATIONS
   空气透视/GI 反弹光，全部自动保存+可导出）、反光旋钮覆盖全地表材质、
   两个远景壳开关、GI 确认为日间投影填充主因；P256–P259 射击后坐/弹药
   同步/自投影/火把环境照明修复（细节见 STATUS.md）。
+- **P293（2026-12-03）**：命中敌人的卡顿 —— 命中动作本身零长任务；真凶是**敌人首次绘制**：`EnemyAvatar` 是全场景唯一裸 `MeshStandardMaterial`（无贴图/无蒙皮），program key 唯一，首次出现要编 2 条管线（render+shadow，实测 +2 programs / 31 ms 帧）。`game.warmupEnemies()` 在 boot 遮罩期间渲染 3 帧；同时把 capsule/sphere 提为模块级共享几何（别再给每个 mob `new CapsuleGeometry`）。预热后新建敌人 programs delta = 0。详见 STATUS P293。
 - **P292（2026-12-03）**：连发卡顿修复 —— 每发弹着灰尘（16 个独立 node material）首次绘制触发 WebGPU 编译，前十发每次 60–71 ms 长任务。`game.warmupFx()` 在 boot 遮罩期间轮遍 dust/spark 池，实测 longtask 7→0、p99 66.2→39.6 ms。残余尖峰经 CDP 采样确认是平台噪声。详见 STATUS P292。
 - **P291（2026-12-03）**：换枪卡顿修复 —— 首次绘制新枪的 WebGPU pipeline 编译会让换枪后 0.2–0.5 s 出现 110–150 ms 帧尖峰（不是 GLB 预加载、不是 buildWeapon CPU）。`main.ts` 在 boot 遮罩期间调 `game.warmupWeapons()` 把四把枪各渲染 3 帧，实测 max 149.8→33.8 ms、零 >40 ms 尖峰。首次开火已审计无同类问题。详见 STATUS P291。
 - **P285（2026-12-03）**：角色踏水涟漪已落地 —— `src/render/FootRipple.ts`（64 m 局部高度场，compute ping-pong，零 draw call）+ `WaterMaterial.ts` 法线/白沫接入 + `TerrafrontGame.ts` 步态相位触发（`legCycles` 跨半周期 + `waterLevel−me.y ∈ (0.02,1.6)`）。probe 实测自动触发、零报错；幅度观感待 owner 目视。详见 STATUS P285。

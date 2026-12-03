@@ -98,6 +98,11 @@ export interface TerrafrontGame {
   /** P292: cycle the impact dust/spark pools once behind the boot overlay so
    *  the first hit of a burst doesn't pay a ~60 ms shader compile. */
   warmupFx(): Promise<void>;
+  /** P293: draw one enemy behind the boot overlay. `EnemyAvatar` is the only
+   *  plain (unmapped, unskinned) MeshStandardMaterial in the scene, so its
+   *  render+shadow pipelines do not exist until the first zombie is on screen —
+   *  which is the same moment the player first shoots at one. */
+  warmupEnemies(): Promise<void>;
   /** Trigger-to-first-round posture gate, seconds. 0.07 = responsive, 0.22 = upstream. */
   raiseReadyMs(): number;
   setRaiseReady(seconds: number): void;
@@ -1051,6 +1056,22 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       for (let i = 0; i < 20; i++) tracers.impact(p, false, 0);
       await engine.settle(3);
       tracers.update(2, []);
+    },
+    // P293 — first-encounter stutter. Verified cost: building one fresh enemy
+    // material pair adds 2 programs (render + shadow) and lands a ~15–30 ms
+    // frame; on a slower GPU that is a visible hitch, and it fires the first
+    // time a zombie is drawn. Put one in front of the camera behind the overlay
+    // so later enemies reuse the cached pipelines.
+    warmupEnemies: async () => {
+      const dir = new Vector3();
+      camera.getWorldDirection(dir);
+      const gx = camera.position.x + dir.x * 5;
+      const gz = camera.position.z + dir.z * 5;
+      const probe = new EnemyAvatar(0);
+      probe.group.position.set(gx, terrainHeight(gx, gz), gz);
+      scene.add(probe.group);
+      await engine.settle(3);
+      scene.remove(probe.group);
     },
     raiseReadyMs: () => Math.round(raiseReady * 1000),
     setRaiseReady: (seconds) => {

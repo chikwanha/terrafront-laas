@@ -126,6 +126,8 @@ async function boot(): Promise<void> {
   // P292: same idea for impact dust/spark materials — a 10-round burst used
   // to compile one new shader per hit, stuttering for its first second.
   await game.warmupFx();
+  // P293: enemy render/shadow pipelines (unique plain MeshStandardMaterial).
+  await game.warmupEnemies();
   bootUI.hide();
   hooks.ready = true;
   // eslint-disable-next-line no-console

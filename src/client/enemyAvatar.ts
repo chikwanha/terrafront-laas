@@ -20,6 +20,13 @@ const HEAD_R = 0.21;
 const HEAD_Y = 1.62;
 const DEAD_TILT = 1.35;
 
+/** P293: one geometry for every enemy. Each mob used to build its own capsule
+ *  and sphere, so a spawn wave uploaded a fresh pair of vertex buffers mid-play
+ *  and nothing could be reused. Materials stay per-instance (per-id hue + hit
+ *  flash), but geometry is immutable and safe to share. */
+const BODY_GEO = new CapsuleGeometry(BODY_R, BODY_H, 6, 12);
+const HEAD_GEO = new SphereGeometry(HEAD_R, 12, 9);
+
 /** Sickly green, distinct from the player's blue-grey soldier tint. */
 const ALIVE_COLOR = new Color(0x6f8f52);
 const DEAD_COLOR = new Color(0x3b4138);
@@ -39,11 +46,11 @@ export class EnemyAvatar {
   constructor(id: number) {
     this.bodyMat = new MeshStandardMaterial({ color: ALIVE_COLOR.clone(), roughness: 0.9, metalness: 0 });
     this.headMat = new MeshStandardMaterial({ color: ALIVE_COLOR.clone(), roughness: 0.9, metalness: 0 });
-    this.body = new Mesh(new CapsuleGeometry(BODY_R, BODY_H, 6, 12), this.bodyMat);
+    this.body = new Mesh(BODY_GEO, this.bodyMat);
     this.body.position.y = 0.85;
     this.body.castShadow = true;
     this.body.receiveShadow = true;
-    this.head = new Mesh(new SphereGeometry(HEAD_R, 12, 9), this.headMat);
+    this.head = new Mesh(HEAD_GEO, this.headMat);
     this.head.position.y = HEAD_Y;
     this.head.castShadow = true;
     this.head.receiveShadow = true;

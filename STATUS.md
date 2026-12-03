@@ -124,6 +124,13 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P293 — 命中敌人的卡顿：首次绘制敌人触发 pipeline 编译（user: "检查一下命中敌人时有没有卡顿"）。** DONE (functional).
+- 结论分两半：**命中动作本身不卡**；**第一次把敌人画出来要付编译钱**，而这一帧正好是玩家第一次开枪打它的那一帧。
+- 命中路径实测（`tools/probe-mob-hit-stutter.mjs`，headed + rAF 逐帧 + 包 `onMobHit`/`onImpact`/`audio.impact` 打点）：连打 4–6 发，`longtask >50 ms` 恒为 **0**；`mobHit → impact → flesh sfx` 三个事件同帧落地；40–50 ms 的偶发尖峰有 2/3 落在**没有任何命中事件**的帧上，p50 16.9–19.8 ms（同期机器噪声，非命中路径）。`hitmark`/`toast` 只改 DOM 文本，`avatar.hit()` 只改材质颜色（uniform，不换 program）。
+- 敌人首次绘制的编译代价（`tools/probe-enemy-compile-cost.mjs`，拿真实 `EnemyAvatar` 构造器 + 强制新 program key）：`renderer.info.memory.programs` **+2**（render + shadow），落地帧 **31 ms**（基线 14–20 ms）。`EnemyAvatar` 是全场景**唯一**用裸 `MeshStandardMaterial`（无贴图、无蒙皮）的物件，program key 天然唯一 → 第一次出现必编译。
+- 修：① `main.ts` 在 boot 遮罩期间调 `game.warmupEnemies()`，把一只敌人放到相机前 5 m 渲染 3 帧再移除（同 P291/P292 手法）；② `enemyAvatar.ts` 的 capsule/sphere 提为模块级共享几何（原来每个 mob 各建一份，刷怪时上传一批新 VBO；材质仍 per-instance，因为要 per-id 色相 + 命中闪白）。
+- 验证：预热后新建一只敌人 `programs 345 → 345`（**+0**），命中复测仍 `longtask 0`、p50 16.9 ms、零 console 错误；`npx tsc --noEmit` + `npm run build` 通过。
+
 **P292 — 连发卡顿：弹着灰尘材质首次绘制（user: "开火过程中好像有卡顿"）。** DONE (functional).
 - 诊断（`tools/probe-first-shot-stutter.mjs` 的 `HOLD=1` + CDP longtask observer）：长按 2.2 s，前十发每次 ground impact 后紧跟一个 **60–71 ms 主线程长任务**（共 7 个）；patch 证实 `tracers.impact()` 自身只有 **0.1 ms**，卡顿发生在首次**绘制** dust 的 WebGPU pipeline 编译。`puff()` 给 16 张 dust 卡各自独立的 node material（life/tint uniform），所以池轮完之前每发都付一次。
 - 修：`game.warmupFx()` 在 boot 遮罩期间打 20 次 impact 轮遍池子，渲染 3 帧后 `tracers.update(2, [])` 清掉预热烟尘。只碰特效池，弹药/网络/相机一概不动。
