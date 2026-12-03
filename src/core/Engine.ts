@@ -10,6 +10,7 @@ import { buildRequiredLimits } from './Diagnostics';
 import { installMaterialKeyMemo } from '../render/ThreePatches';
 import { installPositionInvariance } from '../render/VegPrepass';
 import { GpuProfiler } from './GpuProfiler';
+import { watchPipelines } from './PipelineWatch';
 import type { EngineStats, LaasHooks } from './Hooks';
 import type { LaasParams } from './Params';
 
@@ -158,6 +159,8 @@ export class Engine {
       this.renderer.render(this.scene, this.camera);
     }
     const c2 = performance.now();
+    // P294: flag any pipeline that three compiles after boot (lazy = stutter).
+    watchPipelines(this.renderer);
     this.stats.counters['cpu.updateMs100'] = Math.round((c1 - c0) * 100);
     this.stats.counters['cpu.submitMs100'] = Math.round((c2 - c1) * 100);
     this.collectStats(rawDt);

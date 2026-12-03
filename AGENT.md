@@ -125,6 +125,18 @@ docs/            THREE-NOTES / DELTA / DEVIATIONS
    encoder 墙钟跨度（含依赖停顿），排序用它、结论用墙钟 fps + ablate 差值；
    像素等价检查必须 `--framealign N --wind 0 --lockexp 1`；headless fps ≠ 吞吐
    （CPU submit 提前跑）。
+8. **管线预热是新增可视内容的强制项（BINDING，2026-12-03 用户要求
+   "以后要避免这种编译导致的卡顿问题"）**：任何"游戏里第一次出现"的材质 /
+   网格 / compute kernel，three 都会在它**首次被绘制或首次被 dispatch 的那一帧**
+   现编 pipeline，玩家体感就是一次卡顿。已知案例：换枪 110–150 ms（P291）、
+   首发弹着灰尘 60–71 ms（P292）、首次看到敌人 31 ms（P293）、首次涉水水花
+   97 ms / +2 programs（P294）。
+   - 新增这类东西 → 在 `main.ts` boot 遮罩期间加一个 `game.warmupXxx()`，
+     渲染/派发 2–3 帧，然后把它从场景里清掉或挪到画面外。
+   - 验证不能靠"我觉得没卡"：`window.__pipewatch` 会在 boot 后统计
+     `renderer.info.memory.programs`，**任何 mid-play 增长都会 console.warn**
+     并记下当时帧耗时；`node tools/probe-lazy-pipelines.mjs` 是一键审计
+     （地面射击 / 弹孔 / 水花 / 击杀各跑一遍，要求 `mid-play compiles: 0`）。
 
 ---
 
@@ -158,6 +170,7 @@ docs/            THREE-NOTES / DELTA / DEVIATIONS
   空气透视/GI 反弹光，全部自动保存+可导出）、反光旋钮覆盖全地表材质、
   两个远景壳开关、GI 确认为日间投影填充主因；P256–P259 射击后坐/弹药
   同步/自投影/火把环境照明修复（细节见 STATUS.md）。
+- **P294（2026-12-03）**：编译卡顿的"免疫机制" —— `src/core/PipelineWatch.ts` 每帧比 `renderer.info.memory.programs`，boot 后任何增长都 console.warn + 记帧耗时（`window.__pipewatch`）；`tools/probe-lazy-pipelines.mjs` 一键审计（地面/弹孔/水花/击杀）。首次运行立刻抓到**水花 compute kernel 首次 dispatch +2 programs / 97 ms 帧**，用 `game.warmupSplash()` 预热。规则写进 AGENT §4-8。详见 STATUS P294。
 - **P293（2026-12-03）**：命中敌人的卡顿 —— 命中动作本身零长任务；真凶是**敌人首次绘制**：`EnemyAvatar` 是全场景唯一裸 `MeshStandardMaterial`（无贴图/无蒙皮），program key 唯一，首次出现要编 2 条管线（render+shadow，实测 +2 programs / 31 ms 帧）。`game.warmupEnemies()` 在 boot 遮罩期间渲染 3 帧；同时把 capsule/sphere 提为模块级共享几何（别再给每个 mob `new CapsuleGeometry`）。预热后新建敌人 programs delta = 0。详见 STATUS P293。
 - **P292（2026-12-03）**：连发卡顿修复 —— 每发弹着灰尘（16 个独立 node material）首次绘制触发 WebGPU 编译，前十发每次 60–71 ms 长任务。`game.warmupFx()` 在 boot 遮罩期间轮遍 dust/spark 池，实测 longtask 7→0、p99 66.2→39.6 ms。残余尖峰经 CDP 采样确认是平台噪声。详见 STATUS P292。
 - **P291（2026-12-03）**：换枪卡顿修复 —— 首次绘制新枪的 WebGPU pipeline 编译会让换枪后 0.2–0.5 s 出现 110–150 ms 帧尖峰（不是 GLB 预加载、不是 buildWeapon CPU）。`main.ts` 在 boot 遮罩期间调 `game.warmupWeapons()` 把四把枪各渲染 3 帧，实测 max 149.8→33.8 ms、零 >40 ms 尖峰。首次开火已审计无同类问题。详见 STATUS P291。

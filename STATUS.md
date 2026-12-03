@@ -124,6 +124,13 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P294 — 把"编译卡顿"变成可自动发现的问题（user: "以后要避免这种编译导致的卡顿问题"）。** DONE (functional).
+- 新增 `src/core/PipelineWatch.ts`：每帧读 `renderer.info.memory.programs`（3 次整数比较，无分配），boot 完成后 `armPipelineWatch()`；**任何 mid-play 的 program 增长 = 惰性编译**，立刻 `console.warn` 并记录当时帧耗时。状态挂在 `window.__pipewatch`（`events / frames / maxDt`）。
+- 一键审计探针 `tools/probe-lazy-pipelines.mjs`：依次跑地面射击 / 向上射击（弹孔）/ 水花 / 击杀，要求输出 `mid-play compiles: 0`。
+- 首次运行就抓到真问题：**第一次水花编译 +2 programs，该窗口出现 97.2 ms 帧**（`FootSplash.spawn()` 和 `update()` 各派发一个 compute kernel，compute pipeline 首次 dispatch 才建）。修：`game.warmupSplash()` 在 boot 遮罩期间把一簇水花派发到相机下方 1 km（`frustumCulled = false` 仍会被编码，所以 pipeline 会建，但画面上永远看不到），并用 40 次 0.05 s update 把 1.6 s 寿命走完再交还控制权。
+- 验证：修复后同一探针 `mid-play compiles: 0`（地面/弹孔/水花/击杀全部零增长），零 console 错误；typecheck + build 通过。
+- 规则化：AGENT.md §4 新增第 8 条「管线预热是新增可视内容的强制项」，写清案例、做法和验证命令，避免下一个材质又把同类卡顿带回来。
+
 **P293 — 命中敌人的卡顿：首次绘制敌人触发 pipeline 编译（user: "检查一下命中敌人时有没有卡顿"）。** DONE (functional).
 - 结论分两半：**命中动作本身不卡**；**第一次把敌人画出来要付编译钱**，而这一帧正好是玩家第一次开枪打它的那一帧。
 - 命中路径实测（`tools/probe-mob-hit-stutter.mjs`，headed + rAF 逐帧 + 包 `onMobHit`/`onImpact`/`audio.impact` 打点）：连打 4–6 发，`longtask >50 ms` 恒为 **0**；`mobHit → impact → flesh sfx` 三个事件同帧落地；40–50 ms 的偶发尖峰有 2/3 落在**没有任何命中事件**的帧上，p50 16.9–19.8 ms（同期机器噪声，非命中路径）。`hitmark`/`toast` 只改 DOM 文本，`avatar.hit()` 只改材质颜色（uniform，不换 program）。

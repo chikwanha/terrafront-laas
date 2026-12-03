@@ -103,6 +103,10 @@ export interface TerrafrontGame {
    *  render+shadow pipelines do not exist until the first zombie is on screen —
    *  which is the same moment the player first shoots at one. */
   warmupEnemies(): Promise<void>;
+  /** P294: dispatch the foot-splash compute kernels once. Found by the program
+   *  watch: the first splash of a session compiled 2 compute pipelines and cost
+   *  a 97 ms frame — the first time the player wades into water. */
+  warmupSplash(): Promise<void>;
   /** Trigger-to-first-round posture gate, seconds. 0.07 = responsive, 0.22 = upstream. */
   raiseReadyMs(): number;
   setRaiseReady(seconds: number): void;
@@ -1072,6 +1076,18 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       scene.add(probe.group);
       await engine.settle(3);
       scene.remove(probe.group);
+    },
+    // P294 — first-wade stutter. `spawn()` and `update()` each dispatch a compute
+    // kernel, and a compute pipeline is built on the FIRST dispatch: measured
+    // +2 programs and one 97 ms frame on the first splash of a session. Dispatch
+    // both once behind the overlay. The burst is parked 1 km below the camera, so
+    // it is encoded (the mesh has frustumCulled = false) but never on screen; the
+    // extra updates drain its 1.6 s life before the player gets control.
+    warmupSplash: async () => {
+      splash.spawn(renderer, camera.position.x, camera.position.y - 1000, camera.position.z, 1);
+      await engine.settle(3);
+      for (let i = 0; i < 40; i++) splash.update(renderer, camera, 0.05);
+      await engine.settle(2);
     },
     raiseReadyMs: () => Math.round(raiseReady * 1000),
     setRaiseReady: (seconds) => {

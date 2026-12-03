@@ -10,6 +10,7 @@ import {
 } from './core/Diagnostics';
 import { Engine } from './core/Engine';
 import { initHooks } from './core/Hooks';
+import { armPipelineWatch } from './core/PipelineWatch';
 import { parseCamString, parseParams } from './core/Params';
 import { WorldSeed } from './core/Seed';
 import { buildGalleryScene } from './debug/GalleryScene';
@@ -128,8 +129,14 @@ async function boot(): Promise<void> {
   await game.warmupFx();
   // P293: enemy render/shadow pipelines (unique plain MeshStandardMaterial).
   await game.warmupEnemies();
+  // P294: foot-splash compute kernels (first dispatch only happens in water).
+  await game.warmupSplash();
   bootUI.hide();
   hooks.ready = true;
+  // P294: from here on, any new shader program is a lazy compile the player
+  // will feel. The watch logs it with the frame time so the next one is found
+  // by measurement instead of by "it stuttered when I did X".
+  armPipelineWatch();
   // eslint-disable-next-line no-console
   console.log('[terrafront-laas] ready');
 }
