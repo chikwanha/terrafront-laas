@@ -123,9 +123,14 @@ const CORE_RGB: [number, number, number] = [1.0, 0.46, 0.17];
  *  +4 unit head start, and the old 11-unit core only cleared it by 6 in red —
  *  which is why a round fired at open sky came out blue while the same round
  *  against dark ground or at night stayed yellow. The core has to beat the
- *  sky's own chroma, not merely be warm. */
-const BODY_GAIN = 3.4;
-const CORE_GAIN = 20.0;
+ *  sky's own chroma, not merely be warm.
+ *
+ *  P295: core 20 → 26, body 3.4 → 3.6 (owner: "曳光弹稍微亮点"). Only the core
+ *  moves much: it is the part that reads at range, and it is the one channel
+ *  AgX can push to white without losing the orange body. Raising BODY_GAIN
+ *  instead widens the streak and flattens the taper. */
+const BODY_GAIN = 3.6;
+const CORE_GAIN = 26.0;
 
 const Z_AXIS = new Vector3(0, 0, 1);
 /** Scratch point for advancing the trailing bead through the shared integrator

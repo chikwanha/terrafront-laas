@@ -124,6 +124,11 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P295 — 曳光弹稍提亮（user: "先调增益，曳光弹稍微亮点"）。** DONE (owner 目视待回).
+- 只动 `src/client/tracers.ts` 两个 HDR 增益：`CORE_GAIN 20 → 26`（+30%，细芯，射程上真正看得见的那部分）、`BODY_GAIN 3.4 → 3.6`（+6%，只轻抬外焰避免线变粗、锥度塌掉）。
+- 为什么不是提 body：bloom 是全局单阈值（PostStack `bloom(taaed, 0.28, 0.45, 1.5)`），提 body 会让整条线变宽变平；提 core 只加亮芯部，且 core 已远超阈值，不会引入新的裁剪风险。
+- 验证：typecheck + build 通过；`probe-lazy-pipelines.mjs` 四段审计 `mid-play compiles: 0`、零 console 错误。观感待 owner 目视（不满意就只回调 `CORE_GAIN` 一个数）。
+
 **P294 — 把"编译卡顿"变成可自动发现的问题（user: "以后要避免这种编译导致的卡顿问题"）。** DONE (functional).
 - 新增 `src/core/PipelineWatch.ts`：每帧读 `renderer.info.memory.programs`（3 次整数比较，无分配），boot 完成后 `armPipelineWatch()`；**任何 mid-play 的 program 增长 = 惰性编译**，立刻 `console.warn` 并记录当时帧耗时。状态挂在 `window.__pipewatch`（`events / frames / maxDt`）。
 - 一键审计探针 `tools/probe-lazy-pipelines.mjs`：依次跑地面射击 / 向上射击（弹孔）/ 水花 / 击杀，要求输出 `mid-play compiles: 0`。
