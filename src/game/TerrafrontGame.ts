@@ -54,6 +54,7 @@ import {
 } from '../shared/camera.js';
 import { SEA_LEVEL, terrainHeight, waterLevel } from '../shared/terrain.js';
 import { footRipple } from '../render/FootRipple';
+import { footSplash } from '../render/FootSplash';
 
 import { Avatar, TORCH_ADAPT_MIN, preloadAvatarModel, setStandAimFade, setTorchAdaptation, tintFor } from '../client/player.js';
 import { MuzzleFx } from '../client/muzzleFx.js';
@@ -235,6 +236,8 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   // cycle) ONLY when the feet are below the baked water surface. The compute
   // tick is registered once here and sleeps while the field is idle.
   const ripples = footRipple();
+  const splash = footSplash();
+  scene.add(splash.mesh);
   let lastFootHalf = Math.floor(meAvatar.legCycles * 2);
 
   // ---------------------------------------------------------------- weapon state
@@ -790,9 +793,13 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       if (meAlive && depth > 0.02 && depth < 1.6 && mySpeed > 0.25) {
         const gain = Math.min(1, mySpeed / 2.2);
         ripples.addDrop(me.x, me.z, 2.2 + gain * 0.8, -0.22 - gain * 0.16);
+        // P285b: airborne droplets at the same footfall — the ring alone
+        // reads as "something moved", the splash reads as "a boot hit water".
+        splash.spawn(renderer, me.x, waterY, me.z, 0.85 + gain * 0.45);
       }
     }
     ripples.tick(renderer);
+    splash.update(renderer, camera, dt);
 
     // Remote players and authority-owned mobs. Faithful terrafront main.ts
     // port (P260): the simplified first-pass sync dropped the death pose, the
@@ -1025,6 +1032,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       rippleDrop: (x: number, z: number, radius?: number, strength?: number) =>
         ripples.addDrop(x, z, radius, strength),
       rippleStats: () => ripples.stats(),
+      // P285b QA: fire a splash burst directly and read its scheduler state.
+      splashSpawn: (x: number, waterY: number, z: number, power?: number) =>
+        splash.spawn(renderer, x, waterY, z, power),
+      splashStats: () => splash.stats(),
       freezeTruth: (v?: boolean) => {
         if (typeof v === 'boolean') truthFrozen = v;
         return truthFrozen;

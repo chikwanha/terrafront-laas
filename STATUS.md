@@ -134,6 +134,15 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 - QA：`window.terrafront.rippleDrop(x,z,radius,strength)` / `rippleStats()`。
 - 待确认：涟漪幅度/白沫强度观感（owner 实机目视）；D3D12/Dawn 启动抖动仍在（未改动的基线也复现，探针已重试）。
 
+**P285b — 踏水水花（owner: "没看到有水体交互和水花"）。** DONE (functional; owner visual review pending).
+- 根因 1（看不到涟漪）：首个探针没在 teleport 前 `freezeTruth(true)`，服务器 30 Hz 权威把身体拉回出生点 `[-188,109]` 的**干地**，注入点根本没水。修：探针先冻结权威再传送，实测站位 `[-6.73,25.11]` 水深 0.295 m，与注入中心一致。
+- 根因 2（真的没水花）：P285 只做了涟漪法线 + 白沫，**没有飞溅水珠**——环装扰动读起来是"水面动了"，不是"靴子拍进水里"。
+- 案例：three.js 官方 `webgpu_compute_particles.html`（MIT，instancedArray + compute + billboard）+ 项目自己的 `gpu/passes/Particles.ts` 惯例。新 `src/render/FootSplash.ts`：512 粒子环形池，每次脚落 spawn 32 颗（16 次回绕），compute 重力积分（9.8 m/s²）、0.42–0.8 s 寿命、落到水面即死；一个 InstancedMesh 相机朝向 lit quad（MeshStandardNodeMaterial，守 §9），软边 alpha + 临死淡出，微自发光守 no-black-shadows。新增 1 个 draw call；`live` 归零后 update 直接返回，空闲不占 GPU。
+- 接入：同一个 `legCycles` 半周期触发点 spawn（水深/速度门控共用）；`splash.update()` 紧跟 `ripples.tick()`。QA：`splashSpawn()` / `splashStats()`。
+- 坑：探针第二次 attempt 的 `page.click('#play')` 因 device-lost 残留抛异常，重试循环只接了返回值没接异常 —— 加 try/catch 把它当可重试失败。
+- 验证：`node tools/probe-foot-ripple.mjs` 通过 —— 站位水深 0.295 m、涟漪帧 2→21、手动水花 live 60→41、等睡眠后按 W 2.5 s：涟漪帧 172→274 自动增长且水花 cursor 32→160（4 次脚落各 spawn 一簇）、零 console 错误。截图 `.shots/foot-ripple-<stamp>-wading.png` 交 owner 目视。
+- 待确认：水花大小/数量与涟漪幅度观感（owner 实机目视）。
+
 **P278 — 边界从方块空气墙改成圆盘 + 浓雾收口（user: "先修A，然后当接近边界时，视角就会渐渐出现浓雾，直到浓雾完全遮盖视线"）。** DONE.
 - 旧边界是 `clampToWorld()` 逐轴夹紧到 `WORLD_HALF − 10 = ±562`，**方形**：轴向 562 停住、对角线能走到 795；而且 16 个方向里只有 +x 附近两处是先被深水挡住，其余都是在**干燥地面**上凭空停住。植被又在 560 就没了，所以玩家看得见"前面还有地"。
 - 改成半径夹紧：新增 `PLAY_RADIUS = 470`（`shared/terrain.js`，`ISLAND_RADIUS` 现在指向它）。360° 实测全部停在 r=460.0（radius − margin 10），无死角。深水后拉逻辑保留（39°–53° 扇区 236 m 就有湖，天然岸线先拦住）。

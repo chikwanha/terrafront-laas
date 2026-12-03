@@ -71,22 +71,41 @@ async function attempt(n) {
   });
   if (!spot) return done({ ok: false, attempt: n, err: 'no shallow-water spot found' });
 
-  // Stand at the spot's bank so the water surface is in frame. The authority
-  // can pull the body back after a teleport, so inject at the CURRENT patch
-  // centre (which is where the body actually is) — that puts the ring right
-  // under the camera and inside the 64 m field patch.
+  // Freeze the authority BEFORE teleporting: otherwise the 30 Hz truth packet
+  // drags the body back to spawn (the previous probe ended up at [-188,109],
+  // a dry map edge, so the injected ring had no water to show on).
+  await page.evaluate(() => window.terrafront.freezeTruth(true));
   await page.evaluate(({ x, z }) => {
     window.terrafront.teleport(x, z);
   }, spot);
-  await page.waitForTimeout(200);
+  await page.waitForTimeout(280);
+  const stance = await page.evaluate(({ x, z }) => {
+    const s = window.terrafront.rippleStats();
+    const hf = window.__laasDbg.engine.heightfield;
+    const d = hf.waterYAtCpu(s.centre[0], s.centre[1]) - hf.heightAtCpu(s.centre[0], s.centre[1]);
+    return { wanted: [x, z], centre: s.centre, depth: d };
+  }, spot);
   const start = await page.evaluate(() => {
     const s = window.terrafront.rippleStats();
     window.terrafront.rippleDrop(s.centre[0], s.centre[1], 2.6, -0.42);
     return window.terrafront.rippleStats();
   });
-  await page.evaluate(() => window.__laas.settle?.(24));
+  // Fire an explicit splash burst at the SAME point so the still frame shows
+  // airborne droplets, not just the (subtle) normal perturbation.
+  const splashStart = await page.evaluate(() => {
+    const s = window.terrafront.rippleStats();
+    const hf = window.__laasDbg.engine.heightfield;
+    const waterY = hf.waterYAtCpu(s.centre[0], s.centre[1]);
+    window.terrafront.splashSpawn(s.centre[0], waterY, s.centre[1], 1.1);
+    return window.terrafront.splashStats();
+  });
+  await page.evaluate(() => window.__laas.settle?.(16));
   const end = await page.evaluate(() => window.terrafront.rippleStats());
+  const splashEnd = await page.evaluate(() => window.terrafront.splashStats());
 
+  // Mid-flight shot: droplets peak ~0.2 s after spawn, so capture a few
+  // frames later than the ring (which is already visible at t=0).
+  await page.waitForTimeout(180);
   await page.screenshot({ path: shot('wading') });
 
   // Real-gait check: wake the field, wait for it to sleep, then walk forward
@@ -98,17 +117,23 @@ async function attempt(n) {
   await page.waitForTimeout(2500);
   await page.keyboard.up('KeyW');
   const walked = await page.evaluate(() => window.terrafront.rippleStats());
+  const walkedSplash = await page.evaluate(() => window.terrafront.splashStats());
 
   const fatal = errors.filter((e) => /DXGI_ERROR_DEVICE_HUNG|device lost|validation|TSL/i.test(e));
   return done({
-    ok: fatal.length === 0 && walked.frame > asleep.frame,
+    ok: fatal.length === 0 && walked.frame > asleep.frame
+      && walkedSplash.cursor !== splashEnd.cursor,
     attempt: n,
     spot,
+    stance,
     stats: {
       start, end, framesAdvanced: end.frame - start.frame,
+      splashStart, splashEnd,
       asleep: { frame: asleep.frame, wake: asleep.wake },
       walked: { frame: walked.frame, wake: walked.wake },
+      walkedSplash,
       gaitTriggered: walked.frame > asleep.frame,
+      splashByGait: walkedSplash.cursor !== splashEnd.cursor,
     },
     errors,
     shot: shot('wading'),
@@ -117,7 +142,13 @@ async function attempt(n) {
 
 let result = null;
 for (let n = 1; n <= ATTEMPTS; n++) {
-  result = await attempt(n);
+  try {
+    result = await attempt(n);
+  } catch (e) {
+    // A device-lost mid-run can leave #play inert or throw from page.click;
+    // treat it as a retryable attempt instead of killing the probe.
+    result = { ok: false, attempt: n, thrown: String(e).slice(0, 300) };
+  }
   if (result.ok) break;
   console.error(`[attempt ${n}] failed:`, JSON.stringify(result).slice(0, 400));
 }
