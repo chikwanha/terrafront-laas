@@ -124,6 +124,13 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P308 — 自动曝光参数进 F1 面板（user: "这个自动曝光相关参数能放到调试面板里自定义吗"）。** DONE.
+- **10 个 `exp.*` 滑块**，全部实时生效、写入 debug-settings.json：`key`（测光基准）、`duskComp`（黄昏负补偿）、`comp`（全局曝光补偿）、`duskCap`（暮光上限）、`dayCap`（白天上限基数）、`skyGain`（天光上限增益）、`capScale`（上限总倍率）、`min`（最低增益）、`softK`（软上限带宽）、`adapt`（适应速度/帧）。面板 stat 区新增 `exposure key · cap · comp` 实时读数。
+- **P307 的补偿位置错了，已改**：原来缩 `key`，但 `raw = key/avgLum` 在黄昏早就顶在 ceiling 上，缩 key 不改变 `target`（实测 key 0.10→0.03 只让 p50 19→18）；改成乘 **测得的增益**（`PostStack.exposureComp`，位于 min/cap 之后），全亮度段都有效（duskComp 0.4→0 让 p50 46→66）。
+- 参数实体：`exposureTuning`（`TerrainScene.ts` 模块级导出，4 Hz 驱动）＋ `PostStack` 的 4 个 uniform（`exposureKey/Cap/Min/SoftK/Adapt/Comp`），都挂在 `__laasDbg`。
+- **注意**：面板会持久化到 debug-settings.json（默认 `persist:true`）。标定完要回写 `exposureTuning` 默认值并删掉快照里的 `exp.*` 键，否则快照会盖过源码默认值。
+- 探针：`tools/probe-exp-panel.mjs`（查行存在 → 拖滑块 → 读 uniform/像素中位数 → 查 autosave 快照 → 清理 `exp.*`）。
+
 **P307 — 黄昏整体偏亮，改测光（user: "太亮了，我建议还是调测光"）。** DONE (owner visual review pending).
 - **接受 P306 遗留的那条**：曝光上限抬高之后，测光会把黄昏重新归一化到中灰 —— 太阳离开地平线后的十分钟里画面**变亮**，而物理量全在下降。"太亮"就是这条，不是 ceiling 不够。
 - 加 `PostStack.exposureKey`（原本是 kernel 里写死的 `float(0.1)`），由 `TerrainScene` 按**太阳高度**驱动：太阳 +5.7° 以上 0.1，−1.1° ~ −8° 压到 **0.06（≈ −0.74 EV）**，−15° 以下回到 0.1（那时 `target` 本来就被夜间 ceiling 顶着，key 拿不回来也就没有副作用，P255 不动）。

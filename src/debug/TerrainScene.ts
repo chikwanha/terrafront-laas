@@ -51,10 +51,34 @@ const AMBIENT_FADE_BOTTOM = -0.18;
 const AMBIENT_FADE_SPAN = AMBIENT_FADE_TOP - AMBIENT_FADE_BOTTOM;
 
 /**
- * How far the metering key drops at dusk, as a fraction of the daylight key
- * (0.1 → 0.1·(1−0.4) = 0.06 ≈ −0.74 EV). See the driver in the update loop.
+ * Auto-exposure look controls, live-editable from the F1 panel (`exp.*` rows)
+ * and published on `__laasDbg.exposureTuning`.
+ *
+ * Why these are state and not constants: every one of them is a taste call
+ * (P304/P306/P307 were all just retunings of this curve), and tuning them used
+ * to mean edit → rebuild → relaunch → wait for dusk. Everything here is read by
+ * the 4 Hz clock driver, so a slider lands within 0.25 s. The GPU-side pieces
+ * (min gain, soft-ceiling band, adaptation rate) are uniforms on PostStack.
+ *
+ * Calibration belongs in `DEFAULT_*` values here once a look is signed off; the
+ * panel only writes debug-settings.json, so a tuned-but-unbaked value is one
+ * stale snapshot away from being reverted (see the panel's hint).
  */
-const DUSK_KEY_DROP = 0.4;
+export const exposureTuning = {
+  /** metering key in daylight — the mid-grey the frame is normalised to */
+  key: 0.1,
+  /** EV compensation at dusk, as a fraction of the metered gain (0.4 ≈ −0.74 EV) */
+  duskComp: 0.4,
+  /** global EV multiplier on top of the dusk term (1 = calibrated) */
+  comp: 1,
+  /** ceiling held through the twilight band (sun +5.7° … −8°) */
+  duskCap: 9.5,
+  /** daylight ceiling: base + skyGain·skyLevel^0.4 */
+  dayCap: 1.35,
+  skyGain: 2.65,
+  /** whole-curve multiplier — A/B the ceiling without editing the ramp */
+  capScale: 1,
+};
 
 export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
   const { engine, params, seed } = ctx;
@@ -347,7 +371,8 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
     // ~×2.2 under a full moon (the exponent lets a 5 % sky still adapt a bit).
     // P251: the night side carries the panel knob sky.expCapScale, gated so
     // daylight/twilight keeps the original curve.
-    const capBase = 1.35 + 2.65 * Math.pow(sunSky.skyLevel, 0.4);
+    const capBase =
+      exposureTuning.dayCap + exposureTuning.skyGain * Math.pow(sunSky.skyLevel, 0.4);
     const nightGate = 1 - Math.min(1, sunSky.skyLevel / 0.25);
     const ss = (e0: number, e1: number, x: number) => {
       const t = Math.min(1, Math.max(0, (x - e0) / (e1 - e0)));
@@ -390,7 +415,8 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
     const fall = ss(-0.34, -0.15, sunY); // 0 below -20 deg, 1 above -8.6
     const duskW = fall * (1 - rise);
     const nightCap = 1 + (sunSky.expCapScale - 1) * nightGate;
-    post.exposureCap.value = (capBase + (9.5 - capBase) * duskW) * nightCap;
+    post.exposureCap.value =
+      (capBase + (exposureTuning.duskCap - capBase) * duskW) * nightCap * exposureTuning.capScale;
 
     // P307 — dusk EXPOSURE COMPENSATION (the meter, not the ceiling).
     //
@@ -406,8 +432,15 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
     // pulled down through the twilight band and returned to nominal before the
     // moon takes over (below -15 deg `target` is pinned to the night ceiling, so
     // moving the key there changes nothing and P255 stays put).
+    // P308: the compensation multiplies the METERED GAIN, not the key. Scaling
+    // the key only bites while `key/avgLum` is still under the ceiling; at dusk
+    // the scene is dark enough that it sits above it, so the P307 slider went
+    // dead on exactly the minutes it existed for (verified: key 0.10 → 0.03
+    // moved the frame median 19 → 18, i.e. nothing).
     const keyComp = ss(0.10, -0.02, sunY) * (1 - ss(-0.14, -0.26, sunY));
-    post.exposureKey.value = 0.1 * (1 - DUSK_KEY_DROP * keyComp);
+    post.exposureKey.value = exposureTuning.key;
+    post.exposureComp.value =
+      exposureTuning.comp * (1 - exposureTuning.duskComp * keyComp);
   });
 
   // Authoritative packets correct the predicted clock; they never re-bake.
@@ -476,6 +509,8 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
     dayNight,
     forests: forestsRef,
     grassRing: grassRingRef,
+    // P308: live auto-exposure knobs (F1 panel `exp.*` rows)
+    exposureTuning,
   });
 
   ctx.progress(1, 'terrain ready');

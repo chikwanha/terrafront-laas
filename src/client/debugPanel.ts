@@ -197,6 +197,23 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
       gradeLocked?: boolean;
       /** P279 film-grain amplitude (0 = clean) */
       grainAmount: number;
+      /** P308 auto-exposure state (uniform nodes, live) */
+      exposureKey: { value: number };
+      exposureCap: { value: number };
+      exposureMin: { value: number };
+      exposureSoftK: { value: number };
+      exposureAdapt: { value: number };
+      exposureComp: { value: number };
+    };
+    /** P308: the JS-side auto-exposure curve, driven at 4 Hz by TerrainScene */
+    exposureTuning?: {
+      key: number;
+      duskComp: number;
+      comp: number;
+      duskCap: number;
+      dayCap: number;
+      skyGain: number;
+      capScale: number;
     };
   };
   const laas = (window as unknown as { __laasDbg?: LaasDbg }).__laasDbg;
@@ -233,6 +250,37 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     add({ key: 'sky.nightHaze', label: '夜间空气透视', min: 0, max: 1.5, step: 0.05,
       get: () => Number(sunSky.atmosphere.nightHaze.value),
       set: (v) => { sunSky.atmosphere.nightHaze.value = v; } });
+  }
+
+  // --- auto exposure -----------------------------------------------------------
+  // The curve is the one P304/P306/P307 kept retuning by hand. It is driven at
+  // 4 Hz (the cap/key write) plus live uniforms (min gain / soft-ceiling band /
+  // adaptation rate), so every row here lands while you watch the dusk ramp
+  // instead of after a rebuild. Colors: `exp.key` shifts the whole look; the
+  // rest shape the ramp only.
+  const postE = laas?.post;
+  const exp = laas?.exposureTuning;
+  if (postE && exp) {
+    add({ key: 'exp.key', label: '测光基准 key', min: 0.03, max: 0.25, step: 0.005,
+      get: () => exp.key, set: (v) => { exp.key = v; } });
+    add({ key: 'exp.duskComp', label: '黄昏负补偿', min: 0, max: 0.9, step: 0.02,
+      get: () => exp.duskComp, set: (v) => { exp.duskComp = v; } });
+    add({ key: 'exp.comp', label: '全局曝光补偿', min: 0.4, max: 2, step: 0.02,
+      get: () => exp.comp, set: (v) => { exp.comp = v; } });
+    add({ key: 'exp.duskCap', label: '暮光曝光上限', min: 1, max: 16, step: 0.1,
+      get: () => exp.duskCap, set: (v) => { exp.duskCap = v; } });
+    add({ key: 'exp.dayCap', label: '白天上限基数', min: 0.5, max: 4, step: 0.05,
+      get: () => exp.dayCap, set: (v) => { exp.dayCap = v; } });
+    add({ key: 'exp.skyGain', label: '天光上限增益', min: 0, max: 6, step: 0.05,
+      get: () => exp.skyGain, set: (v) => { exp.skyGain = v; } });
+    add({ key: 'exp.capScale', label: '上限总倍率', min: 0.3, max: 2, step: 0.02,
+      get: () => exp.capScale, set: (v) => { exp.capScale = v; } });
+    add({ key: 'exp.min', label: '最低增益', min: 0.05, max: 1, step: 0.01,
+      get: () => postE.exposureMin.value, set: (v) => { postE.exposureMin.value = v; } });
+    add({ key: 'exp.softK', label: '软上限带宽', min: 0, max: 0.8, step: 0.02,
+      get: () => postE.exposureSoftK.value, set: (v) => { postE.exposureSoftK.value = v; } });
+    add({ key: 'exp.adapt', label: '适应速度 /帧', min: 0.01, max: 0.3, step: 0.005,
+      get: () => postE.exposureAdapt.value, set: (v) => { postE.exposureAdapt.value = v; } });
   }
 
   // --- terrain specular --------------------------------------------------------
@@ -365,6 +413,8 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     <div class="grp"><h3>时间</h3>${bindings.filter((b) => b.key.startsWith('dn.')).map(rowHtml).join('')}</div>
     <div class="grp"><h3>天空 / 夜景</h3>${bindings.filter((b) => b.key.startsWith('sky.')).map(rowHtml).join('')}
       <label class="hint">改动 1 s 后自动保存到 debug-settings.json</label></div>
+    <div class="grp"><h3>自动曝光</h3>${bindings.filter((b) => b.key.startsWith('exp.')).map(rowHtml).join('')}
+      <label class="hint">key 越大越亮；黄昏负补偿越大越暗</label></div>
     <div class="grp"><h3>地形</h3>${bindings.filter((b) => b.key.startsWith('terrain.')).map(rowHtml).join('')}</div>
     <div class="grp"><h3>LAAS 渲染 / 音频（仅本次会话）</h3>${bindings.filter((b) => b.persist === false).map(rowHtml).join('')}
       <label><input type="checkbox" id="qa-grade-lock"> 锁定调色（不被时钟覆盖）</label></div>
@@ -587,6 +637,7 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
       `pos       ${p[0].toFixed(1)} / ${p[1].toFixed(1)} / ${p[2].toFixed(1)}\n` +
       `weapon    ${self?.weapon ?? '-'}\n` +
       `ammo      ${mag}\n` +
+      `exposure  key ${laas?.post?.exposureKey.value.toFixed(3)} · cap ${laas?.post?.exposureCap.value.toFixed(2)} · comp ${laas?.post?.exposureComp.value.toFixed(2)}\n` +
       `collide   ${collision}`;
   }, 250);
 

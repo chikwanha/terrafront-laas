@@ -111,6 +111,31 @@ export class PostStack {
    * compensation — see the driver in TerrainScene (P307).
    */
   readonly exposureKey = runiform(0.1);
+  /** Lowest gain the meter may settle on (protects a pitch-black frame). */
+  readonly exposureMin = runiform(0.18);
+  /**
+   * Soft-ceiling band as a fraction of the cap (P306). 0 = hard `min()`, which
+   * prints a kink; 0.35 is the polynomial smooth-min's blend width. Live
+   * uniform so the QA panel can show the difference.
+   */
+  readonly exposureSoftK = runiform(0.35);
+  /**
+   * Per-frame follow rate of the metering IIR at 60 fps. Exposed because
+   * "how fast the eye adapts" is a look decision and it also decides whether a
+   * frame-rate drop is visible (the rate is per FRAME, not per second).
+   */
+  readonly exposureAdapt = runiform(0.07);
+  /**
+   * Linear exposure compensation applied AFTER the meter and its ceiling.
+   *
+   * This is the photographic EV dial, and it is the only correct place for the
+   * dusk compensation: scaling the metering KEY (P307's first attempt) does
+   * nothing once the scene is dark enough that `key/avgLum` already sits above
+   * the ceiling — which is exactly where dusk lives, so the slider looked dead
+   * on the darkest minutes. Scaling the metered GAIN works at every level,
+   * ceiling or not.
+   */
+  readonly exposureComp = runiform(1);
   /**
    * Horizontal radius of the BODY, not the camera. The chase camera sits up to
    * ~5 m behind the shoulder anchor, so keying the boundary mist off
@@ -674,11 +699,19 @@ export class PostStack {
       // where the two meet.
       const raw = (this.exposureKey as unknown as NF).div(avgLum);
       const cap = this.exposureCap as unknown as NF;
-      const k = cap.mul(0.35);
+      // 1e-4 floor: softK = 0 (the panel's "hard clamp" end) must not divide by 0
+      const k = cap.mul(this.exposureSoftK as unknown as NF).max(1e-4);
       const h = clamp(float(0.5).add(cap.sub(raw).mul(0.5).div(k)), 0, 1);
-      const target = clamp(mix(cap, raw, h).sub(k.mul(h).mul(float(1).sub(h))), 0.18, cap);
+      const shaped = clamp(
+        mix(cap, raw, h).sub(k.mul(h).mul(float(1).sub(h))),
+        this.exposureMin as unknown as NF,
+        cap,
+      );
+      const target = shaped.mul(this.exposureComp as unknown as NF);
       const prev = this.exposureBuf.element(0);
-      this.exposureBuf.element(0).assign(mix(prev, target, 0.07));
+      this.exposureBuf.element(0).assign(
+        mix(prev, target, this.exposureAdapt as unknown as NF),
+      );
     })().compute(1);
     this.exposureKernel.setName('autoExposure');
 
