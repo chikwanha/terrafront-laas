@@ -122,6 +122,31 @@ const CAP_UNDER = 4096;
 const CAP_EX_R1 = 1024;
 const CAP_EX_R2 = 2048;
 
+/**
+ * P301 — the zero-count hide (P265) must not fight a fast flick.
+ *
+ * readStats() only runs every 20 frames and the readback itself takes a few
+ * more, so a group switched off while the camera looked away comes back up to
+ * ~0.4 s later. On the far rings that is invisible; on the extras/stones band
+ * it is not — those are 5–40 m objects the player is looking straight at, and
+ * "the rock vanished and then popped back in" is exactly what a 0.3 s hole
+ * looks like. Measured with tools/probe-veg-pop.mjs: a 120° flick hid 4 extra
+ * groups and the frame after the look-back still had all of them off for 16
+ * frames (~273 ms).
+ *
+ * The fix is directional, not temporal: turning is a signal that the player is
+ * about to see something new, so while the view direction moves faster than
+ * MOTION_FLICK_DEG per frame we (a) restore every hidden draw immediately —
+ * a hidden group costs one readback window to come back, a visible empty group
+ * costs ~30 µs — and (b) refuse to hide anything until the view has been still
+ * for MOTION_HOLD_FRAMES. HIDE_STREAK additionally requires a group to come
+ * back empty three readbacks in a row (~1 s) before it is switched off, so a
+ * single unlucky sample can never hide a group the player can see.
+ */
+const MOTION_FLICK_DEG = 1.2;
+const MOTION_HOLD_FRAMES = 32;
+const HIDE_STREAK = 3;
+
 const MAIN_GROUPS = 170;
 /**
  * Per-cascade caster groups: trees r1/r2 (48) + hero r0 (24) + extras/stones
@@ -322,6 +347,15 @@ export class Forests {
   private castBudget = CAST_CASCADES;
   private reading = false;
   private frame = 0;
+  /** P301: per-draw "came back empty N readbacks in a row" counter */
+  private hideStreak = new Uint8Array(0);
+  /** frames left in which the zero-count path must not hide anything */
+  private motionGuard = 0;
+  /** bumped whenever a flick forces every draw back on, so an in-flight
+   *  readback result from before the flick cannot hide anything again */
+  private hideEpoch = 0;
+  private dirNow = new Vector3();
+  private dirPrev = new Vector3(0, 0, 0);
   private hud: Record<string, number> = {};
 
   constructor(
@@ -456,6 +490,11 @@ export class Forests {
         mesh.layers.set(shadowLayer);
         (this.casters[shadowLayer - 2] ??= []).push(mesh);
       }
+      // P301: tag the draw with its compact-group id — the zero-count hide is
+      // per group, so "which group just went dark" is the only question worth
+      // asking when a pop-in is reported, and the scene graph had no answer.
+      mesh.userData.vegGroup = g;
+      mesh.userData.vegCascade = shadowLayer === null ? -1 : shadowLayer - 2;
       meshes.push(mesh);
       this.meshCascade[meshes.length - 1] =
         shadowLayer === null ? null : shadowLayer - 2;
@@ -727,6 +766,7 @@ export class Forests {
     // ~740 structural draws at any viewpoint.
     this.drawGroups = drawGroups;
     this.drawMeshes = meshes;
+    this.hideStreak = new Uint8Array(D);
     this.indirectAttr = new IndirectStorageBufferAttribute(indirectData, 5);
     for (let d = 0; d < D; d++) {
       (meshes[d] as Mesh).geometry.setIndirect(this.indirectAttr, d * 20);
@@ -1001,6 +1041,23 @@ export class Forests {
   update(renderer: Renderer, camera: PerspectiveCamera): void {
     this.camU.value.copy(camera.position);
     updateVegViewPos(camera);
+    // P301: a flick is a promise that new geometry is about to enter the
+    // frame — restore anything the zero-count path switched off before this
+    // frame is drawn, and keep the path from hiding again until the view
+    // settles. Cost while turning: the ~20-40 empty groups come back as
+    // ~30 µs draws each, which the hidden-group saving was never worth.
+    camera.getWorldDirection(this.dirNow);
+    if (this.dirPrev.lengthSq() > 0) {
+      const cosA = Math.min(1, Math.max(-1, this.dirNow.dot(this.dirPrev)));
+      const deg = (Math.acos(cosA) * 180) / Math.PI;
+      if (deg > MOTION_FLICK_DEG) {
+        if (this.motionGuard <= 0) this.restoreHiddenDraws();
+        this.motionGuard = MOTION_HOLD_FRAMES;
+      } else if (this.motionGuard > 0) {
+        this.motionGuard--;
+      }
+    }
+    this.dirPrev.copy(this.dirNow);
     this.projView.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     this.frustum.setFromProjectionMatrix(this.projView);
     const arr = this.planesU.array as Vector4[];
@@ -1058,12 +1115,29 @@ export class Forests {
     }
   }
 
+  /** P301: switch every draw the zero-count path hid back on. Casters stay
+   *  under the shadow budget's control (it owns their visibility). */
+  private restoreHiddenDraws(): void {
+    this.hideEpoch++;
+    this.hideStreak.fill(0);
+    if (!this.drawGroups || this.drawMeshes.length !== this.drawGroups.length) return;
+    for (let d = 0; d < this.drawMeshes.length; d++) {
+      const casc = this.meshCascade[d];
+      if (casc !== null && casc >= this.castBudget) continue;
+      const mesh = this.drawMeshes[d];
+      if (mesh && !mesh.visible) mesh.visible = true;
+      const twin = this.drawTwins[d];
+      if (twin && !twin.visible) twin.visible = true;
+    }
+  }
+
   /** HUD stats (throttled async readback of the group counters) */
   counterSnapshot(): Record<string, number> {
     return this.hud;
   }
 
   private async readStats(renderer: Renderer): Promise<void> {
+    const epoch = this.hideEpoch;
     try {
       const attr = (this.counters as unknown as { value: unknown }).value;
       const ab = await renderer.getArrayBufferAsync(
@@ -1085,11 +1159,33 @@ export class Forests {
       // rings/impostors/extras read as LOD load. Visible=false skips
       // traversal + matrix update + node-material frame update + the
       // encoded draw itself (~30 µs/draw), so empty groups cost nothing.
+      //
+      // P301: this readback is the reason a flick used to blink the
+      // extras/stones band out. Two guards now apply:
+      //  · if the view moved while the readback was in flight, the numbers
+      //    describe a frame the player is no longer looking at — drop them
+      //  · while the view is moving nothing may be hidden (motionGuard), and
+      //    after it settles a group must be empty HIDE_STREAK readbacks in a
+      //    row before it is switched off
+      if (this.hideEpoch !== epoch) return;
       if (this.drawGroups && this.drawMeshes.length === this.drawGroups.length) {
+        const mayHide = this.motionGuard <= 0;
         for (let d = 0; d < this.drawMeshes.length; d++) {
           const g = this.drawGroups[d];
+          // P301: the extras/stones band (groups 82..145) never participates.
+          // Measured at an ordinary viewpoint, 12–15 of the ~20 empty groups
+          // were boulders/slabs — the far LOD rings were almost never what got
+          // hidden, the rocks were. They are 5–40 m objects the player looks
+          // straight at, and each one costs a whole readback window (~0.3–0.5 s)
+          // to come back, which is exactly the reported "rock disappears and
+          // then reappears". Expenses, measured in the same session with
+          // tools/probe-veg-hide-cost.mjs: forcing all 52 extras draws on is
+          // 0.65 ms FASTER on mean frame time (the empty ones submit an
+          // indirect draw with count 0 and cost nothing) — so the hide bought
+          // no time here and cost the pop-in. Hero (146+), R1 trees (even
+          // groups) and understory (54..81) were already exempt.
           const near =
-            g >= 146 ||
+            g >= 82 ||
             (g < 48 && g % 2 === 0) ||
             (g >= 54 && g < 82);
           if (near) continue;
@@ -1100,9 +1196,15 @@ export class Forests {
           if (casc !== null && casc >= this.castBudget) continue;
           const mesh = this.drawMeshes[d];
           const empty = Math.min(counts[g] ?? 0, this.groupCaps[g] ?? 0) === 0;
-          if (mesh.visible !== !empty) mesh.visible = !empty;
+          if (!empty) {
+            this.hideStreak[d] = 0;
+          } else if (mayHide) {
+            this.hideStreak[d] = Math.min(255, (this.hideStreak[d] ?? 0) + 1);
+          }
+          const wantHide = empty && mayHide && (this.hideStreak[d] ?? 0) >= HIDE_STREAK;
+          if (mesh.visible !== !wantHide) mesh.visible = !wantHide;
           const twin = this.drawTwins[d];
-          if (twin && twin.visible !== !empty) twin.visible = !empty;
+          if (twin && twin.visible !== !wantHide) twin.visible = !wantHide;
         }
       }
       for (let g = 0; g < GROUPS; g++) {

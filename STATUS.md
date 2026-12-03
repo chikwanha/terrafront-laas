@@ -124,6 +124,14 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P301 — 视角快速转离再回来时，地上的石头会"消失再出现"（user 报告）。** DONE (owner visual review pending).
+- **根因不是剔除，是 P265 的空组隐藏**：`Forests.readStats()` 每 20 帧异步回读一次组计数器，`count == 0` 就把那组所有 draw 设 `visible = false`；恢复同样要等下一轮回读。实测（`tools/probe-veg-pop.mjs`）一次 120° 转头后，转回的第 0 帧仍有 4 个组是关着的，**要 16 帧（≈273 ms）才回来**——正好是肉眼能看到的一次"消失再出现"。
+- **石头正是被隐藏的主体**：普通机位静止后共有 33 个组被关，其中 **24 个是 boulders/slabs 组（82..145）**，R2 树只有 4 个、impostor 5 个。这套机制本意是省"空 draw"的 CPU 提交，结果省到的几乎全是玩家会盯着看的近景石头。
+- **修法一（根因）**：extras/stones 带（组 82..145）永久退出这套机制，与 hero（146+）、R1 树（偶数组）、灌木（54..81）同列。代价实测为 **0**：同会话对照（`tools/probe-veg-hide-cost.mjs`）把 52 个 extras draw 全部强制打开，平均帧时间反而快 0.65 ms（空组提交的是 count=0 的 indirect draw，GPU 直接丢弃）。
+- **修法二（兜底）**：剩下的远环加"转头保护"——相机单帧方向变化 > `MOTION_FLICK_DEG 1.2°` 就立刻恢复所有被隐藏的 draw，之后 `MOTION_HOLD_FRAMES 32` 帧内拒绝隐藏；且一组要连续 `HIDE_STREAK 3` 次回读为空才允许关。顺带把 caster 组（≥170，visible 归阴影预算管）也移出这个循环。
+- **修后实测**：静止 320 帧后仅 9 个隐藏组、全部是 R2 树与 impostor（组 33/35/37/39/52）；转头 120° → 0；**转回第 0 帧就是 0**。画面上石头不再有任何空窗。
+- 探针：`tools/probe-veg-pop.mjs`（逐帧统计被隐藏的 draw 与其 `userData.vegGroup`，按 `MOTION_FLICK_DEG` 判定转头）、`tools/probe-veg-hide-cost.mjs`（同会话 A/B 帧时间）。`mesh.userData.vegGroup / vegCascade` 为本次新增的诊断锚点。
+
 **P300 — 枪口火光照明加强 + 曳光弹加粗（user: "枪口焰火的照明效果现在太弱了…曳光弹也要更明显一点，轻微改粗一点"）。** DONE (owner visual review pending).
 - **枪口灯**：`FLASH_CANDELA 45 → 140`、`FLASH_RADIUS 16 → 22 m`。原因是灯被 `darkness²` 门控，黄昏（太阳 +0.5°）时 `darkness≈0.52` → 门只剩 **0.27**，45 cd 到手只有 12 cd，地面基本没变化。现在黄昏首帧约 38 cd，夜间满 140 cd。
 - **曳光弹**：宽度 `0.045 → 0.055 m`（+22%）、弹头 `0.05 → 0.062`、远处屏幕下限 `MIN_STREAK_PX 1.6 → 1.9 / MIN_HEAD_PX 2.2 → 2.6` px；增益 `BODY 3.6 → 4.0 / CORE 26 → 29`（只为让加宽的卡片不发灰，主杠杆是几何宽度）。
