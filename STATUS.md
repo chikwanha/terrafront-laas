@@ -124,6 +124,13 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P299 — 太阳盘的色相渐变（user: "现实里有太阳盘的色相变化？"）。** DONE (functional; owner visual review pending).
+- **现实里确实有，而且是纵向的**：AMS《Atmospheric Optical Phenomena and Radiative Transfer》原话是低太阳"a distinct color gradation from yellow at the top to red at the bottom"。原因是视线上下的**空气质量差**——1.6° 的盘在地平线附近，下缘穿过的空气比上缘多好几公里。我们原来整个盘只采**一个**透射率（日心方向），所以盘是单色的，看起来像贴纸。
+- 改成**逐像素** `sampleTransmittance(dir.y)`（`Atmosphere.backgroundNode()`）。实测太阳 −0.42°：上缘 `H23 S0.38 V0.97`（亮橙黄）→ 下缘 `H18 S0.72 V0.66`（深红、更暗）；太阳 +0.96° 时上 `S0.41` → 下 `S0.55`；+3.7° 时 `S0.39 → 0.60`。渐变的**方向、幅度、明度衰减**都与实拍一致。
+- 盘辐射度 `50×SUN_E → 30×SUN_E`：逐像素之后盘自带明度梯度，50 倍时低太阳整盘被 AgX 压回白色，色相还没出现就没了。30 倍下 +3.7° 盘心 `V0.96`、−0.4° 盘心 `V0.94`，不过曝又保持亮度。
+- 探针 `tools/probe-sun-disc-hue.mjs`（逐 2 px 打印盘的垂直剖面：sRGB + HSV）。
+- ⚠️ **探针机位必须在 play-disc 内**：`[0,400,1500]` / `[0,300,900]` 之类落在地图外，`edgeFog` 的**不透明雾卡**会盖住整个画面，量到的全是雾色（(165,178,188) 恒定值），会让人误判成"天空/太阳盘根本没渲染"。`p:[0,400,0]` 才测得到真东西。这一条踩了两小时。
+
 **P298 — 黄昏最后两块：反日方向的"金星带/地球本影"，与夕阳下的云底发灰（接 P297 的 "要不要接着做"）。** DONE (functional; owner visual review pending).
 - **金星带 + 地球本影**（`Atmosphere.skyColor()` 末尾，解析式）：这两样是"地球阴影投在天上"的**几何**现象，散射积分里根本没有——我们的 sky-view LUT 是一张绕太阳的方位角散射表，没有"这个方向后面的大气是否在本影里"的概念，所以反日方向只会从暖平滑过渡到中性灰。真实暮光是：地平线上一条**暗蓝灰带**（本影，顶边约 1.1× 太阳下沉角）+ 其上几度一条**粉带**（金星带，本影边缘之上的大气被红化的余晖照亮）。
   - `shadowTop = -sunY × 1.15`（sin 仰角），本影带在其下、金星带贴其上；乘两个门：`anti`（反日半空间，`smoothstep(-0.10,-0.70, dir·sun)`）与 `twi`（太阳 −3°…−9° 全开，+1° 与 −16° 归零）。

@@ -666,12 +666,22 @@ export class Atmosphere {
       1,
     );
     const limb = pow(centerT, 0.45).mul(0.55).add(0.45);
-    const tSun = this.sampleTransmittance(float(RG + 0.35), clamp(sunDirN.y, -1, 1));
+    // P299: PER-PIXEL transmittance, not one sample at the sun's centre.
+    //
+    // The disc is 1.6° across and the air mass at the horizon changes by ~30 %
+    // over that span, so the lower limb looks through several extra kilometres
+    // of dense air and comes out distinctly redder (AMS, "Atmospheric Optical
+    // Phenomena and Radiative Transfer": the low sun shows "a distinct color
+    // gradation from yellow at the top to red at the bottom"). Sampling once at
+    // sunDir made the whole disc one colour — a sticker, not a sun.
+    const tSun = this.sampleTransmittance(float(RG + 0.35), clamp(dir.y, -1, 1));
     // gate the disc at the horizon — a set sun must not paint a red disc under
     // the sea line, and the grazing transmittance column is the reddest value
     // the LUT holds
     const sunUp = smoothstep(-0.02, 0.012, sunDirN.y);
-    const sunL = tSun.mul(limb).mul(inDisc).mul(50 * SUN_E).mul(sunUp);
+    // 50 → 30 keeps the low sun under the AgX shoulder long enough for the hue
+    // to survive; at 50 the disc clipped back to white before any colour read.
+    const sunL = tSun.mul(limb).mul(inDisc).mul(30 * SUN_E).mul(sunUp);
 
     // --- moon ------------------------------------------------------------------
     // A phase-shaped disc with REAL LUNAR ALBEDO (terrafront P201/P202/P205).
