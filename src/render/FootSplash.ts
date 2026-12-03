@@ -60,7 +60,7 @@ import {
   vec4,
   viewportSharedTexture,
 } from 'three/tsl';
-import { hash13 } from '../gpu/noise/NoiseTSL';
+import { fbm2, hash13 } from '../gpu/noise/NoiseTSL';
 import type { ProbeGI } from '../gpu/passes/ProbeGI';
 import type { Atmosphere } from '../sky/Atmosphere';
 import type { NF, NV3, NV4 } from '../gpu/TSLTypes';
@@ -83,7 +83,7 @@ export class FootSplash {
   private readonly uCamRight = uniform(new Vector3(1, 0, 0));
   private readonly uCamUp = uniform(new Vector3(0, 1, 0));
   private cursor = 0;
-  /** frames left with live sprites — lets update() sleep when idle */
+  /** seconds left with live sprites — time-based, so high refresh rates can't sleep early */
   private live = 0;
   /** cached node inputs for bindLighting() — set once in the constructor */
   private nWorld!: NV3;
@@ -118,6 +118,9 @@ export class FootSplash {
         const rad = crown.select(float(0.1).add(r2.mul(0.12)), r2.mul(0.32));
         const px = dir.cos().mul(rad);
         const pz = dir.sin().mul(rad);
+        // P289: .w carries THIS burst's own water-surface height. The step
+        // kernel must not read one global kill plane — up to 6 bursts are
+        // alive at once (1.5 s TTL / 0.26 s cooldown) across changing water.
         // P288: spawn ABOVE the water plane. At y≈0 a sheet/droplet has its
         // lower half clipped by the depth-writing water surface (owner:
         // "水花不要被裁切") — lifting the base fixes the silhouette.
@@ -147,7 +150,7 @@ export class FootSplash {
           dir.sin().mul(out).mul(this.uPower),
           life,
         ));
-        meta.element(i).assign(vec4(type, dir, scale, r4));
+        meta.element(i).assign(vec4(type, dir, scale, this.uOrigin.y));
       });
     })().compute(COUNT);
     this.spawnK.setName('footSplashSpawn');
@@ -161,6 +164,9 @@ export class FootSplash {
       const life = P.w.toVar();
       If(life.greaterThan(0), () => {
         const foam = M.x.greaterThan(1.5);
+        // P289: this burst's OWN water surface (meta.w), not the singleton
+        // uOrigin which the newest footfall overwrites.
+        const surfY = M.w;
         const p = P.xyz.toVar();
         const v = V.xyz.toVar();
         // Foam rides the surface and slows; sheets and droplets fall.
@@ -169,14 +175,17 @@ export class FootSplash {
         p.addAssign(v.mul(this.uDt));
         v.x.mulAssign(foam.select(0.94, 1));
         v.z.mulAssign(foam.select(0.94, 1));
-        p.y.assign(foam.select(this.uOrigin.y.add(0.008), p.y));
+        // P289: 8 mm was too thin a margin against two separate bilinear
+        // samplers (CPU baked grid vs GPU texture) — 30 mm keeps foam above
+        // the depth-writing water surface without floating visibly.
+        p.y.assign(foam.select(surfY.add(0.03), p.y));
         const next = life.sub(this.uDt);
         // P288: a droplet hitting the water used to snap to life=0 in one
         // frame — a visible hard cut. On contact, keep a short 0.18 s tail and
         // let opacityNode fade it; pin y to the surface so it can't sink
         // THROUGH the depth-writing water (that was the "裁切" clipping).
-        const hit = p.y.lessThan(this.uOrigin.y).and(foam.not());
-        p.y.assign(hit.select(this.uOrigin.y.add(0.008), p.y));
+        const hit = p.y.lessThan(surfY).and(foam.not());
+        p.y.assign(hit.select(surfY.add(0.03), p.y));
         const tail = next.min(float(0.18));
         const remain = hit.select(tail, next);
         const dead = remain.lessThanEqual(0);
@@ -240,7 +249,9 @@ export class FootSplash {
     mat.depthWrite = false;
     mat.side = DoubleSide;
     mat.metalness = 0;
-    mat.roughness = 0.11;
+    // P289: foam is matte, water sheets glossy (Epic: foam modifies roughness).
+    // A single 0.11 made foam read as shiny plastic.
+    mat.roughnessNode = mix(float(0.08), float(0.65), isFoam);
     mat.positionNode = crownPos
       .mul(isCrown)
       .add(dropPos.mul(isDroplet))
@@ -266,12 +277,24 @@ export class FootSplash {
     // neutral, scene-linear value so an unbound scene still shows something.
     mat.emissiveNode = vec3(0.05, 0.055, 0.058).mul(isCrown.add(isDroplet)) as unknown as NV3;
 
-    const radial = uv().sub(0.5).length().mul(2);
-    const soft = smoothstep(1, 0.28, radial);
+    // P289: the old radial mask was built for round billboards. On a crown
+    // petal uv.y≈1 IS the cupped rim — radial drove it to alpha 0, which is
+    // why the crown stayed invisible even after P288 gave it an albedo.
+    // Crown now gets its own mask: soft left/right edges, quick base fade,
+    // and only the last 6 % of the tip feathered. Foam keeps a noise-warped
+    // radial edge so it no longer reads as a perfect geometric disc.
+    const q = uv().sub(0.5).mul(2);
+    const foamNoise = fbm2(q.mul(2.6).add(vec2(M.y.mul(7.3), M.y.mul(11.1))), 3);
+    const foamRadial = q.length().add(foamNoise.sub(0.5).mul(0.42));
+    const roundSoft = smoothstep(1, 0.28, foamRadial);
+    const crownEdge = smoothstep(1, 0.5, q.x.abs());
+    const crownBase = smoothstep(0, 0.1, uv().y);
+    const crownTip = smoothstep(1, 0.94, uv().y);
+    const crownSoft = crownEdge.mul(crownBase).mul(crownTip);
+    const soft = mix(roundSoft, crownSoft, isCrown);
     const fade = smoothstep(0, 0.32, life.div(ttl.max(0.001)));
-    // Foam starts faint then swells; sheets/droplets fade only at the end.
-    // `isFoam` is a 0/1 f32 MASK (not a bool) — mix, never `select`, or WGSL
-    // compiles `if (f32)` and the whole pipeline fails validation.
+    // `isFoam` / `isCrown` are 0/1 f32 MASKS (not bools) — mix, never `select`,
+    // or WGSL compiles `if (f32)` and the whole pipeline fails validation.
     const layerA = mix(float(1), age01.mul(0.7).add(0.3), isFoam);
     mat.opacityNode = alive.select(soft.mul(fade).mul(layerA).mul(0.88), float(0)) as NF;
 
@@ -323,14 +346,17 @@ export class FootSplash {
     this.uPower.value = Math.max(0.5, Math.min(1.4, power));
     this.uCursor.value = this.cursor;
     this.cursor = (this.cursor + PER_DROP) % COUNT;
-    this.live = 105; // ~1.75 s at 60 fps — past the longest 1.5 s sprite TTL
+    this.live = 1.6; // seconds — past the 1.5 s TTL at ANY refresh rate
     renderer.compute(this.spawnK);
   }
 
   update(renderer: Renderer, camera: PerspectiveCamera, dt: number): void {
     if (this.live <= 0) return;
-    this.live--;
+    // P289: was `live--` (frames). At 120 fps 105 frames = 0.875 s, shorter
+    // than the 1.5 s TTL, so compute slept with sprites still alive — they
+    // froze mid-air. Count seconds instead.
     this.uDt.value = Math.min(Math.max(dt, 0), 0.05);
+    this.live -= this.uDt.value;
     camera.updateMatrixWorld();
     const e = camera.matrixWorld.elements;
     this.uCamRight.value.set(e[0] ?? 1, e[1] ?? 0, e[2] ?? 0).normalize();
@@ -344,7 +370,9 @@ export class FootSplash {
 }
 
 function geo(): PlaneGeometry {
-  return new PlaneGeometry(1, 1);
+  // P289: 4×4 quads so the crown's v² bend curves smoothly at the rim
+  // instead of kinking between two vertices. Still ONE instanced draw.
+  return new PlaneGeometry(1, 1, 4, 4);
 }
 
 /** Module singleton — the game hook and QA probe share one pool. */

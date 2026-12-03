@@ -124,6 +124,15 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P289 — 水花 bug 审计 + 修复 + 视效提升（user: "再检查一下水花有没有bug，水花视效还有没有进步空间" → "动工"）。** DONE (functional; owner visual review pending).
+- 审计文档：`docs/20261203_124719_foot-splash-bug-audit.md`（对照绝地武士/Epic 原文重读，分档列出确定 bug / 风险 / 进步空间）。
+- **P0 冠片隐形真因**：旧的圆形径向透明遮罩 `smoothstep(1,0.28,|uv-0.5|*2)` 把冠片 `uv.y≈1` 的杯口和 `uv.y≈0` 的根部都抹成 alpha 0——P288 加 albedo/放大尺寸都没碰到这层遮罩。修：冠片独立 alpha（左右软边 + 根部快收 + 仅最后 6% 杯口渐隐），水滴/泡沫仍用径向。
+- **P1 高刷冻结**：`live` 原按帧减 105 帧，120fps 下只有 0.875 s < 1.5 s 寿命 → compute 提前休眠、粒子冻在半空。修：`live` 改秒计（1.6 s），`update()` 按 `dt` 递减，任何刷新率都安全。
+- **P1 全局击杀平面**：所有簇共用单例 `uOrigin.y`（最近一次脚落），0.26 s 冷却下最多 6 簇共存，跨水位会互相覆写 → 旧水滴被提前击落、泡沫整片瞬移。修：`meta.w` 原本存 `r4` 种子但渲染端从未读取，改存每簇自己的 waterY，compute 用 `M.w`。
+- P2：泡沫/落水水滴钉扎余量 8 mm → 30 mm（CPU/GPU 两条双线性采样路径的插值余量）；三层共用的 `roughness=0.11` → `roughnessNode=mix(0.08,0.65,isFoam)`（Epic：泡沫改 roughness，塑料感消失）。
+- 视效：泡沫径向遮罩叠 `fbm2` 噪声破形（不再完美圆盘）；冠片几何 `PlaneGeometry(1,1)` → `(1,1,4,4)` 让 `v²` 杯口弯曲平滑。仍是**一个 draw call**。
+- 验证：typecheck + build 通过；probe 零 console 错误，`live` 1.6→1.05 按秒递减，步态 cursor 32→192（5 簇自动触发），涟漪 wake 正常。截图 `.shots/foot-ripple-<stamp>-wading.png` 交 owner 目视。
+
 **P287 — 按绝地武士案例重做踏水水花 + 匹配场景光照管线（user: "水花不够真实，请找效果最好的案例" + "记得要跟当前光照管线匹配"）。** DONE (functional; owner visual review pending).
 - 案例评审：`docs/20261203_042644_foot-splash-case-review.md`。最贴切的是《星球大战 绝地：陨落的武士团》踩水拆解（Simon Trümpler）——小尺度水花 95% 是有体积的 mesh 水片 + 折射 shader，只有小水滴用粒子，且有强度阈值 + 冷却。Epic Niagara 拆解给三层法（飞溅/水面泡沫/气泡）；`threejs-particle-fluids`（同版本 MIT 真流体）因容器固定 + 1 万粒子就卡被硬排除。
 - 旧版错在：圆 billboard + 硬编码淡青自发光 + 只有水滴一层 + 每步都溅——违反 AGENT.md §5/§9（无自发光贴片、scene-linear 交给 AgX）。
