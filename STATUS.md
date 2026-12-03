@@ -124,6 +124,14 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P296 — 云被"裁切"：噪声体积用 fract() 平铺的硬接缝（user: "发现云会被裁切" + 截图）。** DONE (functional).
+- 现象：天空里一条**笔直的竖亮线**，从画面顶上一直切到地平线，两侧云被"掰断"。用户截图的边缘在画面宽度 ~52% 处。
+- 证据链：① 玩家当时站在 `x = -11 m`，而基础噪声的平铺周期是 3600 m → **离 x=0 接缝只有 11 m**；该接缝是过相机的竖直平面，投影到屏幕正好落在中心偏右 4 px（实测 ~652 px / 1280），与截图吻合。② `?cov=1`（满覆盖）＋绕 yaw 扫 12 张，接缝稳定复现，且位置随相机移动而移动（世界空间平面）。③ `?ablate=clouds` 关掉云 march 后同一视角**干净无任何线** → 排除天空 LUT / 后期。
+- 根因：`sampleDensity()` 用 `xz.div(tile).fract()` 平铺三个噪声场，但这三个体积（96³ perlin-worley、32³ detail、512² weather）**本身不是周期的**——fractal 噪声没有理由在 96 个 texel 后和自己对齐。所以每个 tile 边界都是一次**密度阶跃**，在云上表现成一条笔直的折痕。detail 噪声的 y 分量同样在 `y = 1260 m`（云底上方 10 m）跨接缝，沿云底铺一条水平折痕。
+- 修法：新增 `mirrorRepeat()` / `mirrorRepeat2()`（`1 - |2·fract(t) - 1|`）——镜像平铺在缠绕处**连续**（两端都落在纹理坐标 0），接缝自己接上；world 坐标改传 `world / (2·tile)` 保持特征尺度不变。weather 用 `xz/(2W) + 0.25`，在原点处与旧 `fract(x/W + 0.5)` **逐位相同**。base 噪声在 |x|、|z| < 1800 m 内也与旧映射逐位相同，所以原点附近的云形没有被改掉。
+- 验证：同一视角（`cov=1` yaw0）折痕消失；默认覆盖率下扫 8 个 yaw 无任何直线；51–54 fps（无变化）、零 console 错误；typecheck + build 通过。探针留在 `tools/probe-cloud-seam.mjs`。
+- 注意：镜像会在接缝两侧产生**对称**（不是折痕）；云是自相似的，观感上不可辨。若以后要彻底无对称，唯一正解是**烘焙时生成周期噪声**（把 worley/perlin 的晶格索引用 mod 缠绕），代价是重做 bake kernel 并重新目视全部云形。
+
 **P295 — 曳光弹稍提亮（user: "先调增益，曳光弹稍微亮点"）。** DONE (owner 目视待回).
 - 只动 `src/client/tracers.ts` 两个 HDR 增益：`CORE_GAIN 20 → 26`（+30%，细芯，射程上真正看得见的那部分）、`BODY_GAIN 3.4 → 3.6`（+6%，只轻抬外焰避免线变粗、锥度塌掉）。
 - 为什么不是提 body：bloom 是全局单阈值（PostStack `bloom(taaed, 0.28, 0.45, 1.5)`），提 body 会让整条线变宽变平；提 core 只加亮芯部，且 core 已远超阈值，不会引入新的裁剪风险。

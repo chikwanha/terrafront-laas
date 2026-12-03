@@ -55,6 +55,28 @@ const SHADOW_RES = 384;
 const WEATHER_RES = 512;
 /** weather field world span (m) — tiles beyond this, far past the playable area */
 const WEATHER_WORLD = 26000;
+/** world span of one full traversal of the tiled base / detail noise (m) */
+const BASE_TILE = 3600;
+const DETAIL_TILE = 420;
+
+/**
+ * Mirror-repeat a normalized texture coordinate.
+ *
+ * `fract()` only tiles a volume that is *periodic*. These volumes are not —
+ * fractal noise has no reason to agree with itself after 96 texels — so every
+ * wrap was a step in density: a dead-straight crease cutting the deck, which is
+ * what the owner photographed (camera stood 11 m from the x = 0 seam, and the
+ * crease landed 4 px right of screen centre, exactly where that plane projects).
+ * Mirroring is continuous through the wrap (both ends land on texture
+ * coordinate 0), so the field joins itself and the step is gone.
+ *
+ * It runs 0 → 1 → 0 over one unit of `t`, i.e. the volume is traversed twice,
+ * so callers pass `world / (2 * tile)`. For the first half-tile that mapping is
+ * arithmetically identical to `fract(world / tile)`, so cloud shapes within
+ * ±tile/2 of the origin — where the deck is tuned — are untouched.
+ */
+const mirrorRepeat = (t: NF): NF => float(1).sub(t.fract().mul(2).sub(1).abs());
+const mirrorRepeat2 = (t: NV2): NV2 => vec2(1).sub(t.fract().mul(2).sub(1).abs());
 /** cloud layer altitudes (m) — below the ~2000 m summits */
 export const CLOUD_BOTTOM = 1250;
 export const CLOUD_TOP = 1900;
@@ -113,7 +135,8 @@ export class Clouds {
   }
 
   async init(renderer: Renderer): Promise<void> {
-    // --- base: perlin-worley remap (tileable enough via domain fract) --------
+    // --- base: perlin-worley remap (the volume itself is NOT periodic — the
+    // sampler mirror-repeats it, see mirrorRepeat()) ---------------------------
     const N = BASE_RES;
     const baseK = Fn(() => {
       const i = instanceIndex;
@@ -263,11 +286,19 @@ export class Clouds {
     // weather/coverage field: large-scale variation breaks the layer into
     // cumulus masses with clear lanes (baked texture — fbm here was the
     // hottest math in the march: 40 steps × 4 sun taps × 3 octaves)
-    const wUv = xz.div(WEATHER_WORLD).add(0.5).fract();
+    const wUv = mirrorRepeat2(xz.div(WEATHER_WORLD * 2).add(0.25));
     // contrast-stretch: raw fbm hovers near 0.5 — dense cores + clear lanes
     const weather = smoothstep(0.3, 0.78, texture(this.weatherMap, wUv, 0).x);
     const cov = clamp(weather.sub(float(1).sub(float(this.coverage))), 0, 1).mul(2.2);
-    const base = texture3D(this.baseNoise, vec3(xz.x, wp.y, xz.y).div(3600).fract(), 0).x;
+    const base = texture3D(
+      this.baseNoise,
+      vec3(
+        mirrorRepeat(xz.x.div(BASE_TILE * 2)),
+        wp.y.div(BASE_TILE),
+        mirrorRepeat(xz.y.div(BASE_TILE * 2)),
+      ),
+      0,
+    ).x;
     let dens = clamp(base.mul(cov).sub(float(0.32).mul(hNorm.add(0.45))), 0, 1).mul(inLayer);
     if (detail) {
       // detail erodes at a different drift rate — shapes churn, not slide
@@ -275,7 +306,17 @@ export class Clouds {
         ? (vec2(this.uDriftBase) as unknown as NV2)
         : this.driftAt((this.uTime as unknown as NF).mul(1.35));
       const xz2 = wp.xz.sub(drift2);
-      const det = texture3D(this.detailNoise, vec3(xz2.x, wp.y, xz2.y).div(420).fract(), 0).x;
+      // y wraps too: 1250 m is 3.976 detail tiles, so `fract()` crossed a seam
+      // 10 m above the cloud base and laid a horizontal crease along it.
+      const det = texture3D(
+        this.detailNoise,
+        vec3(
+          mirrorRepeat(xz2.x.div(DETAIL_TILE * 2)),
+          mirrorRepeat(wp.y.div(DETAIL_TILE * 2)),
+          mirrorRepeat(xz2.y.div(DETAIL_TILE * 2)),
+        ),
+        0,
+      ).x;
       dens = clamp(dens.sub(det.mul(0.22).mul(float(1).sub(dens))), 0, 1);
     }
     return dens.mul(float(this.density));
