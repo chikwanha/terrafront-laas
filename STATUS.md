@@ -124,6 +124,13 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P290 — 冠片细化 + 修残余裁切（owner 目视反馈："冠片形状太大不够细腻，另外还是存在裁切"）。** DONE (functional; owner visual review pending).
+- 冠片：`FootSplash.ts` 缩放 0.24–0.40 m → 0.09–0.16 m、数量 8→12（PER_DROP 32→36，16 水滴 + 8 泡沫不变）、几何从矩形片改成**顶端收窄的尖片**（`u·s·(1−0.62v)`）、高度系数 1.5→1.9、杯口弯曲 0.55→0.7。更细碎、更像破碎水片。
+- **裁切根因（确定，代码事实）**：水滴落水后被钉在 `waterY + 0.03 m`，但水滴半径最大 0.065 m → **下半身必然沉到 depthWrite 水面以下被切掉**。修：落水抬升量按自身半径 `M.z + 0.025`（冠片保持 0.03）。
+- 第二处裁切：泡沫盘扩散到 `s·(1+1.4·age)` 最大 0.72 m，斜坡上边缘沉入水面。修：扩散 1.4→0.6、出生 0.008→0.05 m、钉扎 0.03→0.05 m。
+- 第三处（视觉 pop）：落水瞬间 life 硬砍到 0.18 s，而 fade 按 `life/ttl` 算 → 一帧内不透明度从 ~1 掉到 34%，读起来像被裁。修：`fade = smoothstep(0, 0.12, life)` 按绝对剩余寿命，落水时不跳变、最后 0.12 s 才渐隐。
+- 验证：typecheck + build 通过；probe 零 console 错误，步态 cursor 36→180（4 簇 × 36 片），涟漪正常。截图 `.shots/foot-ripple-<stamp>-wading.png` 交 owner 目视。
+
 **P289 — 水花 bug 审计 + 修复 + 视效提升（user: "再检查一下水花有没有bug，水花视效还有没有进步空间" → "动工"）。** DONE (functional; owner visual review pending).
 - 审计文档：`docs/20261203_124719_foot-splash-bug-audit.md`（对照绝地武士/Epic 原文重读，分档列出确定 bug / 风险 / 进步空间）。
 - **P0 冠片隐形真因**：旧的圆形径向透明遮罩 `smoothstep(1,0.28,|uv-0.5|*2)` 把冠片 `uv.y≈1` 的杯口和 `uv.y≈0` 的根部都抹成 alpha 0——P288 加 albedo/放大尺寸都没碰到这层遮罩。修：冠片独立 alpha（左右软边 + 根部快收 + 仅最后 6% 杯口渐隐），水滴/泡沫仍用径向。

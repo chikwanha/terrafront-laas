@@ -66,8 +66,8 @@ import type { Atmosphere } from '../sky/Atmosphere';
 import type { NF, NV3, NV4 } from '../gpu/TSLTypes';
 
 const COUNT = 512;
-/** one footfall = 6 crown sheets + 18 droplets + 8 foam discs */
-const PER_DROP = 32;
+/** one footfall = 12 crown sheets + 16 droplets + 8 foam discs (P290) */
+const PER_DROP = 36;
 const GRAVITY = 9.8;
 
 export class FootSplash {
@@ -107,13 +107,15 @@ export class FootSplash {
         const r3 = hash13(vec3(float(i).mul(1.93), 11.3, time.mul(53.9)));
         const r4 = hash13(vec3(float(i).mul(0.77), 31.7, time.mul(29.1)));
         // 0 = crown sheet, 1 = droplet, 2 = foam disc
-        const type = k.lessThan(8).select(0, k.lessThan(24).select(1, 2));
+        // P290: more, smaller crown petals — a fine spray ring instead of
+        // a few oversized sheets (owner: "冠片形状太大不够细腻").
+        const type = k.lessThan(12).select(0, k.lessThan(28).select(1, 2));
         const ang = r1.mul(Math.PI * 2);
-        const crown = k.lessThan(8);
+        const crown = k.lessThan(12);
         const foam = type.greaterThan(1.5);
         // Crown sheets are placed AROUND the foot, each facing outward at a
         // distinct angle — a ring of petals, not a single centred disc.
-        const petal = k.div(8).floor().add(r1.mul(0.3)).mul(Math.PI / 4);
+        const petal = k.div(12).floor().add(r1.mul(0.25)).mul(Math.PI / 6);
         const dir = crown.select(petal, ang);
         const rad = crown.select(float(0.1).add(r2.mul(0.12)), r2.mul(0.32));
         const px = dir.cos().mul(rad);
@@ -124,7 +126,7 @@ export class FootSplash {
         // P288: spawn ABOVE the water plane. At y≈0 a sheet/droplet has its
         // lower half clipped by the depth-writing water surface (owner:
         // "水花不要被裁切") — lifting the base fixes the silhouette.
-        const py = foam.select(float(0.008), float(0.14).add(r4.mul(0.12)));
+        const py = foam.select(float(0.05), float(0.14).add(r4.mul(0.12)));
         // Droplets launch up and out; crown sheets lean out but barely rise;
         // foam only spreads horizontally.
         const rise = crown
@@ -138,8 +140,10 @@ export class FootSplash {
         const life = foam
           ? float(0.9).add(r3.mul(0.6))
           : (crown ? float(0.7).add(r3.mul(0.35)) : float(0.9).add(r3.mul(0.55)));
+        // P290: crown 0.24–0.40 m → 0.09–0.16 m (owner: too big). Combined
+        // with 12 petals instead of 8, the ring reads as fine broken water.
         const scale = crown
-          ? float(0.24).add(r4.mul(0.16))
+          ? float(0.09).add(r4.mul(0.07))
           : (foam ? float(0.15).add(r4.mul(0.15)) : float(0.03).add(r4.mul(0.035)));
         pos.element(i).assign(vec4(
           this.uOrigin.x.add(px), this.uOrigin.y.add(py), this.uOrigin.z.add(pz), life,
@@ -175,17 +179,24 @@ export class FootSplash {
         p.addAssign(v.mul(this.uDt));
         v.x.mulAssign(foam.select(0.94, 1));
         v.z.mulAssign(foam.select(0.94, 1));
-        // P289: 8 mm was too thin a margin against two separate bilinear
-        // samplers (CPU baked grid vs GPU texture) — 30 mm keeps foam above
-        // the depth-writing water surface without floating visibly.
-        p.y.assign(foam.select(surfY.add(0.03), p.y));
+        // P290: foam was still clipped on sloped banks — its disc expands up
+        // to 0.72 m, so the 30 mm lift vanished where the bed rises. Lift to
+        // 50 mm AND tighten the expansion (see foamR) to keep the rim wet.
+        p.y.assign(foam.select(surfY.add(0.05), p.y));
         const next = life.sub(this.uDt);
         // P288: a droplet hitting the water used to snap to life=0 in one
         // frame — a visible hard cut. On contact, keep a short 0.18 s tail and
         // let opacityNode fade it; pin y to the surface so it can't sink
         // THROUGH the depth-writing water (that was the "裁切" clipping).
+        // P290 ROOT CAUSE of the remaining clipping: droplets were pinned to
+        // waterY + 0.03 m, but a droplet's radius is up to 0.065 m — its lower
+        // half was BELOW the depth-writing water surface and got cut off.
+        // Lift a droplet by its own radius (M.z) plus margin; crown sheets
+        // have their base at P.y, so they only need the small flat lift.
         const hit = p.y.lessThan(surfY).and(foam.not());
-        p.y.assign(hit.select(surfY.add(0.03), p.y));
+        const isDrop = M.x.greaterThan(0.5).and(M.x.lessThan(1.5));
+        const hitLift = isDrop.select(M.z.add(0.025), float(0.03));
+        p.y.assign(hit.select(surfY.add(hitLift), p.y));
         const tail = next.min(float(0.18));
         const remain = hit.select(tail, next);
         const dead = remain.lessThanEqual(0);
@@ -217,11 +228,13 @@ export class FootSplash {
     // from the side instead of a camera-facing round sticker.
     const dir = vec3(M.y.cos(), 0, M.y.sin()) as unknown as NV3;
     const side = vec3(M.y.sin().negate(), 0, M.y.cos()) as unknown as NV3;
-    const bend = v.mul(v).mul(s.mul(0.55));
+    // P290: taper the petal to a point near the rim and make it taller and
+    // more cupped — a thin splinter of water, not a fat rectangular flag.
+    const bend = v.mul(v).mul(s.mul(0.7));
     const crownPos = P.xyz
-      .add(side.mul(u.mul(s)))
+      .add(side.mul(u.mul(s).mul(float(1).sub(v.mul(0.62)))))
       .add(dir.mul(bend))
-      .add(vec3(0, v.mul(s.mul(1.5)), 0));
+      .add(vec3(0, v.mul(s.mul(1.9)), 0));
     const crownN = vec3(
       dir.x.mul(v.mul(-0.7)),
       float(1),
@@ -236,7 +249,9 @@ export class FootSplash {
       .add(up.mul(positionLocal.y.mul(dropSize)));
     const toCam = cameraPosition.sub(P.xyz).normalize();
     // Foam: flat disc on the surface, expanding with age.
-    const foamR = s.mul(float(1).add(age01.mul(1.4)));
+    // P290: 1.4→0.6 expansion — a huge disc drifted over rising bed heights
+    // and lost its rim below the water (the other clipping source).
+    const foamR = s.mul(float(1).add(age01.mul(0.6)));
     const foamPos = vec3(
       P.x.add(u.mul(foamR)),
       P.y,
@@ -292,7 +307,11 @@ export class FootSplash {
     const crownTip = smoothstep(1, 0.94, uv().y);
     const crownSoft = crownEdge.mul(crownBase).mul(crownTip);
     const soft = mix(roundSoft, crownSoft, isCrown);
-    const fade = smoothstep(0, 0.32, life.div(ttl.max(0.001)));
+    // P290: key the fade to ABSOLUTE remaining life, not life/ttl. When a
+    // droplet hit the water its life was cut to 0.18 s while ttl stayed ~1.4,
+    // so life/ttl collapsed to 0.12 and the old fade dropped it from opaque
+    // to 34 % in ONE frame — a visible pop that read as clipping.
+    const fade = smoothstep(0, 0.12, life);
     // `isFoam` / `isCrown` are 0/1 f32 MASKS (not bools) — mix, never `select`,
     // or WGSL compiles `if (f32)` and the whole pipeline fails validation.
     const layerA = mix(float(1), age01.mul(0.7).add(0.3), isFoam);
