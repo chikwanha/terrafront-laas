@@ -428,8 +428,13 @@ export function spreadAngles(type, seed, ctx = {}) {
  *  With `forward` the offset lies in the plane perpendicular to the barrel;
  *  its length is always <= spreadRadius, which is what makes the reticle
  *  honest. The 3-argument form is kept for legacy callers/tests. */
-export function spreadOffset(type, seed, ctx = {}, forward = null) {
-  const [h, v] = spreadAngles(type, seed, ctx);
+export function spreadOffset(type, seed, ctx = {}, forward = null, lift = 0) {
+  const [h, v0] = spreadAngles(type, seed, ctx);
+  // P317: the reticle's bottom vertex is pinned to the aim point and the circle
+  // grows upward, so the PATTERN is lifted by one radius (`lift`, radians)
+  // along the same up axis: group centre = +R, group radius <= R, lowest round
+  // exactly on the aim point. See spreadLift() for the caller-side value.
+  const v = v0 + lift;
   if (!forward) return [h, v, 0];
   const b = spreadBasis(forward[0], forward[1], forward[2]);
   return [

@@ -538,6 +538,15 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     const pellets = w.pellets || 1;
     const seed = Math.floor(performance.now() * 1000);
     const tracerRule = debugAllTracers ? true : pellets > 1 ? n % 3 === 0 : n % 4 === 0 || n > w.mag - 3;
+    // P317: same lift as the authority — the reticle's bottom vertex is the aim
+    // point, so the pattern rides one radius up and stays inside the circle.
+    const lift = spreadRadius(weaponType, {
+      aiming: controls.aiming,
+      speed: Math.hypot(me.vx, me.vz),
+      burst: me.burst,
+      distance: view.dist,
+      breath: breathFactor(me.id),
+    });
     for (let p = 0; p < pellets; p++) {
       const [sx, sy, sz] = spreadOffset(weaponType, seed + p * PELLET_SEED_STEP, {
         aiming: controls.aiming,
@@ -546,7 +555,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
         distance: view.dist,
         breath: breathFactor(me.id),
         pellet: p,
-      }, [baseX, baseY, baseZ]);
+      }, [baseX, baseY, baseZ], lift);
       solveLaunchDir(
         muzzleWorld.x, muzzleWorld.y, muzzleWorld.z,
         aimWorld[0] + sx * aimDist,

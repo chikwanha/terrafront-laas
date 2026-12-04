@@ -53,7 +53,9 @@ const res = await page.evaluate(() => {
     v.set(s.x, s.y, s.z).project(camera);
     const dx = (v.x * 0.5 + 0.5) * w - w / 2;
     const dy = (1 - (v.y * 0.5 + 0.5)) * h - h / 2;
-    rows.push({ d: Math.hypot(dx, dy), r: s.r, dx, dy });
+    // P317: the ring is bottom-anchored, so its CENTRE is r px above the aim
+    // point. Distance is measured from that centre.
+    rows.push({ d: Math.hypot(dx, dy + s.r), r: s.r, dx, dy });
   }
   return rows;
 });
