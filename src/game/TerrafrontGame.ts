@@ -552,34 +552,33 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
    *      to the SAME 4 px dot — the ring looked frozen and hid behind the 7 px
    *      ticks. Only the spray bloom ever opened it.
    *
-   * The cone is sub-pixel at these FOVs, so the drawn radius keeps the P136
-   * invariant (visible circle ⊇ real cone) and adds ONE global legibility
-   * scale: `RETICLE_REF_RAD` (the carbine's standing cone) draws at
-   * RETICLE_MIN_PX, and every gun/bloom reads against that same reference —
-   * bigger cone ⇒ bigger circle, across weapons, not per-weapon normalised.
-   * Two guards keep it sane:
-   *   - `max(honestPx, …)`: the circle is never drawn smaller than the true
-   *     cone (shotgun 0.014 rad ≈ 9.5 px standing is drawn honestly), so no
-   *     round can leave it — the P136 contract survives;
-   *   - the scale is COMPRESSED (p = 0.55): a full spray bloom (×7.7 spread)
-   *     lands at ×3 radius instead of a dinner plate over the whole screen.
-   * NB the ratio is computed from the same spreadRadius() the authority launches
-   * with (breath, movement, bloom and traced range included), so the ring is a
-   * monotone function of the real cone. */
-  const RETICLE_MIN_PX = 7;
+   * P314b (owner: "散布按照各种武器的精度作为基础，再结合呼吸后坐力等因素，
+   * 站姿首发的散布太大了") — the circle is now a PURE LINEAR projection of
+   * the real cone; the only remaining liberty is one GLOBAL, uniform
+   * magnification so the 4 MOA standing cone isn't sub-pixel:
+   *
+   *     radiusPx = max(FLOOR, RETICLE_DRAW_GAIN * spread * pxPerRad)
+   *
+   * Every term of `spread` still behaves exactly as the authority models it —
+   * per-weapon mechanical precision × movement × bloom (recoil) × breathing ×
+   * traced-range — because nothing distorts the ratio any more. The previous
+   * build compressed it with a 0.55 power, which inflated the standing cone ~10×
+   * and bent breath/recoil response out of proportion; that is what the owner
+   * rejected.
+   *
+   * What the gain buys: at 720p one radian is ~677 px, so a carbine's standing
+   * 4 MOA cone is 0.65 px — invisible and, worse, pinned by any floor. ×2.5 is
+   * uniform across weapons, so the ring still shows REAL relative accuracy:
+   * shotgun standing (pellet cone 0.013 rad) draws ~12× the carbine's ring,
+   * exactly as the cones differ. The `max(realPx)` guard is folded into the
+   * gain (> 1), so the P136 invariant (circle ⊇ cone) always holds. */
   const RETICLE_FLOOR_PX = 2;
-  const RETICLE_COMPRESS = 0.55;
+  /** uniform legibility magnification — 2.5× the true cone (see note above).
+   *  This is the ONLY non-physical constant in the reticle: drop it to 1 to
+   *  draw the cone at exactly the projected size (sub-pixel at standing). */
+  const RETICLE_DRAW_GAIN = 2.5;
   let reticlePxPerRad = 680;
   let reticleScaleTimer = 0;
-
-  /** standing-aimed cone of the reference gun, radians (scale anchor) */
-  const RETICLE_REF_RAD = spreadRadius('carbine', {
-    speed: 0,
-    burst: 0,
-    breath: 1,
-    aiming: false,
-    distance: 0,
-  });
 
   /** px per radian at the screen centre, from the camera's own vertical FOV. */
   const measureReticleScale = (): void => {
@@ -629,19 +628,17 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       reticleScaleTimer = 0.25;
       measureReticleScale();
     }
-    const restPx = RETICLE_REF_RAD * reticlePxPerRad;
     const honestPx = spread * reticlePxPerRad;
-    const legiblePx = RETICLE_MIN_PX * Math.pow(
-      spread / RETICLE_REF_RAD,
-      RETICLE_COMPRESS,
+    const radiusPx = Math.max(
+      RETICLE_FLOOR_PX,
+      honestPx * RETICLE_DRAW_GAIN,
     );
-    const radiusPx = Math.max(RETICLE_FLOOR_PX, honestPx, legiblePx);
     crosshairEl.style.setProperty('--gap', `${radiusPx.toFixed(2)}px`);
     if (xhairDbg) {
       xhairDbg.gap = radiusPx;
       xhairDbg.spread = spread;
       xhairDbg.pxPerRad = reticlePxPerRad;
-      xhairDbg.gain = radiusPx / Math.max(1e-6, honestPx);
+      xhairDbg.gain = RETICLE_DRAW_GAIN * reticlePxPerRad;
       xhairDbg.dist = crosshairDist;
     }
     if (statsEl) statsEl.textContent = `${Math.round(engine.stats.fps)} fps`;
