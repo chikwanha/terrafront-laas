@@ -124,7 +124,14 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
-**P326 — 最大仰射角 38°（user: "限制一下最大仰射角度，超过这个角度就无法开火，准星也无法超过最大仰射角度"，口径确认为"按角色动画最大角度稍微可以超过一点"）** DONE.
+**P327 — 俯射上限 38°，准星不能再停在脚掌上（user: "俯射也加一个限制，不让瞄准到自身脚掌上"）** DONE.
+- 新常量 `MAX_DEPRESSION_DEG = 38` / `MAX_DEPRESSION_RAD`（`src/shared/movement.js`）。与仰射同值但**故意分开命名**：两者的理由不同（仰望天顶 vs 打自己鞋），以后要放开时改哪一个很清楚。
+- 钳位与门控完全沿用 P326 的一条通道：`Controls.update` 的 `Math.min(MAX_DEPRESSION_RAD, …)` 兜住鼠标/手柄/触摸/陀螺仪/`setPose`；客户端的开火判定改成区间，服务端钳两端并按原始值标 `elevBlocked` 丢队列。
+- **几何依据**（探针里也断言）：眼高 1.6 m、下压 38° 时准星落到平地 1.6/tan38° ≈ **2.05 m** 处，是脚掌占地（0.6 m）的三倍多。代价是贴身 1 m 内的地面目标瞄不到（站着 1 m 高的怪抬到胸口瞄仍在窗口内）。
+- 实测 `tools/probe-elev-limit.mjs` 双向全 PASS：注入 −60~+85° 六个方向值都停在端点、±30/±10° 原样；真实鼠标上下各推 24 次停在 ±38°；两个端点各打 7 发，权威 `/health.shots` 33→39→46、弹匣 30→24→17。
+- **顺带纠正两个旧探针的符号**：`aimOf` 是 `dir.y = -sin(pitch)`（负=抬头），已用实机相机方向验证（pitch −38 → dirY +0.616）。`probe-sky-hue` 的 "looking up 55°" 其实是下压 54°、`probe-moon-night` 的 `moon_disc` 其实是下压 71°，两处注释已改正并说明现在被钳到 38°；**满月接近天顶（78°），在 P326 的 38° 上限下已经拍不到月盘**。
+
+**P326 — 最大仰射角 38°** DONE.
 - 单一常量 `MAX_ELEVATION_DEG = 38` / `MAX_ELEVATION_RAD`（`src/shared/movement.js`），角色脊柱动画上限是 35°，留 3° 余量。
 - 准星：`Controls.update` 末尾把 `pitch` 下限从 −1.15 rad（−66°）改到 `−MAX_ELEVATION_RAD`，鼠标/手柄/触摸/陀螺仪/`setPose` 全部走这一条钳位。
 - 开火：客户端 `TerrafrontGame` 增加 `elevationOk` 判定（同时喂给 `firing` 和上行的 `fire` 电平，避免远端播开火姿态却没人开火）；服务端把原始包 pitch 钳到上限，并按原始值标 `elevBlocked`，超限包里的 `shot` 队列**丢弃并回 ammo**（不是挂着等下一 tick 从合法姿态打出）。

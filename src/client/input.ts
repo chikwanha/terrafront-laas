@@ -10,7 +10,7 @@
 import { GyroAim } from './gyro.js';
 import { TouchControls } from './touchControls.js';
 import { dead, readStick, stickMag } from '../shared/sticks.js';
-import { MAX_ELEVATION_RAD } from '../shared/movement.js';
+import { MAX_DEPRESSION_RAD, MAX_ELEVATION_RAD } from '../shared/movement.js';
 
 export interface Stick {
   x: number;
@@ -498,10 +498,12 @@ export class Controls {
       g.rotZ = 0;
     }
 
-    // Negative pitch looks up. P326: the upward side is now capped at the
-    // firing elevation limit (shared with the authority) instead of near
-    // zenith — the crosshair and the barrel have to agree, so a view that the
-    // rifle cannot answer must not exist. Downward keeps the old 1.02 rad.
-    this.pitch = Math.max(-MAX_ELEVATION_RAD, Math.min(1.02, this.pitch));
+    // Negative pitch looks up. P326: the upward side is capped at the firing
+    // elevation limit (shared with the authority) instead of near zenith — the
+    // crosshair and the barrel have to agree, so a view that the rifle cannot
+    // answer must not exist. P327: the downward side gets the same treatment at
+    // MAX_DEPRESSION_RAD, which is what stops the crosshair from parking on the
+    // player's own boots.
+    this.pitch = Math.max(-MAX_ELEVATION_RAD, Math.min(MAX_DEPRESSION_RAD, this.pitch));
   }
 }

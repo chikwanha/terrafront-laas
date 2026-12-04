@@ -56,8 +56,12 @@ const N = 8;
 for (let k = 0; k < N; k++) {
   const yaw = (k / N) * Math.PI * 2 - Math.PI;
   await page.evaluate(async ({ yaw, h }) => {
-    // well above the canopy AND looking up 55 deg: anything lower puts
-    // treetops in the measured band and the numbers stop being about sky
+    // well above the canopy: anything lower puts treetops in the measured band
+    // and the numbers stop being about sky.
+    // P327 correction: `aimOf` is dir.y = -sin(pitch), i.e. POSITIVE pitch looks
+    // DOWN — verified on the live camera (pitch -38 -> dirY +0.616). So this
+    // pose has always been 54 deg DOWN from 300 m, not 55 deg up, and it now
+    // clamps at MAX_DEPRESSION_RAD (38 deg). Read the numbers as "38 deg down".
     window.__laas.setPose?.({ p: [0, 300, 900], yaw, pitch: 0.95 });
     await window.__laas.setTimeOfDay(h);
     await window.__laas.settle?.(30);

@@ -55,8 +55,12 @@ const CASES = [
   ['dusk_full', 172, 18.6, null],
   ['night_new', 187, 0.2, null],
   ['night_full', 172, 0.2, null],
-  // look up: the full moon culminates at ~78 deg here, so this is the shot
-  // that proves a disc (with a phase terminator) is actually being drawn
+  // P327 correction: positive pitch looks DOWN (`aimOf` is dir.y = -sin(pitch),
+  // verified on the live camera), so the "look up" pitch here is really 71 deg
+  // down and now clamps to 38 deg. The full moon culminates near 78 deg, which
+  // is ABOVE the P326 ceiling (38 deg), so no legal pose can frame the disc any
+  // more — this row photographs the ground. To see the disc again, either wait
+  // for a low moon or raise MAX_ELEVATION_DEG.
   ['moon_disc', 172, 0.2, { yaw: 0, pitch: 1.25 }],
 ];
 

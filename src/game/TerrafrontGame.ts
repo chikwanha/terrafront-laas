@@ -27,6 +27,7 @@ import {
 import {
   CAMERA_DISTANCE,
   MAG_SIZE,
+  MAX_DEPRESSION_RAD,
   MAX_ELEVATION_RAD,
   PLAYER_SPEED,
   RESERVE_AMMO,
@@ -939,13 +940,15 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     const triggerHeld = controls.fire && meAlive && !switching;
     const nowS = performance.now() / 1000;
     const shotDue = nowS - lastShotAt >= shotInterval;
-    // P326: elevation gate. `Controls.pitch` is clamped at -MAX_ELEVATION_RAD
-    // (looking up is negative), so this predicate is normally true — it is the
-    // belt to that clamp's braces: a pitch that arrived from somewhere else
-    // (respawn packet, orbit exit, a remote-pushed pose) can never squeeze a
-    // round out above the shoulder's limit. It is also the exact predicate the
-    // authority applies, so the two sides cannot disagree about the shot.
-    const elevationOk = controls.pitch >= -MAX_ELEVATION_RAD - 1e-4;
+    // P326/P327: aim window gate. `Controls.pitch` is clamped into
+    // [-MAX_ELEVATION_RAD, MAX_DEPRESSION_RAD], so this predicate is normally
+    // true — it is the belt to that clamp's braces: a pitch that arrived from
+    // somewhere else (respawn packet, orbit exit, a remote-pushed pose) can
+    // never squeeze a round out above the shoulder's limit or into the boots.
+    // It is also the exact predicate the authority applies, so the two sides
+    // cannot disagree about the shot.
+    const elevationOk = controls.pitch >= -MAX_ELEVATION_RAD - 1e-4
+      && controls.pitch <= MAX_DEPRESSION_RAD + 1e-4;
     const firing = triggerHeld && !reloading && !wallHolstered && mag > 0
       && fireFaceReady && fireRaiseReady && shotDue && elevationOk;
     if (reloading && reloadLeft > 0) reloadLeft = Math.max(0, reloadLeft - dt);

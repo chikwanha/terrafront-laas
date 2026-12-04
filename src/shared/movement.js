@@ -60,11 +60,26 @@ export const CAMERA_DISTANCE = 6.4;
  * it. Past that point the pose is a lie, so the trigger stops working too.
  *
  * The engine's pitch is NEGATIVE looking up (camera convention), so this value
- * is compared against `-pitch`. Downward pitch is untouched: the 35° spine
- * travel already covers everything a shooter does at his feet.
+ * is compared against `-pitch`.
  */
 export const MAX_ELEVATION_DEG = 38;
 export const MAX_ELEVATION_RAD = (MAX_ELEVATION_DEG * Math.PI) / 180;
+
+/**
+ * P327: how far DOWN the crosshair may go. Same argument as the elevation
+ * ceiling — the spine tops out at 35°, so the eye is not allowed more than a
+ * few degrees past what the body can answer — plus one geometric one of its
+ * own: at this angle the aim ray meets flat ground about 2.0 m ahead of a
+ * standing eye (1.6 / tan 38°), so the crosshair can no longer be parked on
+ * the player's own boots and the round can no longer impact between his feet.
+ *
+ * Equal to MAX_ELEVATION_DEG today, kept as its own constant because the two
+ * limits come from different reasons (sky vs feet) and will drift apart: the
+ * downward one is also what keeps close-range fire readable, so it is the one
+ * to loosen first if a prone/crawler target at arm's length needs shooting.
+ */
+export const MAX_DEPRESSION_DEG = 38;
+export const MAX_DEPRESSION_RAD = (MAX_DEPRESSION_DEG * Math.PI) / 180;
 
 export const MAX_HP = 100;
 export const FIRE_COOLDOWN = 0.16;

@@ -17,6 +17,7 @@ import { PLAY_RADIUS, terrainHeight, waterLevel } from '../shared/terrain.js';
 import {
   BULLET_DAMAGE,
   CAMERA_DISTANCE,
+  MAX_DEPRESSION_RAD,
   MAX_ELEVATION_RAD,
   passInput,
   MAX_HP,
@@ -999,17 +1000,17 @@ function handlePacket(entry, id, raw) {
     input.mx = Math.max(-1, Math.min(1, finiteNum(msg.mx)));
     input.mz = Math.max(-1, Math.min(1, finiteNum(msg.mz)));
     input.yaw = finiteNum(msg.yaw);
-    // P326: the pitch window is the client's own look window, elevation side
-    // included. A client that walks its view above MAX_ELEVATION_RAD is either
-    // buggy or lying; clamping here keeps every remote avatar's pose inside the
-    // range the spine layer can actually reach.
+    // P326/P327: the pitch window is the client's own look window, both ends
+    // included. A client that walks its view outside it is either buggy or
+    // lying; clamping here keeps every remote avatar's pose inside the range
+    // the spine layer can actually reach.
     const rawPitch = finiteNum(msg.pitch);
     // A shot reported from that out-of-limit aim cannot be legal: the barrel
-    // physically cannot reach the crosshair up there. Flagged so the queue is
-    // DROPPED in the drain below, not held (holding would fire it later, from a
-    // legal pose the shooter never aimed).
-    input.elevBlocked = rawPitch < -MAX_ELEVATION_RAD - 1e-6;
-    input.pitch = Math.max(-MAX_ELEVATION_RAD, Math.min(1.2, rawPitch));
+    // physically cannot reach the crosshair up there (or down into the boots).
+    // Flagged so the queue is DROPPED in the drain below, not held (holding
+    // would fire it later, from a legal pose the shooter never aimed).
+    input.elevBlocked = rawPitch < -MAX_ELEVATION_RAD - 1e-6 || rawPitch > MAX_DEPRESSION_RAD + 1e-6;
+    input.pitch = Math.max(-MAX_ELEVATION_RAD, Math.min(MAX_DEPRESSION_RAD, rawPitch));
     input.sprint = !!msg.sprint;
     input.fire = !!msg.fire;
     // P256: the client reports each PREDICTED shot as a count (`shot: N`),
