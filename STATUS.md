@@ -124,6 +124,13 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P322 — 呼吸/准星圈的参数搬进 F1 面板（user: "站姿呼吸脉动的圈为什么看不见？这些参数都放到F1面板里；曳光弹勾选也放回F1"）。** DONE.
+- **为什么站姿看不见**：呼吸是乘在**锥半径**上的 ±22 %，而站姿卡宾的圈在 720p 只有 **0.49 px** 半径 —— 脉动幅度 ±0.11 px（四分之一个像素），而圈有 `minRingPx = 1.2 px` 的绘制下限，低于它直接不画（只留刻线）。物理量并不小：2.5 MOA 的 ±22 % ≈ ±0.55 MOA ≈ 100 m 处 ±5.7 cm，只是投影到屏幕上不足一像素。连射把圈撑到 3–10 px 时，同样 ±22 % 就是 ±1–2 px，肉眼可见。
+- **F1 面板新增三行准星圈（仅显示，不进弹道）**：`xh.min` 绘制阈值 0.1–6 px、`xh.gain` 显示倍数 1–30×、`xh.alpha` 描边透明度；另有"复位准星圈"按钮。要把站姿脉动看出来，把阈值拖到 **0.25** 即可（实测 `--ring-a` 从 0 变 0.38、`--gap` 0.39↔0.60 px）。
+- **F1 面板新增两行呼吸**：`wp.breath` 呼吸幅度 0–1（默认 0.22）、`wp.breathT` 呼吸周期 1–12 s（默认 4）。`breathFactor` 改为读 `weaponTuning`，新增 `setBreathGain/setBreathPeriod`（带 clamp），并通过新报文 `{t:'breath', g, p}` 镜像给权威端（和 `{t:'bloom'}` 同一套重连重放），否则圈和真实散布会脱钩。
+- **曳光弹开关搬回 F1**：删掉 P315 的 F2 抽屉（`#dbgpanel` 的 CSS/markup、F2 键、`__tf.debug.panel`），勾选框改到 F1「弹道 / 挂点」组内；状态仍存 localStorage `tf.debug.allTracers`，`__tf.debug.allTracers()` 保留给探针。
+- 实测（`tools/probe-panel-breath.mjs`）：面板行齐全（`wp.breath / wp.breathT / xh.min / xh.gain / xh.alpha`）、F2 面板已不存在；阈值 0.25 时站姿 `--gap` 0.39↔0.60（p2p 0.21）、alpha 0.38；`wp.breath = 0` 时 gap 恒 0.49（证明脉动确实由呼吸驱动）；`wp.breath = 0.6` 时 0.20↔0.74；曳光勾选 `allTracers false → true`。
+
 **P321 — 呼吸回到"准星圈放大缩小"；机瞄不加增益；准星射线放到 1000 m（user: "呼吸换成横摆我还是想用准星圈放大缩小模拟，机瞄暂时不加入增益；准星能瞄1000米"）。** DONE.
 - **呼吸改回半径通道**：`aimRadius()` 末尾重新乘 `(ctx.breath ?? 1)`，即 `breathFactor` 的 ±22 % / 4 s 脉动 —— 圈自己吸气/呼气。P320 的 `breathSway` / `breathSwayScale` / 准星 `--bdx/--bdy` 位移通道**整条删除**（连 `spreadOffset` 的 `bias` 参数一起），圈不再横摆，十字刻线永远钉在瞄准点。幅度抽成常量 `BREATH_GAIN = 0.22`，要更明显只改这一个数。
 - **机瞄不加增益**：`ADS_GAINS` 保持 false；同时 P320 里"机瞄把呼吸摆降到 0.6"的那条也随位移模型一起消失，机瞄现在对锥、对呼吸**完全中性**。

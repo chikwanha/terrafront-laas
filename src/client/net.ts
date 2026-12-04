@@ -101,6 +101,8 @@ export class Net {
   private shoulderPayload: string | null = null;
   /** Last bloom tuning, replayed after every reconnect (see sendBloom). */
   private bloomPayload: string | null = null;
+  /** Last breathing tuning, replayed after every reconnect (see sendBreath). */
+  private breathPayload: string | null = null;
 
   connect() {
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -115,6 +117,7 @@ export class Net {
       if (this.muzzlePayload) ws.send(this.muzzlePayload);
       if (this.shoulderPayload) ws.send(this.shoulderPayload);
       if (this.bloomPayload) ws.send(this.bloomPayload);
+      if (this.breathPayload) ws.send(this.breathPayload);
     };
     ws.onclose = () => {
       this.connected = false;
@@ -254,5 +257,15 @@ export class Net {
   sendBloom(v: number) {
     this.bloomPayload = JSON.stringify({ t: 'bloom', v });
     if (this.ws?.readyState === 1) this.ws.send(this.bloomPayload);
+  }
+
+  /**
+   * P322: same contract for the breathing knobs — gain (fraction of the cone)
+   * and period (seconds). `breathFactor` runs on BOTH ends, so the slider has to
+   * reach the authority or the circle stops describing the real spread.
+   */
+  sendBreath(gain: number, period: number) {
+    this.breathPayload = JSON.stringify({ t: 'breath', g: gain, p: period });
+    if (this.ws?.readyState === 1) this.ws.send(this.breathPayload);
   }
 }

@@ -172,13 +172,32 @@ export const BLOOM_PER_RECOIL = 2.0;
  * cone and the authoritative spread stay one number while you drag the slider.
  * Deleting debug-settings.json / rebooting lands back on BLOOM_PER_RECOIL.
  */
-export const weaponTuning = { bloomPerRecoil: BLOOM_PER_RECOIL };
+export const weaponTuning = { bloomPerRecoil: BLOOM_PER_RECOIL, breathGain: 0.22, breathPeriod: 4 };
 
 /** Clamp to a range where bloom stays a multiplier, not a firehose. */
 export function setBloomPerRecoil(v) {
   const n = Number(v);
   weaponTuning.bloomPerRecoil = Math.min(3, Math.max(0, Number.isFinite(n) ? n : BLOOM_PER_RECOIL));
   return weaponTuning.bloomPerRecoil;
+}
+
+/**
+ * P322: breathing is a live knob too. `breathGain` is the ± fraction the cone
+ * swings by (0 = no breathing at all, 0.22 = the realistic ±22 %), and
+ * `breathPeriod` is the cycle in seconds (a relaxed adult sits at 4 s).
+ * Both are mirrored to the authority with `{t:'breath'}`, because the server
+ * computes the same cone — a client-only slider would desync the drawn circle
+ * from the real spread.
+ */
+export function setBreathGain(v) {
+  const n = Number(v);
+  weaponTuning.breathGain = Math.min(1.5, Math.max(0, Number.isFinite(n) ? n : 0.22));
+  return weaponTuning.breathGain;
+}
+export function setBreathPeriod(v) {
+  const n = Number(v);
+  weaponTuning.breathPeriod = Math.min(12, Math.max(1, Number.isFinite(n) ? n : 4));
+  return weaponTuning.breathPeriod;
 }
 
 /**
@@ -248,7 +267,9 @@ export function weaponOf(type) {
  */
 export const BREATH_GAIN = 0.22;
 export function breathFactor(seed = 0, time = Date.now() / 1000) {
-  return 1 + BREATH_GAIN * Math.sin(time * (Math.PI * 2 / 4) + (seed % 16) * 0.7);
+  const gain = weaponTuning.breathGain;
+  const period = weaponTuning.breathPeriod;
+  return 1 + gain * Math.sin(time * (Math.PI * 2 / period) + (seed % 16) * 0.7);
 }
 
 /** One MOA in radians (1/60 degree). */

@@ -13,7 +13,8 @@ import {
   MUZZLE_FWD, MUZZLE_RIGHT, MUZZLE_UP, muzzleOffset, setMuzzleOffset,
   setShoulderOffset, shoulderOffset,
 } from '../shared/combat.js';
-import { setBloomPerRecoil, weaponTuning } from '../shared/weapons.js';
+import { setBloomPerRecoil, setBreathGain, setBreathPeriod, weaponTuning } from '../shared/weapons.js';
+import { resetReticleTuning, reticleTuning } from '../game/reticle';
 import { cameraSettings, DEFAULT_CAMERA, resetCameraSettings } from '../shared/camera.js';
 import {
   resetTorchMount, setTorchAdaptTest, torchAngle, torchFlareDayFloor,
@@ -75,6 +76,7 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     sendMuzzle(r: number, f: number, u: number): void;
     sendShoulder(r: number, u: number): void;
     sendBloom(v: number): void;
+    sendBreath(gain: number, period: number): void;
     sendTime(p: { h?: number; s?: number; lat?: number; d?: number }): void;
     onTime?: (m: { h: number; s?: number; lat?: number; d?: number }) => void;
   };
@@ -122,6 +124,14 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
   add({ key: 'wp.bloom', label: 'bloom 常数', min: 0, max: 3, step: 0.005,
     get: () => weaponTuning.bloomPerRecoil,
     set: (v) => { setBloomPerRecoil(v); net.sendBloom(v); } });
+  // P322 (owner: "站姿呼吸脉动的圈为什么看不见？这些参数放到 F1 面板") — the
+  // breathing knobs live next to bloom because they multiply the SAME cone.
+  add({ key: 'wp.breath', label: '呼吸幅度 ±x', min: 0, max: 1, step: 0.01,
+    get: () => weaponTuning.breathGain,
+    set: (v) => { setBreathGain(v); net.sendBreath(weaponTuning.breathGain, weaponTuning.breathPeriod); } });
+  add({ key: 'wp.breathT', label: '呼吸周期 (s)', min: 1, max: 12, step: 0.1,
+    get: () => weaponTuning.breathPeriod,
+    set: (v) => { setBreathPeriod(v); net.sendBreath(weaponTuning.breathGain, weaponTuning.breathPeriod); } });
   add({ key: 'muzzle.right', label: '枪口 右向 (m)', min: -1.2, max: 1.2, step: 0.01,
     get: () => muzzleOffset.right,
     set: (v) => { setMuzzleOffset(v, muzzleOffset.fwd, muzzleOffset.up); net.sendMuzzle(muzzleOffset.right, muzzleOffset.fwd, muzzleOffset.up); } });
@@ -137,6 +147,17 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
   add({ key: 'cam.shoulderUp', label: '准星 上偏 (m)', min: -0.6, max: 0.8, step: 0.01,
     get: () => shoulderOffset.up,
     set: (v) => { setShoulderOffset(shoulderOffset.right, v); net.sendShoulder(shoulderOffset.right, shoulderOffset.up); } });
+
+  // --- reticle drawing (P322) ------------------------------------------------
+  // Display-only: none of these reach the authority. `minRingPx` is the reason
+  // the standing breathing pulse is invisible — the honest 0.4–0.6 px circle
+  // sits under a 1.2 px floor, so drop the floor to ~0.25 to watch it breathe.
+  add({ key: 'xh.min', label: '圈 显示阈值 (px)', min: 0.1, max: 6, step: 0.05,
+    get: () => reticleTuning.minRingPx, set: (v) => { reticleTuning.minRingPx = v; } });
+  add({ key: 'xh.gain', label: '圈 显示倍数 ×', min: 1, max: 30, step: 0.5,
+    get: () => reticleTuning.displayGain, set: (v) => { reticleTuning.displayGain = v; } });
+  add({ key: 'xh.alpha', label: '圈 透明度', min: 0.05, max: 1, step: 0.01,
+    get: () => reticleTuning.ringAlpha, set: (v) => { reticleTuning.ringAlpha = v; } });
 
   // --- torch -----------------------------------------------------------------
   add({ key: 'torch.range', label: '手电射程 (m)', min: 8, max: 40, step: 0.5,
@@ -415,7 +436,11 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     <div class="grp"><div class="stat" id="qa-stat"></div></div>
     <div class="grp"><h3>相机</h3>${bindings.filter((b) => b.key.startsWith('cam.') && !b.key.includes('shoulder')).map(rowHtml).join('')}
       <button class="btn" data-act="cam-reset">复位相机</button></div>
-    <div class="grp"><h3>弹道 / 挂点</h3>${bindings.filter((b) => b.key.startsWith('wp.') || b.key.startsWith('muzzle.') || b.key.includes('shoulder')).map(rowHtml).join('')}</div>
+    <div class="grp"><h3>弹道 / 挂点</h3>${bindings.filter((b) => b.key.startsWith('wp.') || b.key.startsWith('muzzle.') || b.key.includes('shoulder')).map(rowHtml).join('')}
+      <label><input type="checkbox" id="qa-tracers"> 全部曳光弹（每发都画曳光）</label></div>
+    <div class="grp"><h3>准星圈（仅显示，不改弹道）</h3>${bindings.filter((b) => b.key.startsWith('xh.')).map(rowHtml).join('')}
+      <button class="btn" data-act="xh-reset">复位准星圈</button>
+      <label class="hint">阈值降到 0.25 就能看见站姿呼吸脉动；倍数只放大画出来的圈</label></div>
     <div class="grp"><h3>手电</h3>${bindings.filter((b) => b.key.startsWith('torch.')).map(rowHtml).join('')}
       <label><input type="checkbox" id="qa-adapt"> 白天可用手电 (adapt test)</label></div>
     <div class="grp"><h3>时间</h3>${bindings.filter((b) => b.key.startsWith('dn.')).map(rowHtml).join('')}</div>
@@ -505,6 +530,15 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
   });
   adapt.addEventListener('change', () => setTorchAdaptTest(adapt.checked));
 
+  // P322: the tracer switch moved back from its own F2 drawer into this panel.
+  const tracers = panel.querySelector('#qa-tracers') as HTMLInputElement;
+  const debugRefs = game.refs as unknown as { debug?: { allTracers(v?: boolean): boolean } };
+  tracers.checked = debugRefs.debug?.allTracers() === true;
+  tracers.addEventListener('change', () => {
+    debugRefs.debug?.allTracers(tracers.checked);
+    msg.textContent = tracers.checked ? '全部曳光弹：开' : '全部曳光弹：关';
+  });
+
   const gradeLock = panel.querySelector('#qa-grade-lock') as HTMLInputElement;
   gradeLock.addEventListener('change', () => {
     if (!laas?.post) return;
@@ -541,6 +575,7 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
   };
   act('cam-reset', () => { resetCameraSettings(); msg.textContent = '相机已复位'; });
   act('rig-reset', () => { resetWeaponRig(weaponType); touchWeaponRig(weaponType); msg.textContent = `${weaponType} 挂点已复位`; });
+  act('xh-reset', () => { resetReticleTuning(); msg.textContent = '准星圈显示参数已复位'; });
   act('spawn', () => { game.setPose([0, 0, 0]); msg.textContent = '已回到出生点'; });
   act('origin', () => { game.setPose([0, 0, 0]); msg.textContent = '已传送到 (0,0)'; });
   lowCarry.addEventListener('change', () => {

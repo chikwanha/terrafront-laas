@@ -54,6 +54,7 @@ import {
   stepCameraShake,
 } from '../shared/camera.js';
 import { SEA_LEVEL, terrainHeight, waterLevel } from '../shared/terrain.js';
+import { reticleTuning } from './reticle';
 import { footRipple } from '../render/FootRipple';
 import { footSplash } from '../render/FootSplash';
 
@@ -134,12 +135,12 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   const crosshairEl = el('crosshair');
   const statsEl = el('stats');
 
-  // ---------------------------------------------------------------- debug drawer
-  /** F2 debug drawer. One switch so far: force every round (and every pellet) to
-   *  draw a tracer streak, so a burst can be read end to end while tuning
-   *  ballistics/spread. Persisted so a reload keeps the state. */
-  const dbgPanel = el('dbgpanel');
-  const dbgTracersEl = el('dbg-tracers') as HTMLInputElement;
+  // ---------------------------------------------------------------- debug switches
+  /** Force every round (and every pellet) to draw a tracer streak, so a burst can
+   *  be read end to end while tuning ballistics/spread. P322: the switch lives in
+   *  the F1 QA panel now (it was an F2 drawer of its own); state is still kept in
+   *  localStorage so a reload remembers it, and `__tf.debug.allTracers` stays for
+   *  the probes. */
   const DBG_KEY = 'tf.debug.allTracers';
   let debugAllTracers = false;
   try {
@@ -147,18 +148,14 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   } catch {
     debugAllTracers = false;
   }
-  dbgTracersEl.checked = debugAllTracers;
-  dbgTracersEl.addEventListener('change', () => {
-    debugAllTracers = dbgTracersEl.checked;
-    try {
-      localStorage.setItem(DBG_KEY, debugAllTracers ? '1' : '0');
-    } catch {
-      // private mode / storage disabled: the switch still works for this session
-    }
-  });
-  const toggleDebugPanel = (): boolean => {
-    dbgPanel.classList.toggle('hidden');
-    return !dbgPanel.classList.contains('hidden');
+  const debugApi = {
+    allTracers: (v?: boolean): boolean => {
+      if (typeof v === 'boolean') {
+        debugAllTracers = v;
+        try { localStorage.setItem(DBG_KEY, v ? '1' : '0'); } catch { /* ignore */ }
+      }
+      return debugAllTracers;
+    },
   };
 
   let toastTimer = 0;
@@ -599,23 +596,8 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   // before it. `__tf` survives for the whole session.
   (window as unknown as { __tf?: Record<string, unknown> }).__tf = {
     me, netDebug, net, xhair: xhairDbg, holes: bulletHoles, camera, shotLog,
-    // F2 debug drawer, scriptable for probes: `__tf.debug.allTracers(true)`.
-    debug: {
-      allTracers: (v?: boolean) => {
-        if (typeof v === 'boolean') {
-          debugAllTracers = v;
-          dbgTracersEl.checked = v;
-          try { localStorage.setItem(DBG_KEY, v ? '1' : '0'); } catch { /* ignore */ }
-        }
-        return debugAllTracers;
-      },
-      panel: (v?: boolean) => {
-        // `true` = open. With no argument, flip whatever is on screen.
-        const hidden = dbgPanel.classList.contains('hidden');
-        if ((typeof v === 'boolean' ? v : hidden) === hidden) toggleDebugPanel();
-        return !dbgPanel.classList.contains('hidden');
-      },
-    },
+    // F1 QA panel + probes share this: `__tf.debug.allTracers(true)`.
+    debug: debugApi,
   };
   let wasAlive = true;
   let netAccum = 0;
@@ -629,11 +611,6 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     else if (e.code === 'Digit4') requestWeapon('shotgun');
     else if (e.code === 'KeyR') {
       if (controls.reload) startLocalReload();
-    }
-    else if (e.code === 'F2') {
-      // Browser eats F2 for rename in some contexts; nothing else here uses it.
-      e.preventDefault();
-      toast(toggleDebugPanel() ? '调试面板：开' : '调试面板：关');
     }
   };
   window.addEventListener('keydown', onKey);
@@ -701,10 +678,9 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
    * under P314f, and P316 restores it for real: `--base` is pinned to 0 (the aim
    * point) and the ring grows upward out of it. In exchange the lowest half of
    * the cone falls outside the ring during bloom — the owner's explicit call
-   * ("锚点+弹着居中") after being shown that the two cannot both hold. */
-  /** below this the ring is not drawn at all: a sub-2 px "circle" is a blob
-   *  that claims dispersion the weapon does not have. Ticks carry legibility. */
-  const RETICLE_MIN_RING_PX = 1.2;
+   * ("锚点+弹着居中") after being shown that the two cannot both hold.
+   * P322: the draw floor (`minRingPx`), stroke alpha and a debug display gain
+   * live in `./reticle` so the F1 panel can tune them live. */
   let reticlePxPerRad = 680;
   let reticleScaleTimer = 0;
 
@@ -760,7 +736,9 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     // P314f: the drawn radius IS the cone, projected. No gain, no floor — a
     // round can land at spread * pxPerRad and the circle now shows exactly
     // that, so the holes fill the ring instead of hiding in its centre.
-    const radiusPx = spread * reticlePxPerRad;
+    // P322: the F1 panel may scale the DRAWING (debug only, default 1) — the
+    // cone itself is untouched.
+    const radiusPx = spread * reticlePxPerRad * reticleTuning.displayGain;
     // ticks travel with the radius so a tight shot is a compact plus, not a
     // fixed-size crosshair that swallows the ring
     const tickPx = Math.min(7, Math.max(2.5, 1.6 + radiusPx * 0.38));
@@ -777,16 +755,18 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     // channel again: `spread` above already carries `breathFactor` from
     // aimRadius(), so the circle itself inhales/exhales (±22 %, 4 s) while the
     // ticks stay welded to the aim point. No positional drift.
+    // P322: threshold and stroke alpha are panel knobs — with the shipped
+    // 1.2 px floor the 0.4–0.6 px standing circle is deliberately not drawn.
     crosshairEl.style.setProperty(
       '--ring-a',
-      radiusPx >= RETICLE_MIN_RING_PX ? '0.38' : '0',
+      radiusPx >= reticleTuning.minRingPx ? String(reticleTuning.ringAlpha) : '0',
     );
     if (xhairDbg) {
       xhairDbg.gap = radiusPx;
       xhairDbg.spread = spread;
       xhairDbg.pxPerRad = reticlePxPerRad;
       xhairDbg.tick = tickPx;
-      xhairDbg.ring = radiusPx >= RETICLE_MIN_RING_PX;
+      xhairDbg.ring = radiusPx >= reticleTuning.minRingPx;
       xhairDbg.burst = me.burst;
       xhairDbg.dist = crosshairDist;
     }
@@ -1346,7 +1326,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       // crossfade. Keep them locked or the rifle fires before it looks ready.
       setStandAimFade(raiseReady);
     },
-    refs: { engine, controls, net, me, meAvatar, tracers, bulletHoles, remotes, mobs },
+    refs: { engine, controls, net, me, meAvatar, tracers, bulletHoles, remotes, mobs, debug: debugApi, reticle: reticleTuning },
   };
 
   engine.onUpdate((dt) => game.update(dt));
