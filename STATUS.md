@@ -124,6 +124,13 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P326 — 最大仰射角 38°（user: "限制一下最大仰射角度，超过这个角度就无法开火，准星也无法超过最大仰射角度"，口径确认为"按角色动画最大角度稍微可以超过一点"）** DONE.
+- 单一常量 `MAX_ELEVATION_DEG = 38` / `MAX_ELEVATION_RAD`（`src/shared/movement.js`），角色脊柱动画上限是 35°，留 3° 余量。
+- 准星：`Controls.update` 末尾把 `pitch` 下限从 −1.15 rad（−66°）改到 `−MAX_ELEVATION_RAD`，鼠标/手柄/触摸/陀螺仪/`setPose` 全部走这一条钳位。
+- 开火：客户端 `TerrafrontGame` 增加 `elevationOk` 判定（同时喂给 `firing` 和上行的 `fire` 电平，避免远端播开火姿态却没人开火）；服务端把原始包 pitch 钳到上限，并按原始值标 `elevBlocked`，超限包里的 `shot` 队列**丢弃并回 ammo**（不是挂着等下一 tick 从合法姿态打出）。
+- 实测 `tools/probe-elev-limit.mjs` 全 PASS：注入 −60/−45/−40° 一帧后都停在 −38°，−30/−10° 原样不动；真实鼠标连续上推 24 次也停在 −38°；在 −38° 扣扳机 0.7 s，权威 `/health.shots` 11→17、弹匣 30→24（上限是含端点可开火，不是死扳机）。
+- 代价：抬头看不到天顶（星空/月亮只在低空可见），`probe-stars` / `probe-gi-block` 的 −1.4~−1.5 rad 机位现在实际是 38°，两处已加注释说明读数的含义变了。
+
 **P325 — 腰射也要上半身俯仰 + 修「准星锁到身后敌人、弹道倒飞」** DONE.
 - **腰射俯仰**（user: "腰射也要按照归零做上半身俯仰"）：`Player.setAimPitch(on)` 取代原来的 `aiming` 判定。门是"武器在手"（活着 + 非冲刺 + 非贴墙收枪），不再要求 ADS/开火。远端玩家靠快照第 13 列 `pf`（服务端 `!dead && !sprint`），`net.ts` 缺这列时回退到旧的 `aiming`。
 - **实测**（`tools/probe-pitch-hip.mjs`，读 spine2 自身世界轴 `chestDeg`）：腰射抬头 20° → 胸腔 +16.20°，ADS 抬头 20° → +16.29°，两者一致；低头 25° → −21.0°；`on` 全程 true。理论值 = 20° × 0.82（spine 0.14 + spine1 0.31 + spine2 0.37，骨盆不吃俯仰）。

@@ -86,6 +86,10 @@ async function diffMean(a, b) {
 // at the ground — the first version of this probe photographed the dirt).
 // Stand on the ground (the server owns position — a high teleport is snapped
 // back) and aim at the zenith. pitch −1.5 is up; +1.5 points at the dirt.
+// P326: the game now clamps the upward view at 38° (MAX_ELEVATION_RAD), so a
+// pitch this steep is unreachable in play — this probe keeps asking for −1.5
+// and gets −0.663, i.e. it photographs the sky at the elevation a player can
+// actually reach. Read its numbers as "38° up", not "zenith".
 const POSE = { yaw: 0, pitch: -1.5 };
 
 const CASES = [

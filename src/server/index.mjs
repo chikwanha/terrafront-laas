@@ -17,6 +17,7 @@ import { PLAY_RADIUS, terrainHeight, waterLevel } from '../shared/terrain.js';
 import {
   BULLET_DAMAGE,
   CAMERA_DISTANCE,
+  MAX_ELEVATION_RAD,
   passInput,
   MAX_HP,
   REGEN_DELAY,
@@ -736,7 +737,7 @@ function simulate(dt) {
     // the ammo packet pull the client back onto authority truth.
     const w = weaponOf(player.weapon);
     if (input.shotQueue > 0) {
-      if (player.reloadUntil || player.switchUntil) {
+      if (player.reloadUntil || player.switchUntil || input.elevBlocked) {
         input.shotQueue = 0;
         sendAmmo(entry);
       } else if (simTime - player.lastFire >= w.cooldown) {
@@ -998,7 +999,17 @@ function handlePacket(entry, id, raw) {
     input.mx = Math.max(-1, Math.min(1, finiteNum(msg.mx)));
     input.mz = Math.max(-1, Math.min(1, finiteNum(msg.mz)));
     input.yaw = finiteNum(msg.yaw);
-    input.pitch = Math.max(-1.4, Math.min(1.2, finiteNum(msg.pitch)));
+    // P326: the pitch window is the client's own look window, elevation side
+    // included. A client that walks its view above MAX_ELEVATION_RAD is either
+    // buggy or lying; clamping here keeps every remote avatar's pose inside the
+    // range the spine layer can actually reach.
+    const rawPitch = finiteNum(msg.pitch);
+    // A shot reported from that out-of-limit aim cannot be legal: the barrel
+    // physically cannot reach the crosshair up there. Flagged so the queue is
+    // DROPPED in the drain below, not held (holding would fire it later, from a
+    // legal pose the shooter never aimed).
+    input.elevBlocked = rawPitch < -MAX_ELEVATION_RAD - 1e-6;
+    input.pitch = Math.max(-MAX_ELEVATION_RAD, Math.min(1.2, rawPitch));
     input.sprint = !!msg.sprint;
     input.fire = !!msg.fire;
     // P256: the client reports each PREDICTED shot as a count (`shot: N`),
@@ -1088,7 +1099,9 @@ wss.on('connection', (ws, req) => {
   const [sx, sz] = spawnPoint();
   const name = `ranger-${id}`;
   const player = makePlayer(id, name, sx, sz);
-  const input = { mx: 0, mz: 0, yaw: 0, pitch: 0, sprint: false, fire: false, reload: false, aiming: false, torch: false, muzzle: null };
+  // `elevBlocked` (P326): the last report aimed above MAX_ELEVATION_RAD, so its
+  // shots must not be banked for a later tick.
+  const input = { mx: 0, mz: 0, yaw: 0, pitch: 0, sprint: false, fire: false, reload: false, aiming: false, torch: false, muzzle: null, elevBlocked: false };
   const entry = { ws, player, input, alive: true };
   players.set(id, entry);
 

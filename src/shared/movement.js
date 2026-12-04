@@ -48,6 +48,24 @@ export const RIFLE_UP_SPEED = 1.8;
 export const EYE_HEIGHT = 1.6;
 export const CAMERA_DISTANCE = 6.4;
 
+/**
+ * P326: how far UP the crosshair may go, degrees above the horizon — and the
+ * hard ceiling on firing elevation, because the aim ray cannot leave the
+ * crosshair: if the view cannot point higher, neither can the round.
+ *
+ * Set just past the spine layer's own travel (`AIM_PITCH_MAX` = 35° in
+ * player.ts): a couple of degrees of slack reads as "he is stretching", any
+ * more and the arms stop following the camera while the gun keeps shooting —
+ * the barrel visually pinned to chest height while the crosshair is 20° above
+ * it. Past that point the pose is a lie, so the trigger stops working too.
+ *
+ * The engine's pitch is NEGATIVE looking up (camera convention), so this value
+ * is compared against `-pitch`. Downward pitch is untouched: the 35° spine
+ * travel already covers everything a shooter does at his feet.
+ */
+export const MAX_ELEVATION_DEG = 38;
+export const MAX_ELEVATION_RAD = (MAX_ELEVATION_DEG * Math.PI) / 180;
+
 export const MAX_HP = 100;
 export const FIRE_COOLDOWN = 0.16;
 /**

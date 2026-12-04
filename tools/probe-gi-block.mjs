@@ -51,6 +51,9 @@ const info = await page.evaluate(
     window.terrafront?.freezeTruth?.(true);
     await window.__laas.setTimeOfDay(HOUR);
     await window.__laas.settle?.(90);
+    // P326: −1.42 rad is no longer reachable (the view clamps at 38° up), so
+    // this now samples the sky at MAX_ELEVATION_RAD. Still a sky-facing read,
+    // just not the near-zenith one the numbers were first tuned against.
     window.__laas.setPose?.({ p: [0, ALT, 0], yaw: 0.4, pitch: -1.42 });
     await window.__laas.settle?.(40);
     return { el: +dbg.sunSky.elevationDeg.toFixed(2) };

@@ -27,6 +27,7 @@ import {
 import {
   CAMERA_DISTANCE,
   MAG_SIZE,
+  MAX_ELEVATION_RAD,
   PLAYER_SPEED,
   RESERVE_AMMO,
   SPRINT_MULT,
@@ -938,8 +939,15 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     const triggerHeld = controls.fire && meAlive && !switching;
     const nowS = performance.now() / 1000;
     const shotDue = nowS - lastShotAt >= shotInterval;
+    // P326: elevation gate. `Controls.pitch` is clamped at -MAX_ELEVATION_RAD
+    // (looking up is negative), so this predicate is normally true — it is the
+    // belt to that clamp's braces: a pitch that arrived from somewhere else
+    // (respawn packet, orbit exit, a remote-pushed pose) can never squeeze a
+    // round out above the shoulder's limit. It is also the exact predicate the
+    // authority applies, so the two sides cannot disagree about the shot.
+    const elevationOk = controls.pitch >= -MAX_ELEVATION_RAD - 1e-4;
     const firing = triggerHeld && !reloading && !wallHolstered && mag > 0
-      && fireFaceReady && fireRaiseReady && shotDue;
+      && fireFaceReady && fireRaiseReady && shotDue && elevationOk;
     if (reloading && reloadLeft > 0) reloadLeft = Math.max(0, reloadLeft - dt);
     if (firing) {
       lastShotAt = nowS;
@@ -978,7 +986,9 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
         // rounds themselves ride `shot` as an event count — one per predicted
         // shot since the last uplink. That is what keeps the authority's
         // accepted-round count equal to the shots the player actually heard.
-        fire: triggerHeld && fireFaceReady && fireRaiseReady && !wallHolstered,
+        // P326: an over-elevated trigger is not a firing pose either — the
+        // remote body would otherwise lock its facing to a shot nobody fired.
+        fire: triggerHeld && fireFaceReady && fireRaiseReady && !wallHolstered && elevationOk,
         shot: pendingShots,
         reload: (controls.reload || (controls.fire && magServer <= 0)) && meAlive && !switching,
         aiming: aimHeld && meAlive && !switching,
