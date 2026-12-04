@@ -46,6 +46,14 @@ export interface PoolPart {
   tris: number;
   make: () => MeshStandardNodeMaterial;
   castShadow: boolean;
+  /**
+   * P313: identity of the SHADING RECIPE (not the geometry). Parts that only
+   * differ in geometry — the four variants of one species — share this key, so
+   * `Forests` can build ONE material for them instead of one per draw. Pools
+   * that leave it undefined keep a private material (their recipe closes over
+   * per-pool params, e.g. rock tone/moss, so sharing would change the look).
+   */
+  key?: string;
 }
 
 export interface VegPool {
@@ -165,6 +173,7 @@ export async function buildVegLibrary(
         tris: t.bark.index ? t.bark.index.count / 3 : 0,
         make: () => barkTexturedMaterial(barkOf(sp.barkLayer)),
         castShadow: true,
+        key: `${sp.id}:bark`,
       },
     ];
     const atlas = atlases.get(sp.id);
@@ -174,6 +183,7 @@ export async function buildVegLibrary(
         tris: t.foliage.index ? t.foliage.index.count / 3 : 0,
         make: () => foliageCardMaterial(atlas, { color: sp.foliageColor }),
         castShadow: true,
+        key: `${sp.id}:card`,
       });
     }
     return parts;
@@ -204,6 +214,7 @@ export async function buildVegLibrary(
           // cards already cast equivalent crown coverage — mesh-leaf shadow
           // casting would double the caster load for no visible gain
           castShadow: false,
+          key: `${sp.id}:leaf`,
         });
       }
       const r1 = treeParts(sp, t1);

@@ -18,6 +18,7 @@ import type { MeshStandardNodeMaterial } from 'three/webgpu';
 import type { StorageBufferNode } from 'three/webgpu';
 import {
   Fn,
+  attribute,
   bool,
   float,
   frontFacing,
@@ -106,8 +107,15 @@ export interface InstanceBinding {
   bufA: StorageBufferNode<'vec4'>;
   bufB: StorageBufferNode<'vec4'>;
   compact: StorageBufferNode<'uint'>;
-  /** offset of this draw's region in the compact list */
-  groupBase: number;
+  /**
+   * P313: the draw's region start in the compact list used to be a per-material
+   * uniform (`groupBase`), which forced one material per draw (250 of them).
+   * It is now the per-geometry vertex attribute `gbase` (see `geoWithBase`),
+   * so materials collapse to one per species×part×fade and every group shares
+   * them. Cost: one 4-byte attribute per vertex; the win is per-material state
+   * (bind group + uniform buffer + pipeline lookup) at ~11 us per collapsed
+   * material, measured in P284 / P312.
+   */
   fade?: RingFade | null;
   /** per-instance tint strength (0 disables) */
   tint?: number;
@@ -137,7 +145,8 @@ export interface FetchedInstance {
 
 /** vertex-stage fetch of the instance record through the compact list */
 export function fetchInstance(bind: InstanceBinding): FetchedInstance {
-  const base = runiform(uint(bind.groupBase));
+  // P313: region start comes from the geometry (per-draw vertex constant)
+  const base = uint(attribute('gbase', 'float') as unknown as NF);
   const slot = bind.compact.element(
     instanceIndex.add(base as unknown as NU),
   ) as unknown as NU;

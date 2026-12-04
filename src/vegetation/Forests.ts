@@ -357,6 +357,10 @@ export class Forests {
   private dirNow = new Vector3();
   private dirPrev = new Vector3(0, 0, 0);
   private hud: Record<string, number> = {};
+  /** P313: one material per shared recipe (see PoolPart.key), not per draw —
+   *  every distinct material costs a full NodeMaterial uniform upload pass in
+   *  `renderer.render`, which is where the submit-bound frame time went. */
+  private matCache = new Map<string, MeshStandardNodeMaterial>();
 
   constructor(
     private hf: Heightfield,
@@ -515,6 +519,22 @@ export class Forests {
       return g;
     };
 
+    /**
+     * P313: geometry view + the draw's `gbase` vertex constant (its region start
+     * in the compact list). Replaces the per-material `groupBase` uniform, which
+     * was the only reason every vegetation draw needed its own material — and
+     * therefore the reason 250 materials had to be re-bound per frame.
+     */
+    const geoWithBase = (src: BufferGeometry, base: number): BufferGeometry => {
+      const g = geoView(src);
+      const n = src.attributes.position?.count ?? 0;
+      g.setAttribute(
+        'gbase',
+        new BufferAttribute(new Float32Array(n).fill(base), 1),
+      );
+      return g;
+    };
+
     const layerOf = (cls: number): ScatterLayer =>
       cls < 6
         ? this.scatter.trees
@@ -580,6 +600,12 @@ export class Forests {
       return { fadeInAt: vegLodExR1, fadeOutAt: maxD - 20, band: EX_BAND };
     };
 
+    // P313 A/B switch: ?ablate=vegshare rebuilds the scene the old way (one
+    // material per draw, per-material groupBase uniform) so the two arms can be
+    // measured in alternating loads of the same build.
+    const shareMats = !(new URLSearchParams(window.location.search).get('ablate') ?? '')
+      .split(',').includes('vegshare');
+
     for (const pool of lib.pools) {
       const layer = layerOf(pool.cls);
       const rings: { ring: 0 | 1 | 2; parts: typeof pool.r1 }[] = [];
@@ -642,27 +668,38 @@ export class Forests {
       for (const { ring, parts } of rings) {
         if (!parts) continue;
         const g = groupOf(pool.cls, pool.variant, ring);
+        const fade = fadeFor(pool.cls, ring);
         for (const part of parts) {
-          const mat = part.make();
-          instanceVeg(mat, {
-            bufA: layer.bufA,
-            bufB: layer.bufB,
-            compact: this.compact,
-            groupBase: offsets[g] ?? 0,
-            fade: fadeFor(pool.cls, ring),
-            wind: windBind,
-          });
-          this.patchGI(mat);
-          // ?clsdbg=1 — flat-color every draw by VegClass (artifact triage:
-          // "which pool is that?"); keeps alpha cutouts so silhouettes read
-          if (new URLSearchParams(window.location.search).get('clsdbg') === '1') {
-            const hue = (pool.cls * 47) % 360;
-            const cdbg = new Color().setHSL(hue / 360, 0.95, 0.55);
-            const op = mat.opacityNode as unknown as NF | null;
-            mat.colorNode = vec4(vec3(cdbg.r, cdbg.g, cdbg.b), 1);
-            if (op) mat.opacityNode = op;
+          // P313: material sharing. `part.key` marks recipes that do NOT close
+          // over per-population params (all four tree variants of one species
+          // shade identically); fade depends only on (class, ring). Everything
+          // else keeps its private material, exactly as before.
+          const matKey = !shareMats || part.key === undefined
+            ? null
+            : `${part.key}|c${pool.cls}|r${ring}`;
+          let mat = matKey === null ? undefined : this.matCache.get(matKey);
+          if (mat === undefined) {
+            mat = part.make();
+            instanceVeg(mat, {
+              bufA: layer.bufA,
+              bufB: layer.bufB,
+              compact: this.compact,
+              fade,
+              wind: windBind,
+            });
+            this.patchGI(mat);
+            // ?clsdbg=1 — flat-color every draw by VegClass (artifact triage:
+            // "which pool is that?"); keeps alpha cutouts so silhouettes read
+            if (new URLSearchParams(window.location.search).get('clsdbg') === '1') {
+              const hue = (pool.cls * 47) % 360;
+              const cdbg = new Color().setHSL(hue / 360, 0.95, 0.55);
+              const op = mat.opacityNode as unknown as NF | null;
+              mat.colorNode = vec4(vec3(cdbg.r, cdbg.g, cdbg.b), 1);
+              if (op) mat.opacityNode = op;
+            }
+            if (matKey !== null) this.matCache.set(matKey, mat);
           }
-          addDraw(part.geo, mat, g, part.tris);
+          addDraw(geoWithBase(part.geo, offsets[g] ?? 0), mat, g, part.tris);
           // per-cascade caster siblings. Tree R2 skips its card/bark parts —
           // the crown proxy below carries the whole far shadow (a cascade
           // texel ≥0.5 m out there; 1.8k-tri cards bought nothing but raster)
@@ -676,18 +713,26 @@ export class Forests {
             pool.cls < 6 && ring === 1 && crownDensity > 0 ? 2 : CASCADES,
           );
           if (part.castShadow && ringCasts && !proxyOwnsRing) {
+            const casterKey = !shareMats || part.key === undefined
+              ? null
+              : `${part.key}|c${pool.cls}|r${ring}|cast`;
             for (let c = 0; c < cascadeMax; c++) {
               const cg = casterGroupOf(c, pool.cls, pool.variant, ring);
-              const cmat = part.make();
-              instanceVeg(cmat, {
-                bufA: layer.bufA,
-                bufB: layer.bufB,
-                compact: this.compact,
-                groupBase: offsets[cg] ?? 0,
-                fade: null,
-                wind: windBind,
-              });
-              addDraw(geoView(part.geo), cmat, cg, 0, 2 + c);
+              let cmat = casterKey === null
+                ? undefined
+                : this.matCache.get(casterKey);
+              if (cmat === undefined) {
+                cmat = part.make();
+                instanceVeg(cmat, {
+                  bufA: layer.bufA,
+                  bufB: layer.bufB,
+                  compact: this.compact,
+                  fade: null,
+                  wind: windBind,
+                });
+                if (casterKey !== null) this.matCache.set(casterKey, cmat);
+              }
+              addDraw(geoWithBase(part.geo, offsets[cg] ?? 0), cmat, cg, 0, 2 + c);
             }
           }
         }
@@ -697,39 +742,37 @@ export class Forests {
         // pools only survive at TRUE crown gaps
         if (ring > 0 && ringCasts && crownDensity > 0 && poolDims) {
           const proxyGeo = crownProxyGeometry(poolDims);
+          const casterBind = {
+            bufA: layer.bufA,
+            bufB: layer.bufB,
+            compact: this.compact,
+            fade: null,
+          };
+          // P313: the proxy recipe closes over (density, dims) only — dims are
+          // fitted per variant, so four cascades of one pool share ONE material
+          const proxyKey = shareMats
+            ? `proxy|c${pool.cls}|v${pool.variant}|r${ring}`
+            : null;
+          let pmat = proxyKey === null ? undefined : this.matCache.get(proxyKey);
+          if (pmat === undefined) {
+            pmat = proxyCasterMat(casterBind, crownDensity, poolDims, false);
+            if (proxyKey !== null) this.matCache.set(proxyKey, pmat);
+          }
           for (let c = 0; c < CAST_CASCADES; c++) {
             const cg = casterGroupOf(c, pool.cls, pool.variant, ring);
-            const pmat = proxyCasterMat(
-              {
-                bufA: layer.bufA,
-                bufB: layer.bufB,
-                compact: this.compact,
-                groupBase: offsets[cg] ?? 0,
-                fade: null,
-              },
-              crownDensity,
-              poolDims,
-              false,
-            );
-            addDraw(geoView(proxyGeo), pmat, cg, 0, 2 + c);
+            addDraw(geoWithBase(proxyGeo, offsets[cg] ?? 0), pmat, cg, 0, 2 + c);
           }
           // impostor band (variant 0 carries it: one caster group per cls)
           if (ring === 2 && pool.variant === 0) {
+            const impKey = shareMats ? `proxy|c${pool.cls}|v0|r3|imp` : null;
+            let imat = impKey === null ? undefined : this.matCache.get(impKey);
+            if (imat === undefined) {
+              imat = proxyCasterMat(casterBind, crownDensity, poolDims, true);
+              if (impKey !== null) this.matCache.set(impKey, imat);
+            }
             for (let c = 0; c < CAST_CASCADES; c++) {
               const cg = casterGroupOf(c, pool.cls, 0, 3);
-              const pmat = proxyCasterMat(
-                {
-                  bufA: layer.bufA,
-                  bufB: layer.bufB,
-                  compact: this.compact,
-                  groupBase: offsets[cg] ?? 0,
-                  fade: null,
-                },
-                crownDensity,
-                poolDims,
-                true,
-              );
-              addDraw(geoView(crownProxyGeometry(poolDims)), pmat, cg, 0, 2 + c);
+              addDraw(geoWithBase(proxyGeo, offsets[cg] ?? 0), imat, cg, 0, 2 + c);
             }
           }
         }
@@ -743,11 +786,10 @@ export class Forests {
         bufA: this.scatter.trees.bufA,
         bufB: this.scatter.trees.bufB,
         compact: this.compact,
-        groupBase: offsets[g] ?? 0,
         fade: fadeFor(cls, 3),
       });
       this.patchGI(mat);
-      addDraw(impostorQuad(), mat, g, 2);
+      addDraw(geoWithBase(impostorQuad(), offsets[g] ?? 0), mat, g, 2);
     }
 
     // ---- indirect buffer -------------------------------------------------------
