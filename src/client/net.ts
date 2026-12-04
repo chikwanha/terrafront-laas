@@ -118,6 +118,7 @@ export class Net {
       if (this.shoulderPayload) ws.send(this.shoulderPayload);
       if (this.bloomPayload) ws.send(this.bloomPayload);
       if (this.breathPayload) ws.send(this.breathPayload);
+      for (const p of this.zeroPayloads.values()) ws.send(p);
     };
     ws.onclose = () => {
       this.connected = false;
@@ -257,6 +258,15 @@ export class Net {
   sendBloom(v: number) {
     this.bloomPayload = JSON.stringify({ t: 'bloom', v });
     if (this.ws?.readyState === 1) this.ws.send(this.bloomPayload);
+  }
+
+  /** Last zero-range tuning, replayed after every reconnect (see sendZero). */
+  private zeroPayloads = new Map<string, string>();
+
+  sendZero(weapon: string, v: number) {
+    const payload = JSON.stringify({ t: 'zero', w: weapon, v });
+    this.zeroPayloads.set(weapon, payload);
+    if (this.ws?.readyState === 1) this.ws.send(payload);
   }
 
   /**

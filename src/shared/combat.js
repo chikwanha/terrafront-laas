@@ -382,6 +382,35 @@ export function castSegment(ox, oy, oz, px, py, pz, targets, out = shotOut, targ
 }
 
 /**
+ * P324 (owner: "超过最大归零距离后只能按最大归零上抬弹道") — where the BARREL is
+ * allowed to be elevated for, given the point the crosshair is actually on.
+ *
+ * `zero` is the weapon's zero range in metres. Inside it the returned point IS
+ * the aim point, so the round lands where the sights look. Past it the point is
+ * pulled back along the sight line to `zero` metres: the solver elevates the
+ * barrel only as much as that nearer zero needs, the direction stays the same,
+ * and the round falls progressively below the reticle at longer ranges — the
+ * holdover a real shooter has to add. Returns the distance the spread offsets
+ * must be scaled by (the angular cone is unchanged, since |offset| = s·d).
+ */
+export function zeroedAimPoint(ox, oy, oz, ax, ay, az, zero, out) {
+  const dx = ax - ox;
+  const dy = ay - oy;
+  const dz = az - oz;
+  const dist = Math.hypot(dx, dy, dz);
+  if (!(dist > 1e-3) || !(zero > 0)) {
+    out[0] = ax; out[1] = ay; out[2] = az;
+    return dist;
+  }
+  const d = Math.min(dist, zero);
+  const k = d / dist;
+  out[0] = ox + dx * k;
+  out[1] = oy + dy * k;
+  out[2] = oz + dz * k;
+  return d;
+}
+
+/**
  * Trace a ray against the terrain and a list of players.
  *
  * `targets` are player records with `{ id, x, y, z, dead }`; the shooter must

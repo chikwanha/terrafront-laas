@@ -13,7 +13,7 @@ import {
   MUZZLE_FWD, MUZZLE_RIGHT, MUZZLE_UP, muzzleOffset, setMuzzleOffset,
   setShoulderOffset, shoulderOffset,
 } from '../shared/combat.js';
-import { setBloomPerRecoil, setBreathGain, setBreathPeriod, setHoldScale, setMovePerMs, weaponTuning } from '../shared/weapons.js';
+import { setBloomPerRecoil, setBreathGain, setBreathPeriod, setHoldScale, setMovePerMs, setZeroRange, weaponTuning, zeroRange } from '../shared/weapons.js';
 import { resetReticleTuning, reticleTuning } from '../game/reticle';
 import { cameraSettings, DEFAULT_CAMERA, resetCameraSettings } from '../shared/camera.js';
 import {
@@ -76,6 +76,7 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     sendMuzzle(r: number, f: number, u: number): void;
     sendShoulder(r: number, u: number): void;
     sendBloom(v: number): void;
+    sendZero(weapon: string, v: number): void;
     sendBreath(gain: number, period: number, holdScale: number, movePerMs: number): void;
     sendTime(p: { h?: number; s?: number; lat?: number; d?: number }): void;
     onTime?: (m: { h: number; s?: number; lat?: number; d?: number }) => void;
@@ -138,6 +139,13 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
   add({ key: 'wp.breathT', label: '呼吸周期 (s)', min: 1, max: 12, step: 0.1,
     get: () => weaponTuning.breathPeriod,
     set: (v) => { setBreathPeriod(v); net.sendBreath(weaponTuning.breathGain, weaponTuning.breathPeriod, weaponTuning.holdScale, weaponTuning.movePerMs); } });
+  // P324: per-weapon ZERO range — the barrel is only elevated for this distance,
+  // past it the rounds fall below the reticle (holdover is the player's job).
+  (['carbine', 'rifle', 'smg', 'shotgun'] as const).forEach((w) => {
+    add({ key: `wp.zero.${w}`, label: `归零 ${w} (m)`, min: 25, max: 1200, step: 5,
+      get: () => zeroRange(w),
+      set: (v) => { setZeroRange(w, v); net.sendZero(w, v); } });
+  });
   add({ key: 'muzzle.right', label: '枪口 右向 (m)', min: -1.2, max: 1.2, step: 0.01,
     get: () => muzzleOffset.right,
     set: (v) => { setMuzzleOffset(v, muzzleOffset.fwd, muzzleOffset.up); net.sendMuzzle(muzzleOffset.right, muzzleOffset.fwd, muzzleOffset.up); } });

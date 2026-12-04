@@ -124,6 +124,16 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P324 — 弹道上抬只在"归零距离"以内补偿，超过就按最大归零打（user: "武器上抬归零范围按对应武器设定…超过最大归零距离后只能按最大归零来上抬弹道；另外上抬弹道时角色上半身俯仰也有按瞄准俯仰变化吗？"）。** DONE.
+- **归零距离** `WEAPONS[type].zero`：卡宾 600 / 精确射手 800（光学瞄具）/ SMG 200 / 霰弹 100（机瞄）。`zeroRange(type)` / `setZeroRange(type, v)`（clamp 25–1200，覆盖表 `zeroOverride`）。
+- **`zeroedAimPoint(ox,oy,oz,ax,ay,az,zero,out)`**（`src/shared/combat.js`）：把瞄准点沿瞄准线拉回到 `min(dist, zero)`，返回这个距离 `liftDist`。`solveLaunchDir` 接到这个点 —— 近于归零距离 = 原来那样"打哪指哪"；超过归零距离 = 枪管只按归零距离那点抬，弹道越过归零距离后**自然逐段落到准星下方**，玩家得自己抬枪（holdover）。
+- **散布口径不变**：`spreadOffset` 的偏移量乘 `liftDist` 而不是真实 `aimDist`，所以锥的角度大小（MOA）不受归零影响，只是整组跟着"归零射线"走（P317 的"抬一个圈半径包在圈里"仍在）。
+- **两侧同步**：服务端 `fire()` 与客户端 `launchLocalRound()` 都走同一个 `zeroedAimPoint` + `zeroRange`（否则权威弹着和曳光会分家）。新报文 `{t:'zero', w, v}`，`net.sendZero(w, v)`，`onopen` 重连重放（`zeroPayloads` map，按武器记住）。
+- **F1 面板**（弹道 / 挂点组）新增四行：`归零 carbine / rifle / smg / shotgun (m)`，25–1200 step 5，改一行只影响那一把枪，写盘到 `debug-settings.json`。
+- **实测**（`tools/probe-zero-range.mjs`，同一姿态瞄 1000 m 天空，只动滑块）：zero 600 → `aimDist 997.6 / liftDist 600 / 抬升 9.66 MOA`；zero 1000 → `997.6 / 997.6 / 22.62 MOA`；改回 600 → `liftDist 600`、抬升回到 10.97 MOA（锥内随机抖动 ±6 MOA，属正常）。离线复算（同一 `stepBallistics`）：卡宾水平射，600 m 内残差 ≤0.5 cm；**700 m −1.15 m、800 m −2.84 m、1000 m −8.40 m**；SMG 300 m −2.49 m、400 m −8.36 m；霰弹 200 m −4.70 m —— 这就是"超过归零只能按最大归零上抬"的可视结果。
+- **上半身俯仰（回答用户第二问）**：`src/client/player.ts` 确实按瞄准俯仰分层驱动 —— `AIM_PITCH_MAX = 35°`、`AIM_PITCH_SMOOTH = 8`、`PITCH_SHARE = [0.14, 0.31, 0.37, 0.18]`（spine / spine1 / spine2 / head，骨盆 0，因为骨盆一动站着不动的脚会被拖走），只在 `aiming` 时生效、`aimPitch` 平滑追 `-pitch`。但**归零补偿的那点抬角（10–23 MOA ≈ 0.17–0.4°）不进骨骼**：它在弹道解算里，不在身体上；真人也不会为 0.2° 抬肩。另外 35° 的夹限只在"身体"，抬头看到天顶时头会先到极限。
+- 待用户拍板：霰弹 100 m、精确射手 800 m 是按常识选的默认（用户只明确给了 SMG 200、步枪 600）。
+
 **P323 — 把散布全部量化成 MOA 预算（user: "影响散布的所有因素都量化成 MOA，弹道按这个 MOA 散布"）。** DONE.
 - **`dispersion(type, ctx)`** 返回逐项预算（全部是"半径 MOA"，弧度单位除以 `MOA` 即为 MOA）：
   `mech` 枪械机械精度（卡宾 2.5 / 精确射手 1.5 / SMG 3.0 / 霰弹 2.0，ADS 倍率挂在这一项）；

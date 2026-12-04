@@ -22,6 +22,7 @@ import {
   solveLaunchDir,
   viewPoint,
   weaponClipDistance,
+  zeroedAimPoint,
 } from '../shared/combat.js';
 import {
   CAMERA_DISTANCE,
@@ -44,6 +45,7 @@ import {
   spreadOffset,
   spreadRadius,
   weaponOf,
+  zeroRange,
 } from '../shared/weapons.js';
 import {
   SPRINT_PULL,
@@ -166,6 +168,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
    *  the MOA budget so the F1 panel can print where the cone comes from. */
   const xhairDbg = {
     gap: 0, spread: 0, pxPerRad: 0, tick: 0, ring: false, burst: 0, dist: 0,
+    /** P324: zero range of the held weapon and how far the last round was
+     *  allowed to compensate for (min(aimDist, zero)), plus the barrel tilt
+     *  above the sight line in MOA. */
+    zero: 0, aimDist: 0, liftDist: 0, elevMoa: 0,
     disp: { mech: 0, hold: 0, breath: 0, move: 0, recoil: 0, pellet: 0, total: 0 },
   };
   const toast = (text: string): void => {
@@ -261,6 +267,8 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   // ---------------------------------------------------------------- scratch
   const aimV = [0, 0, 0];
   const aimWorld = [0, 0, 0];
+  /** P324: the aim point the barrel is allowed to compensate for (zero range). */
+  const zeroAim = [0, 0, 0];
   const torchAimArr = [0, 0, 0];
   const torchAim = new Vector3();
   const muzzleWorld = new Vector3();
@@ -486,6 +494,23 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   net.onImpact = (msg) => {
     if (!Array.isArray(msg.o)) return;
     shotEnd.set(msg.o[0], msg.o[1], msg.o[2]);
+    // P324: how far the AUTHORITY's impact sat off the sight line that was on
+    // screen when the round left — the number that answers "does the group
+    // still fall inside the circle, or below it past the zero range".
+    // `off` is metres, positive = above the crosshair.
+    let along = 0;
+    let off = 0;
+    if (shotRay.dirLen > 0) {
+      const vx = shotEnd.x - shotRay.ox;
+      const vy = shotEnd.y - shotRay.oy;
+      const vz = shotEnd.z - shotRay.oz;
+      along = vx * shotRay.dx + vy * shotRay.dy + vz * shotRay.dz;
+      const px = vx - shotRay.dx * along;
+      const py = vy - shotRay.dy * along;
+      const pz = vz - shotRay.dz * along;
+      // signed vertical part of the perpendicular residual
+      off = py * shotRay.ux + px * shotRay.uy + pz * shotRay.uz;
+    }
     // P314f: debug mirror of the AUTHORITY's impact points, so a probe can
     // check that the holes really fill the drawn circle (ground hits leave no
     // decal, so the decals alone can't answer it).
@@ -496,6 +521,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       // the round is in flight, so impact-time `r` understates the cone the
       // shot was fired into). Probes should compare against this one.
       rf: ringAtFirePx,
+      along, off,
       t: performance.now(),
     });
     if (shotLog.length > 96) shotLog.shift();
@@ -541,6 +567,18 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     const baseX = (aimWorld[0] - muzzleWorld.x) / Math.max(1e-3, aimDist);
     const baseY = (aimWorld[1] - muzzleWorld.y) / Math.max(1e-3, aimDist);
     const baseZ = (aimWorld[2] - muzzleWorld.z) / Math.max(1e-3, aimDist);
+    // P324: remember the sight line so an incoming authority impact can be
+    // measured against it (`shotLog[].off`, metres, + = above the crosshair).
+    {
+      shotRay.ox = muzzleWorld.x; shotRay.oy = muzzleWorld.y; shotRay.oz = muzzleWorld.z;
+      shotRay.dx = baseX; shotRay.dy = baseY; shotRay.dz = baseZ;
+      let ux = -baseY * baseX;
+      let uy = 1 - baseY * baseY;
+      let uz = -baseY * baseZ;
+      const ul = Math.hypot(ux, uy, uz) || 1;
+      shotRay.ux = ux / ul; shotRay.uy = uy / ul; shotRay.uz = uz / ul;
+      shotRay.dirLen = 1;
+    }
     const pellets = w.pellets || 1;
     const seed = Math.floor(performance.now() * 1000);
     const tracerRule = debugAllTracers ? true : pellets > 1 ? n % 3 === 0 : n % 4 === 0 || n > w.mag - 3;
@@ -554,6 +592,14 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       breath: breathFactor(me.id),
     });
     ringAtFirePx = lift * reticlePxPerRad;
+    // P324: the barrel is only elevated for the weapon's ZERO range. Past it the
+    // group keeps its angular size but rides the zero line, so the rounds fall
+    // below the crosshair and the player has to hold over.
+    const liftDist = zeroedAimPoint(
+      muzzleWorld.x, muzzleWorld.y, muzzleWorld.z,
+      aimWorld[0], aimWorld[1], aimWorld[2],
+      zeroRange(weaponType), zeroAim,
+    );
     for (let p = 0; p < pellets; p++) {
       const [sx, sy, sz] = spreadOffset(weaponType, seed + p * PELLET_SEED_STEP, {
         aiming: controls.aiming,
@@ -568,14 +614,22 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       }, [baseX, baseY, baseZ], lift);
       solveLaunchDir(
         muzzleWorld.x, muzzleWorld.y, muzzleWorld.z,
-        aimWorld[0] + sx * aimDist,
-        aimWorld[1] + sy * aimDist,
-        aimWorld[2] + sz * aimDist,
+        zeroAim[0] + sx * liftDist,
+        zeroAim[1] + sy * liftDist,
+        zeroAim[2] + sz * liftDist,
         w.speed, w.drag, shotDirOut,
       );
       shotDir.set(shotDirOut[0], shotDirOut[1], shotDirOut[2]);
       tracers.launch(muzzleWorld, shotDir, w.speed, 0, tracerRule, w.drag);
     }
+    // P324 probe/debug mirrors: how far the barrel was allowed to compensate for
+    // and how far it actually had to tilt above the sight line. `liftDist <
+    // aimDist` means the target sits past the zero range — holdover from here on.
+    const cosElev = shotDirOut[0] * baseX + shotDirOut[1] * baseY + shotDirOut[2] * baseZ;
+    xhairDbg.zero = zeroRange(weaponType);
+    xhairDbg.aimDist = aimDist;
+    xhairDbg.liftDist = liftDist;
+    xhairDbg.elevMoa = (Math.acos(Math.max(-1, Math.min(1, cosElev))) / 0.0002908882);
   };
 
   // ---------------------------------------------------------------- server truth
@@ -593,9 +647,12 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
    *  the "rubber-band drag" the user feels. */
   const netDebug = { dist: 0, dragMps: 0, dragAlong: 0, snaps: 0 };
   /** P314f: authority impact points (ring-fill probe); capped, debug only. */
-  const shotLog: { x: number; y: number; z: number; r: number; rf?: number; t: number }[] = [];
+  const shotLog: { x: number; y: number; z: number; r: number; rf?: number; along?: number; off?: number; t: number }[] = [];
   /** P318: ring radius (px) the last local round was solved against. */
   let ringAtFirePx = 0;
+  /** P324: sight line of the last local round (unit dir + the perpendicular
+   *  "up" used to sign the impact residual in shotLog). */
+  const shotRay = { ox: 0, oy: 0, oz: 0, dx: 0, dy: 1, dz: 0, ux: 0, uy: 0, uz: 0, dirLen: 0 };
   // Its own global, not `__laasDbg`: the LAAS scene REPLACES that object during
   // build (`__laasDbg = { engine, sunSky, … }`), which wipes anything merged in
   // before it. `__tf` survives for the whole session.

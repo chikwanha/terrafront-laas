@@ -43,8 +43,9 @@ import {
   solveLaunchDir,
   stepRound,
   viewPoint,
+  zeroedAimPoint,
 } from '../shared/combat.js';
-import { WEAPONS, WEAPON_ORDER, weaponOf, spreadOffset, spreadRadius, breathFactor, setBreathGain, setBreathPeriod, setHoldScale, setMovePerMs, PELLET_SEED_STEP, SWITCH_SECONDS, setBloomPerRecoil } from '../shared/weapons.js';
+import { WEAPONS, WEAPON_ORDER, weaponOf, spreadOffset, spreadRadius, breathFactor, setBreathGain, setBreathPeriod, setHoldScale, setMovePerMs, setZeroRange, zeroRange, PELLET_SEED_STEP, SWITCH_SECONDS, setBloomPerRecoil } from '../shared/weapons.js';
 import { advanceHours, sanitizeTimePatch, timeMessage, timeStateFromSaved } from '../shared/time.js';
 import {
   ENEMY_ATTACK_COOLDOWN,
@@ -170,6 +171,8 @@ const MAX_ROUNDS = 256;
 /** Scratch for the per-round target list and the aim point. */
 const roundTargets = [];
 const aimScratch = [0, 0, 0];
+/** P324: the aim point the barrel is allowed to compensate for (zero range). */
+const zeroAimScratch = [0, 0, 0];
 /** Scratch for the broadcast muzzle position; shots allocate nothing. */
 const muzzleOut = [0, 0, 0];
 /** Last backend report posted by a client (why it is on WebGL2, if it is). */
@@ -499,6 +502,13 @@ function fire(player) {
     aimScratch[2] - muzzleOut[2],
   );
   const dirOut = [0, 0, 0];
+  // P324: the barrel only compensates for the weapon's zero range; beyond it the
+  // group rides the zero line and the player must hold over.
+  const liftDist = zeroedAimPoint(
+    muzzleOut[0], muzzleOut[1], muzzleOut[2],
+    aimScratch[0], aimScratch[1], aimScratch[2],
+    zeroRange(player.weapon), zeroAimScratch,
+  );
   // P317: the reticle's bottom vertex sits on the aim point, so the pattern is
   // lifted one radius up — same value the client draws with. All rounds then
   // land between the aim point and the top of the circle.
@@ -518,9 +528,9 @@ function fire(player) {
     // angular jitter × range = lateral offset in the target plane (metres)
     solveLaunchDir(
       muzzleOut[0], muzzleOut[1], muzzleOut[2],
-      aimScratch[0] + sx * aimDist,
-      aimScratch[1] + sy * aimDist,
-      aimScratch[2] + sz * aimDist,
+      zeroAimScratch[0] + sx * liftDist,
+      zeroAimScratch[1] + sy * liftDist,
+      zeroAimScratch[2] + sz * liftDist,
       w.speed, w.drag, dirOut,
     );
     const pdx = dirOut[0];
@@ -1029,6 +1039,11 @@ function handlePacket(entry, id, raw) {
     // drawn circle and the real spread part company. Clamped inside
     // setBloomPerRecoil, so a hostile message cannot hose the spread.
     setBloomPerRecoil(Number(msg.v));
+  } else if (msg.t === 'zero') {
+    // P324: per-weapon zero range from the F1 panel. The barrel elevation is
+    // solved on this side too, so the slider must land here or the tracers the
+    // client predicts and the hits the server judges would disagree.
+    if (WEAPONS[msg.w]) setZeroRange(msg.w, Number(msg.v));
   } else if (msg.t === 'breath') {
     // P322/P323: same reasoning as 'bloom' — the shooter-side terms scale the
     // cone that the authority actually fires. Clamped in the setters, so a

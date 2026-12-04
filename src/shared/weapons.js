@@ -101,26 +101,62 @@ export const WEAPONS = {
     name: 'CARBINE', damage: 26, cooldown: 0.08, mag: 30, reserve: 300,
     reload: 2.1, spread: 0.00073, hold: 0.0014544, adsSpread: 0.42, recoil: 1.0, recovery: 0.36,
     speed: 880, drag: 0.00104, effective: 500, pellets: 1, tracer: 0xffe29a,
+    zero: 600,
   },
   rifle: {
     name: 'MARKSMAN', damage: 42, cooldown: 0.2, mag: 20, reserve: 160,
     reload: 2.6, spread: 0.00044, hold: 0.0017453, adsSpread: 0.36, recoil: 1.45, recovery: 0.78,
     speed: 853, drag: 0.00062, effective: 800, pellets: 1, tracer: 0xffd28a,
+    zero: 800,
   },
   smg: {
     name: 'VULTURE SMG', damage: 17, cooldown: 0.075, mag: 30, reserve: 300,
     reload: 1.7, spread: 0.00087, hold: 0.0020362, adsSpread: 0.55, recoil: 0.60, recovery: 0.18,
     speed: 400, drag: 0.0028, effective: 200, pellets: 1, tracer: 0x9ad8ff,
+    zero: 200,
   },
   shotgun: {
     name: 'BREACH', damage: 9, cooldown: 0.25, mag: 8, reserve: 64,
     reload: 2.9, spread: 0.013, aimError: 0.00058, hold: 0.0017453, adsSpread: 0.75,
     recoil: 1.70, recovery: 0.6,
     speed: 280, drag: 0.0060, effective: 70, pellets: 9, tracer: 0xffc878,
+    zero: 100,
   },
 };
 
 export const WEAPON_ORDER = ['carbine', 'rifle', 'smg', 'shotgun'];
+
+/**
+ * P324 (owner: "武器上抬归零范围按对应武器设定，超过最大归零后只能按最大归零
+ * 上抬弹道") — the range the sights are ZEROED at, in metres:
+ *
+ *   carbine  600  — iron sights, the owner's figure for a rifle
+ *   rifle    800  — the marksman gun's OPTIC zero (its effective range)
+ *   smg      200  — short-range iron sights, 9 mm drops like a stone past it
+ *   shotgun  100  — bead, buckshot
+ *
+ * The barrel is only ever elevated enough to put the round on the crosshair AT
+ * THIS RANGE. Closer than it, the solve still aims true (a 100 m shot with a
+ * 600 m zero is flat anyway); past it the barrel stays at the zero elevation
+ * and the round falls progressively lower than the reticle — the player has to
+ * hold over, exactly like a real rifle. Before P324 the solver compensated at
+ * any distance, which made every gun a laser at 1 km.
+ */
+const ZERO_RANGE = Object.fromEntries(
+  Object.entries(WEAPONS).map(([k, w]) => [k, w.zero ?? 300]),
+);
+/** Live overrides from the F1 panel (`zero.<type>` rows); none by default. */
+const zeroOverride = {};
+export function zeroRange(type) {
+  const v = zeroOverride[type];
+  return Number.isFinite(v) ? v : (ZERO_RANGE[type] ?? 300);
+}
+export function setZeroRange(type, v) {
+  const n = Number(v);
+  if (!(n > 0)) return zeroRange(type);
+  zeroOverride[type] = Math.min(1200, Math.max(25, n));
+  return zeroOverride[type];
+}
 
 /**
  * P213b (2026-11-30, user call "物理派生"): the ONLY free constant of the
