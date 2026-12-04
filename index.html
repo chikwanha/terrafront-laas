@@ -107,12 +107,15 @@
        * (see TerrafrontGame), so the ring actually reads at every stance
        * instead of pinning to a 2 px floor. Border alpha 0.26 → 0.35: at the
        * new floor radius the ring was being swallowed by the tick roots. */
-      #crosshair { position: absolute; left: 50%; top: 50%; width: 0; height: 0; --gap: 11px; }
+      /* P314c: the ticks travel with the radius (TerrafrontGame writes --tick
+       * 2.5..7 px), so a tight first shot is a compact plus instead of a fixed
+       * 7 px arm pair that swallowed the ring at every stance. */
+      #crosshair { position: absolute; left: 50%; top: 50%; width: 0; height: 0; --gap: 11px; --tick: 7px; }
       #crosshair i { position: absolute; display: block; background: rgba(255, 255, 255, 0.88); box-shadow: 0 0 2px rgba(0, 0, 0, 0.85); }
-      #crosshair i:nth-child(1) { width: 1.5px; height: 7px; left: -0.75px; top: calc(-1 * var(--gap) - 7px); }
-      #crosshair i:nth-child(2) { width: 1.5px; height: 7px; left: -0.75px; top: var(--gap); }
-      #crosshair i:nth-child(3) { height: 1.5px; width: 7px; top: -0.75px; left: calc(-1 * var(--gap) - 7px); }
-      #crosshair i:nth-child(4) { height: 1.5px; width: 7px; top: -0.75px; left: var(--gap); }
+      #crosshair i:nth-child(1) { width: 1.5px; height: var(--tick); left: -0.75px; top: calc(-1 * var(--gap) - var(--tick)); }
+      #crosshair i:nth-child(2) { width: 1.5px; height: var(--tick); left: -0.75px; top: var(--gap); }
+      #crosshair i:nth-child(3) { height: 1.5px; width: var(--tick); top: -0.75px; left: calc(-1 * var(--gap) - var(--tick)); }
+      #crosshair i:nth-child(4) { height: 1.5px; width: var(--tick); top: -0.75px; left: var(--gap); }
       #crosshair::before {
         content: ""; position: absolute; left: calc(-1 * var(--gap)); top: calc(-1 * var(--gap));
         width: calc(var(--gap) * 2); height: calc(var(--gap) * 2);

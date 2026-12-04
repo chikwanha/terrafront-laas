@@ -32,7 +32,7 @@ const shot = async (name) => {
     path: `shots/${TAG}-${name}.png`,
     clip: { x: 640 - 70, y: 360 - 70, width: 140, height: 140 },
   });
-  console.log(`${name}: gap ${n.gap.toFixed(2)}px  spread ${n.spread.toFixed(5)} rad  restGainK ${n.gain.toFixed(1)}  dist ${n.dist.toFixed(0)}m`);
+  console.log(`${name}: gap ${n.gap.toFixed(2)}px  tick ${n.tick.toFixed(2)}px  spread ${n.spread.toFixed(5)} rad  dist ${n.dist.toFixed(0)}m`);
 };
 
 await shot('idle');

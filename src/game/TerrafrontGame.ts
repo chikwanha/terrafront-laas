@@ -38,7 +38,9 @@ import {
   PELLET_SEED_STEP,
   SWITCH_IN_SECONDS,
   SWITCH_SECONDS,
+  aimRadius,
   breathFactor,
+  pelletConeRadius,
   spreadOffset,
   spreadRadius,
   weaponOf,
@@ -137,7 +139,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   /** P314: traced crosshair range, mirrored for the reticle (see hudTick). */
   let crosshairDist = 0;
   /** P314: live reticle numbers, exposed on `__tf.xhair` for probes. */
-  const xhairDbg = { gap: 0, spread: 0, pxPerRad: 0, gain: 1, dist: 0 };
+  const xhairDbg = { gap: 0, spread: 0, pxPerRad: 0, tick: 0, dist: 0 };
   const toast = (text: string): void => {
     toastEl.textContent = text;
     toastEl.style.opacity = '1';
@@ -557,7 +559,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
    * the real cone; the only remaining liberty is one GLOBAL, uniform
    * magnification so the 4 MOA standing cone isn't sub-pixel:
    *
-   *     radiusPx = max(FLOOR, RETICLE_DRAW_GAIN * spread * pxPerRad)
+   *     radiusPx = max(FLOOR, RETICLE_DRAW_GAIN * aimRadius * pxPerRad + conePx)
    *
    * Every term of `spread` still behaves exactly as the authority models it —
    * per-weapon mechanical precision × movement × bloom (recoil) × breathing ×
@@ -566,17 +568,25 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
    * and bent breath/recoil response out of proportion; that is what the owner
    * rejected.
    *
-   * What the gain buys: at 720p one radian is ~677 px, so a carbine's standing
-   * 4 MOA cone is 0.65 px — invisible and, worse, pinned by any floor. ×2.5 is
-   * uniform across weapons, so the ring still shows REAL relative accuracy:
-   * shotgun standing (pellet cone 0.013 rad) draws ~12× the carbine's ring,
-   * exactly as the cones differ. The `max(realPx)` guard is folded into the
-   * gain (> 1), so the P136 invariant (circle ⊇ cone) always holds. */
+   * P314c (owner: "首发散布圈瞄准近距离还是很大") — two more liberties removed:
+   *
+   *   1. The pellet cone was being magnified by the same legibility gain as the
+   *      aim error. A 00-buck pattern is a BARREL property: at 20 m it really is
+   *      ~30 cm of radius, so ×4 made it read as a dinner plate at contact
+   *      range. The cone is now projected 1:1; only the AIM ERROR (the part the
+   *      shooter's hold and the weapon's MOA spec describe) gets the gain.
+   *   2. The four ticks were a fixed 7 px, so the whole crosshair spanned
+   *      gap+7 px and never visibly changed while the ring hid inside the tick
+   *      roots — the thing that "looked large and frozen" was the arms, not the
+   *      circle. Tick length now travels 2.5 → 7 px with the radius, so a tight
+   *      first shot reads as a compact plus that opens up under bloom.
+   *
+   * The `max(realPx)` guard is folded into the gain (> 1), so the P136
+   * invariant (drawn circle ⊇ real cone) still holds. */
   const RETICLE_FLOOR_PX = 2;
-  /** uniform legibility magnification — 2.5× the true cone (see note above).
-   *  This is the ONLY non-physical constant in the reticle: drop it to 1 to
-   *  draw the cone at exactly the projected size (sub-pixel at standing). */
-  const RETICLE_DRAW_GAIN = 2.5;
+  /** legibility magnification of the AIM ERROR only (cone stays 1:1).
+   *  The ONLY non-physical constant in the reticle: 1 = exact projection. */
+  const RETICLE_DRAW_GAIN = 4;
   let reticlePxPerRad = 680;
   let reticleScaleTimer = 0;
 
@@ -615,30 +625,35 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     // the old call omitted (the server multiplies the cone by up to 1.5× at
     // long range, so the drawn circle was smaller than the real cone and
     // rounds could land outside it).
-    const spread = spreadRadius(weaponType, {
+    const spreadCtx = {
       aiming: controls.aiming,
       speed: Math.hypot(me.vx, me.vz),
       burst: me.burst,
       breath: breathFactor(me.id),
       distance: crosshairDist,
-    });
+    };
+    const spread = spreadRadius(weaponType, spreadCtx);
     // re-measure the projection a few times a second (resize / frame-box change)
     reticleScaleTimer -= dt;
     if (reticleScaleTimer <= 0) {
       reticleScaleTimer = 0.25;
       measureReticleScale();
     }
-    const honestPx = spread * reticlePxPerRad;
-    const radiusPx = Math.max(
-      RETICLE_FLOOR_PX,
-      honestPx * RETICLE_DRAW_GAIN,
-    );
+    // aim error × gain, pellet cone 1:1 (see the P314c note above)
+    const aimPx = aimRadius(weaponType, spreadCtx) * reticlePxPerRad
+      * RETICLE_DRAW_GAIN;
+    const conePx = pelletConeRadius(weaponType) * reticlePxPerRad;
+    const radiusPx = Math.max(RETICLE_FLOOR_PX, aimPx + conePx);
+    // ticks travel with the radius so a tight shot is a compact plus, not a
+    // fixed-size crosshair that swallows the ring
+    const tickPx = Math.min(7, Math.max(2.5, 1.6 + radiusPx * 0.38));
     crosshairEl.style.setProperty('--gap', `${radiusPx.toFixed(2)}px`);
+    crosshairEl.style.setProperty('--tick', `${tickPx.toFixed(2)}px`);
     if (xhairDbg) {
       xhairDbg.gap = radiusPx;
       xhairDbg.spread = spread;
       xhairDbg.pxPerRad = reticlePxPerRad;
-      xhairDbg.gain = RETICLE_DRAW_GAIN * reticlePxPerRad;
+      xhairDbg.tick = tickPx;
       xhairDbg.dist = crosshairDist;
     }
     if (statsEl) statsEl.textContent = `${Math.round(engine.stats.fps)} fps`;

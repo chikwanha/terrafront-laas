@@ -68,41 +68,41 @@ import { PLAYER_SPEED } from './movement.js';
 export const ADS_GAINS = false;
 
 export const WEAPONS = {
-  // P213 (2026-11-30, user call): EVERY shot in this game is shouldered AIMED
-  // fire — there is no hipfire stance. So `spread` / `aimError` are calibrated
-  // against real-world STANDING UNSUPPORTED AIMED FIRST-SHOT dispersion (not
-  // mechanical bench groups, not hipfire): mechanical accuracy + shooter wobble
-  // at the weapon's effective range. Anchors (1 MOA ≈ 0.000291 rad):
-  //   carbine  0.0012 ≈ 4 MOA radius  — M4 mechanical 2~3 MOA (M855 acceptance
-  //            2.5~5 MOA) plus offhand wobble;
-  //   rifle    0.0009 ≈ 3 MOA radius  — MK14 1.5~2 MOA mechanical, heavier gun
-  //            = steadier hold;
-  //   smg      0.0015 ≈ 5 MOA radius  — light gun, short sight radius, worse
-  //            trigger break;
-  //   shotgun  aimError 0.0012 ≈ 4 MOA aim wobble; pellet cone 0.013 rad is the
-  //            cylinder-bore rule of thumb (~1 inch of pattern per yard →
-  //            ~52 cm diameter at 20 m; old 0.021 was ~1.5x wide).
-  // Breath (±8% sine, breathFactor) and — planned — fatigue/post-sprint/weight
-  // layers multiply ON TOP of this base via aimRadius(); they are separate
-  // layers, never folded into these numbers.
+  // P314c (2026-12-04, owner: "散布要按照各种武器的精度作为基础，站姿首发太大
+  // 了、没按真实武器的精度") — `spread` / `aimError` are now the weapon's
+  // MECHANICAL precision ONLY (radius, not group diameter). Everything the
+  // shooter adds — offhand hold, breath, movement, Recoil bloom, range —
+  // multiplies on top through aimRadius(), one layer each, so the base number
+  // can be checked against a real accuracy spec and the layers stay tunable
+  // independently. Anchors (1 MOA ≈ 0.000291 rad radius):
+  //   carbine  0.00073 ≈ 2.5 MOA  — M4/M855 bench acceptance 2.5~5 MOA group
+  //            ⇒ 1.25~2.5 MOA radius, upper end for a worn barrel;
+  //   rifle    0.00044 ≈ 1.5 MOA  — MK14 heavy match barrel (1~1.5 MOA);
+  //   smg      0.00087 ≈ 3.0 MOA  — sloppy lockup / short barrel, no match ammo;
+  //   shotgun  0.00058 ≈ 2.0 MOA aim error (the bead, not the pellet cone);
+  //            pellet cone 0.013 rad stays 1:1 (cylinder-bore rule of thumb,
+  //            ~1 inch of pattern per yard → ~52 cm diameter at 20 m).
+  // A tighter base also tightens the whole ladder proportionally (bloom is
+  // derived from recoil, not hand-picked), so sustained-fire cones moved by
+  // the same ratio — nothing here was re-tuned gun by gun.
   carbine: {
     name: 'CARBINE', damage: 26, cooldown: 0.08, mag: 30, reserve: 300,
-    reload: 2.1, spread: 0.0012, adsSpread: 0.42, recoil: 1.0, recovery: 0.36,
+    reload: 2.1, spread: 0.00073, adsSpread: 0.42, recoil: 1.0, recovery: 0.36,
     speed: 880, drag: 0.00104, effective: 500, pellets: 1, tracer: 0xffe29a,
   },
   rifle: {
     name: 'MARKSMAN', damage: 42, cooldown: 0.2, mag: 20, reserve: 160,
-    reload: 2.6, spread: 0.0009, adsSpread: 0.36, recoil: 1.45, recovery: 0.78,
+    reload: 2.6, spread: 0.00044, adsSpread: 0.36, recoil: 1.45, recovery: 0.78,
     speed: 853, drag: 0.00062, effective: 800, pellets: 1, tracer: 0xffd28a,
   },
   smg: {
     name: 'VULTURE SMG', damage: 17, cooldown: 0.075, mag: 30, reserve: 300,
-    reload: 1.7, spread: 0.0015, adsSpread: 0.55, recoil: 0.60, recovery: 0.18,
+    reload: 1.7, spread: 0.00087, adsSpread: 0.55, recoil: 0.60, recovery: 0.18,
     speed: 400, drag: 0.0028, effective: 200, pellets: 1, tracer: 0x9ad8ff,
   },
   shotgun: {
     name: 'BREACH', damage: 9, cooldown: 0.25, mag: 8, reserve: 64,
-    reload: 2.9, spread: 0.013, aimError: 0.0012, adsSpread: 0.75,
+    reload: 2.9, spread: 0.013, aimError: 0.00058, adsSpread: 0.75,
     recoil: 1.70, recovery: 0.6,
     speed: 280, drag: 0.0060, effective: 70, pellets: 9, tracer: 0xffc878,
   },
@@ -304,7 +304,12 @@ export function aimRadius(type, ctx = {}) {
   const ads = ADS_GAINS && ctx.aiming;
   const burst = 1 + Math.min(Math.max(ctx.burst || 0, 0), 8)
     * (weaponTuning.bloomPerRecoil * w.recoil) * (ads ? 0.5 : 1);
-  const range = 0.8 + 0.7 * Math.min(Math.max((ctx.distance || 0) / w.effective, 0), 1.5);
+  // P314c: the range layer used to bottom out at 0.8×, so even a point-blank
+  // target still carried 80% of the base cone and the first-shot circle never
+  // closed. It now runs 0.45× at contact → 1.0× at the weapon's effective
+  // range → 1.28× past 1.5× effective: a short shot is held almost pure
+  // mechanical, and the far shot pays for range judgement / lead.
+  const range = 0.45 + 0.55 * Math.min(Math.max((ctx.distance || 0) / w.effective, 0), 1.5);
   const base = w.aimError ?? w.spread;
   return base * position * (ads ? w.adsSpread : 1)
     * burst * range * (ctx.breath ?? 1);
