@@ -50,12 +50,13 @@ const res = await page.evaluate(() => {
   const h = window.innerHeight;
   const rows = [];
   for (const s of shotLog) {
+    const R = s.rf !== undefined && s.rf > 0 ? s.rf : s.r;
     v.set(s.x, s.y, s.z).project(camera);
     const dx = (v.x * 0.5 + 0.5) * w - w / 2;
     const dy = (1 - (v.y * 0.5 + 0.5)) * h - h / 2;
-    // P317: the ring is bottom-anchored, so its CENTRE is r px above the aim
-    // point. Distance is measured from that centre.
-    rows.push({ d: Math.hypot(dx, dy + s.r), r: s.r, dx, dy });
+    // P317/318: the ring is bottom-anchored, so its CENTRE is R px above the
+    // aim point; compare against the radius the round was FIRED with.
+    rows.push({ d: Math.hypot(dx, dy + R), r: R, dx, dy });
   }
   return rows;
 });

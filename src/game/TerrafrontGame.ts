@@ -490,6 +490,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     shotLog.push({
       x: shotEnd.x, y: shotEnd.y, z: shotEnd.z,
       r: xhairDbg.gap, // ring radius that was on screen at that instant
+      // P318: the radius the round was LAID OUT with (the ring shrinks while
+      // the round is in flight, so impact-time `r` understates the cone the
+      // shot was fired into). Probes should compare against this one.
+      rf: ringAtFirePx,
       t: performance.now(),
     });
     if (shotLog.length > 96) shotLog.shift();
@@ -547,6 +551,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       distance: view.dist,
       breath: breathFactor(me.id),
     });
+    ringAtFirePx = lift * reticlePxPerRad;
     for (let p = 0; p < pellets; p++) {
       const [sx, sy, sz] = spreadOffset(weaponType, seed + p * PELLET_SEED_STEP, {
         aiming: controls.aiming,
@@ -583,7 +588,9 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
    *  the "rubber-band drag" the user feels. */
   const netDebug = { dist: 0, dragMps: 0, dragAlong: 0, snaps: 0 };
   /** P314f: authority impact points (ring-fill probe); capped, debug only. */
-  const shotLog: { x: number; y: number; z: number; r: number; t: number }[] = [];
+  const shotLog: { x: number; y: number; z: number; r: number; rf?: number; t: number }[] = [];
+  /** P318: ring radius (px) the last local round was solved against. */
+  let ringAtFirePx = 0;
   // Its own global, not `__laasDbg`: the LAAS scene REPLACES that object during
   // build (`__laasDbg = { engine, sunSky, … }`), which wipes anything merged in
   // before it. `__tf` survives for the whole session.

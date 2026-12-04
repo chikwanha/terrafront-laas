@@ -312,15 +312,18 @@ export function aimRadius(type, ctx = {}) {
   const ads = ADS_GAINS && ctx.aiming;
   const burst = 1 + Math.min(Math.max(ctx.burst || 0, 0), 8)
     * (weaponTuning.bloomPerRecoil * w.recoil) * (ads ? 0.5 : 1);
-  // P314c: the range layer used to bottom out at 0.8×, so even a point-blank
-  // target still carried 80% of the base cone and the first-shot circle never
-  // closed. It now runs 0.45× at contact → 1.0× at the weapon's effective
-  // range → 1.28× past 1.5× effective: a short shot is held almost pure
-  // mechanical, and the far shot pays for range judgement / lead.
-  const range = 0.45 + 0.55 * Math.min(Math.max((ctx.distance || 0) / w.effective, 0), 1.5);
+  // P318 (owner: "武器 MOA 就已经包含距离的影响了吧，没必要再叠一个距离层")
+  // — the range layer (0.45x contact → 1.28x past effective) is GONE. MOA is
+  // an ANGULAR unit: a 2.5 MOA gun already puts a 2.5 MOA cone on screen at
+  // every distance, and the linear group grows with range by construction.
+  // Multiplying by distance on top of that made a close-range first shot
+  // tighter than the barrel can physically shoot and made the reticle mean a
+  // different angle per metre. `ctx.distance` is kept on the signature (the
+  // wire and the reticle still carry the traced range) but no longer scales
+  // the cone.
   const base = w.aimError ?? w.spread;
   return base * position * (ads ? w.adsSpread : 1)
-    * burst * range * (ctx.breath ?? 1);
+    * burst * (ctx.breath ?? 1);
 }
 
 /** Fixed barrel-cone radius of a multi-pellet shell (P162), in radians —
