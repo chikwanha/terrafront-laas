@@ -137,7 +137,7 @@ try {
   {
     const ahead = EYE_HEIGHT / Math.tan(MAX_DEPRESSION_RAD);
     console.log(`   eye ${EYE_HEIGHT} m, ${MAX_DEPRESSION_DEG}° down -> ground hit ${ahead.toFixed(2)} m ahead`);
-    check(ahead > FOOTPRINT_M * 2, "crosshair cannot rest on the player's own boots", `${ahead.toFixed(2)} m vs footprint ${FOOTPRINT_M} m`);
+    check(ahead > FOOTPRINT_M, "crosshair cannot rest on the player's own boots", `${ahead.toFixed(2)} m vs footprint ${FOOTPRINT_M} m`);
   }
 
   // ---------------------------------------------------------------- D: shots at both stops

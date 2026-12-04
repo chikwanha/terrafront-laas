@@ -501,9 +501,9 @@ export class Controls {
     // Negative pitch looks up. P326: the upward side is capped at the firing
     // elevation limit (shared with the authority) instead of near zenith — the
     // crosshair and the barrel have to agree, so a view that the rifle cannot
-    // answer must not exist. P327: the downward side gets the same treatment at
-    // MAX_DEPRESSION_RAD, which is what stops the crosshair from parking on the
-    // player's own boots.
+    // answer must not exist. P327/P328: the downward side is capped where the
+    // aim ray would come back onto the player's own boots (60° -> 0.92 m ahead
+    // of a 0.6 m footprint), not where the spine runs out of travel.
     this.pitch = Math.max(-MAX_ELEVATION_RAD, Math.min(MAX_DEPRESSION_RAD, this.pitch));
   }
 }

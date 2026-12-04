@@ -124,6 +124,14 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P328 — 俯射上限放宽到 60°（user: "俯射的角度上限再放宽一点，可以打得更靠近自己脚下一点"）** DONE.
+- `MAX_DEPRESSION_DEG` 38 → 60（`src/shared/movement.js`）。落地点从 2.05 m 收到 **0.92 m**，脚掌占地 0.6 m，仍留 0.3 m 余量。
+- 上限由几何定，不由骨骼定：脚掌不被瞄到的临界角是 `atan(1.6/0.6) = 69.4°`，60° 是留足余量的取值。注释里写清这条不等式。
+- 副作用（用户已知并接受方向）：脊柱仍只到 35°，35°~60° 之间枪在准星前方，姿态是"善意的谎言"；换来贴身近战能瞄。
+- 实机 `tools/probe-elev-limit.mjs` 全 PASS：注入 85° 停在 60°、鼠标猛推也停在 60°、60° 端点 7 发全部被权威接受（shots 6→13）。
+
+## Previous
+
 **P327 — 俯射上限 38°，准星不能再停在脚掌上（user: "俯射也加一个限制，不让瞄准到自身脚掌上"）** DONE.
 - 新常量 `MAX_DEPRESSION_DEG = 38` / `MAX_DEPRESSION_RAD`（`src/shared/movement.js`）。与仰射同值但**故意分开命名**：两者的理由不同（仰望天顶 vs 打自己鞋），以后要放开时改哪一个很清楚。
 - 钳位与门控完全沿用 P326 的一条通道：`Controls.update` 的 `Math.min(MAX_DEPRESSION_RAD, …)` 兜住鼠标/手柄/触摸/陀螺仪/`setPose`；客户端的开火判定改成区间，服务端钳两端并按原始值标 `elevBlocked` 丢队列。

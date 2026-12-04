@@ -66,19 +66,22 @@ export const MAX_ELEVATION_DEG = 38;
 export const MAX_ELEVATION_RAD = (MAX_ELEVATION_DEG * Math.PI) / 180;
 
 /**
- * P327: how far DOWN the crosshair may go. Same argument as the elevation
- * ceiling — the spine tops out at 35°, so the eye is not allowed more than a
- * few degrees past what the body can answer — plus one geometric one of its
- * own: at this angle the aim ray meets flat ground about 2.0 m ahead of a
- * standing eye (1.6 / tan 38°), so the crosshair can no longer be parked on
- * the player's own boots and the round can no longer impact between his feet.
+ * P328: how far DOWN the crosshair may go.
  *
- * Equal to MAX_ELEVATION_DEG today, kept as its own constant because the two
- * limits come from different reasons (sky vs feet) and will drift apart: the
- * downward one is also what keeps close-range fire readable, so it is the one
- * to loosen first if a prone/crawler target at arm's length needs shooting.
+ * The only limit that matters here is geometric, not anatomical: where does the
+ * aim ray meet flat ground? A standing eye at EYE_HEIGHT = 1.6 m, looking down
+ * θ, lands at 1.6 / tan θ ahead of the player. The body's footprint (boots and
+ * legs) is about 0.6 m, so the crosshair is off his own feet as long as
+ *
+ *     1.6 / tan θ > 0.6   ->   θ < 69.4°
+ *
+ * 60° puts it at 0.92 m ahead — close enough that a crawler at arm's length is
+ * centrable, with ~0.3 m of clearance past the boot. Do NOT read this as "the
+ * spine can follow": AIM_PITCH_MAX is still 35°, so from ~35° down the gun is
+ * visibly ahead of the camera and the pose is a deliberate lie in exchange for
+ * close-range aiming. Past 69° the crosshair would rest on the boots again.
  */
-export const MAX_DEPRESSION_DEG = 38;
+export const MAX_DEPRESSION_DEG = 60;
 export const MAX_DEPRESSION_RAD = (MAX_DEPRESSION_DEG * Math.PI) / 180;
 
 export const MAX_HP = 100;
