@@ -598,6 +598,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   };
 
   measureReticleScale();
+  // P314e: the ring grows UP from a pinned base vertex (recoil climbs, it does
+  // not bloom in every direction). The pin is the same floor the radius maths
+  // clamps to, so the anchor and the minimum radius can never disagree.
+  crosshairEl.style.setProperty('--base', `${RETICLE_FLOOR_PX}px`);
 
   const hudTick = (dt: number): void => {
     if (toastTimer > 0) {

@@ -107,17 +107,25 @@
        * (see TerrafrontGame), so the ring actually reads at every stance
        * instead of pinning to a 2 px floor. Border alpha 0.26 → 0.35: at the
        * new floor radius the ring was being swallowed by the tick roots. */
-      /* P314c: the ticks travel with the radius (TerrafrontGame writes --tick
-       * 2.5..7 px), so a tight first shot is a compact plus instead of a fixed
-       * 7 px arm pair that swallowed the ring at every stance. */
-      #crosshair { position: absolute; left: 50%; top: 50%; width: 0; height: 0; --gap: 11px; --tick: 7px; }
+      /* P314e (owner: "散布圈的扩大轴心定为圆的最下面的顶点"): the circle no
+       * longer grows out of the crosshair point symmetrically. Its LOWEST
+       * vertex is pinned at --base (the standing radius, 2 px) and the ring
+       * grows UPWARD from there, the way a real cone climbs off the muzzle
+       * instead of blooming in every direction. At the floor radius the layout
+       * is pixel-identical to the old centred one, so a tight shot looks
+       * unchanged; only bloom makes the ring rise. --base is written by
+       * TerrafrontGame from RETICLE_FLOOR_PX so the two cannot drift apart. */
+      #crosshair { position: absolute; left: 50%; top: 50%; width: 0; height: 0; --gap: 11px; --tick: 7px; --base: 2px; }
       #crosshair i { position: absolute; display: block; background: rgba(255, 255, 255, 0.88); box-shadow: 0 0 2px rgba(0, 0, 0, 0.85); }
-      #crosshair i:nth-child(1) { width: 1.5px; height: var(--tick); left: -0.75px; top: calc(-1 * var(--gap) - var(--tick)); }
-      #crosshair i:nth-child(2) { width: 1.5px; height: var(--tick); left: -0.75px; top: var(--gap); }
-      #crosshair i:nth-child(3) { height: 1.5px; width: var(--tick); top: -0.75px; left: calc(-1 * var(--gap) - var(--tick)); }
-      #crosshair i:nth-child(4) { height: 1.5px; width: var(--tick); top: -0.75px; left: var(--gap); }
+      /* top tick rides the rising top vertex */
+      #crosshair i:nth-child(1) { width: 1.5px; height: var(--tick); left: -0.75px; top: calc(var(--base) - 2 * var(--gap) - var(--tick)); }
+      /* bottom tick sits on the pinned base vertex: the climb axis, never moves */
+      #crosshair i:nth-child(2) { width: 1.5px; height: var(--tick); left: -0.75px; top: var(--base); }
+      /* side ticks ride the circle's (now rising) horizontal diameter */
+      #crosshair i:nth-child(3) { height: 1.5px; width: var(--tick); top: calc(var(--base) - var(--gap) - 0.75px); left: calc(-1 * var(--gap) - var(--tick)); }
+      #crosshair i:nth-child(4) { height: 1.5px; width: var(--tick); top: calc(var(--base) - var(--gap) - 0.75px); left: var(--gap); }
       #crosshair::before {
-        content: ""; position: absolute; left: calc(-1 * var(--gap)); top: calc(-1 * var(--gap));
+        content: ""; position: absolute; left: calc(-1 * var(--gap)); top: calc(var(--base) - 2 * var(--gap));
         width: calc(var(--gap) * 2); height: calc(var(--gap) * 2);
         border: 1px solid rgba(255, 255, 255, 0.38); border-radius: 50%;
       }
