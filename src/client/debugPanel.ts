@@ -13,7 +13,7 @@ import {
   MUZZLE_FWD, MUZZLE_RIGHT, MUZZLE_UP, muzzleOffset, setMuzzleOffset,
   setShoulderOffset, shoulderOffset,
 } from '../shared/combat.js';
-import { setBloomPerRecoil, setBreathGain, setBreathPeriod, weaponTuning } from '../shared/weapons.js';
+import { setBloomPerRecoil, setBreathGain, setBreathPeriod, setHoldScale, setMovePerMs, weaponTuning } from '../shared/weapons.js';
 import { resetReticleTuning, reticleTuning } from '../game/reticle';
 import { cameraSettings, DEFAULT_CAMERA, resetCameraSettings } from '../shared/camera.js';
 import {
@@ -76,7 +76,7 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     sendMuzzle(r: number, f: number, u: number): void;
     sendShoulder(r: number, u: number): void;
     sendBloom(v: number): void;
-    sendBreath(gain: number, period: number): void;
+    sendBreath(gain: number, period: number, holdScale: number, movePerMs: number): void;
     sendTime(p: { h?: number; s?: number; lat?: number; d?: number }): void;
     onTime?: (m: { h: number; s?: number; lat?: number; d?: number }) => void;
   };
@@ -121,17 +121,23 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     });
 
   // --- ballistics / mount ----------------------------------------------------
-  add({ key: 'wp.bloom', label: 'bloom 常数', min: 0, max: 3, step: 0.005,
+  add({ key: 'wp.bloom', label: '后坐 每发 MOA', min: 0, max: 20, step: 0.1,
     get: () => weaponTuning.bloomPerRecoil,
     set: (v) => { setBloomPerRecoil(v); net.sendBloom(v); } });
-  // P322 (owner: "站姿呼吸脉动的圈为什么看不见？这些参数放到 F1 面板") — the
-  // breathing knobs live next to bloom because they multiply the SAME cone.
+  // P322/P323 (owner: "把影响散布的因素都量化成 MOA，参数放 F1") — the rest of
+  // the shooter-side budget, all in MOA so the numbers add up on screen.
+  add({ key: 'wp.hold', label: '持枪晃动 ×', min: 0, max: 3, step: 0.05,
+    get: () => weaponTuning.holdScale,
+    set: (v) => { setHoldScale(v); net.sendBreath(weaponTuning.breathGain, weaponTuning.breathPeriod, weaponTuning.holdScale, weaponTuning.movePerMs); } });
+  add({ key: 'wp.move', label: '移动 每 m/s MOA', min: 0, max: 30, step: 0.5,
+    get: () => weaponTuning.movePerMs,
+    set: (v) => { setMovePerMs(v); net.sendBreath(weaponTuning.breathGain, weaponTuning.breathPeriod, weaponTuning.holdScale, weaponTuning.movePerMs); } });
   add({ key: 'wp.breath', label: '呼吸幅度 ±x', min: 0, max: 1, step: 0.01,
     get: () => weaponTuning.breathGain,
-    set: (v) => { setBreathGain(v); net.sendBreath(weaponTuning.breathGain, weaponTuning.breathPeriod); } });
+    set: (v) => { setBreathGain(v); net.sendBreath(weaponTuning.breathGain, weaponTuning.breathPeriod, weaponTuning.holdScale, weaponTuning.movePerMs); } });
   add({ key: 'wp.breathT', label: '呼吸周期 (s)', min: 1, max: 12, step: 0.1,
     get: () => weaponTuning.breathPeriod,
-    set: (v) => { setBreathPeriod(v); net.sendBreath(weaponTuning.breathGain, weaponTuning.breathPeriod); } });
+    set: (v) => { setBreathPeriod(v); net.sendBreath(weaponTuning.breathGain, weaponTuning.breathPeriod, weaponTuning.holdScale, weaponTuning.movePerMs); } });
   add({ key: 'muzzle.right', label: '枪口 右向 (m)', min: -1.2, max: 1.2, step: 0.01,
     get: () => muzzleOffset.right,
     set: (v) => { setMuzzleOffset(v, muzzleOffset.fwd, muzzleOffset.up); net.sendMuzzle(muzzleOffset.right, muzzleOffset.fwd, muzzleOffset.up); } });
@@ -440,7 +446,7 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
       <label><input type="checkbox" id="qa-tracers"> 全部曳光弹（每发都画曳光）</label></div>
     <div class="grp"><h3>准星圈（仅显示，不改弹道）</h3>${bindings.filter((b) => b.key.startsWith('xh.')).map(rowHtml).join('')}
       <button class="btn" data-act="xh-reset">复位准星圈</button>
-      <label class="hint">阈值降到 0.25 就能看见站姿呼吸脉动；倍数只放大画出来的圈</label></div>
+      <label class="hint">圈 = 枪械机械精度 ⊕ 射手晃动（正交叠加，默认站姿 5–6 MOA）</label></div>
     <div class="grp"><h3>手电</h3>${bindings.filter((b) => b.key.startsWith('torch.')).map(rowHtml).join('')}
       <label><input type="checkbox" id="qa-adapt"> 白天可用手电 (adapt test)</label></div>
     <div class="grp"><h3>时间</h3>${bindings.filter((b) => b.key.startsWith('dn.')).map(rowHtml).join('')}</div>
@@ -660,9 +666,20 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     }
   });
 
+  // P323: the cone printed as an itemised MOA budget — the same numbers the
+  // rounds obey, so "why is it this wide" is answered without a probe.
+  const dispText = (x?: { disp?: Record<string, number> }): string => {
+    const d = x?.disp;
+    if (!d) return '-';
+    const one = (v: number): string => (v >= 0 ? `+${v.toFixed(1)}` : v.toFixed(1));
+    return `${(d.total ?? 0).toFixed(1)} MOA = 枪 ${(d.mech ?? 0).toFixed(1)}`
+      + ` ⊕ 持 ${(d.hold ?? 0).toFixed(1)} ⊕ 呼吸 ${one(d.breath ?? 0)}`
+      + ` ⊕ 移 ${(d.move ?? 0).toFixed(1)} ⊕ 后坐 ${(d.recoil ?? 0).toFixed(1)}`
+      + ((d.pellet ?? 0) > 0 ? ` ＋ 弹丸锥 ${(d.pellet ?? 0).toFixed(1)}` : '');
+  };
+
   // Live stats, throttled; only while open.
-  window.setInterval(() => {
-    if (!visible) return;
+  window.setInterval(() => {    if (!visible) return;
     const p = game.getPose().p;
     const self = net.players?.get(net.id);
     const mag = document.getElementById('ammo-mag')?.textContent ?? '-';
@@ -672,6 +689,7 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     // give each importer its own module instance, so an import here can see an
     // un-installed copy).
     const obs = (window as unknown as { __obstacles?: { trunks: number; rocks: number } }).__obstacles;
+    const xhair = (window as unknown as { __tf?: { xhair?: { spread: number; gap: number; disp?: Record<string, number> } } }).__tf?.xhair;
     const collision = obs ? `${obs.trunks} trunks / ${obs.rocks} rocks` : 'not installed';
     stat.textContent =
       `FPS       ${engine.stats.fps.toFixed(0)}\n` +
@@ -681,6 +699,7 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
       `audio     ${a.state} ${a.rate}Hz  base ${a.baseMs} / out ${a.outMs} ms\n` +
       `pos       ${p[0].toFixed(1)} / ${p[1].toFixed(1)} / ${p[2].toFixed(1)}\n` +
       `weapon    ${self?.weapon ?? '-'}\n` +
+      `cone      ${dispText(xhair)} · ${(xhair?.gap ?? 0).toFixed(2)} px\n` +
       `ammo      ${mag}\n` +
       `exposure  key ${laas?.post?.exposureKey.value.toFixed(3)} · cap ${laas?.post?.exposureCap.value.toFixed(2)} · comp ${laas?.post?.exposureComp.value.toFixed(2)}\n` +
       `collide   ${collision}`;

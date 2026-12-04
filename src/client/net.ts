@@ -260,12 +260,13 @@ export class Net {
   }
 
   /**
-   * P322: same contract for the breathing knobs — gain (fraction of the cone)
-   * and period (seconds). `breathFactor` runs on BOTH ends, so the slider has to
-   * reach the authority or the circle stops describing the real spread.
+   * P322/P323: same contract for the shooter-side dispersion knobs — breathing
+   * gain + period, the hold multiplier and the movement MOA rate. `dispersion()`
+   * runs on BOTH ends, so the slider has to reach the authority or the circle
+   * stops describing the real spread.
    */
-  sendBreath(gain: number, period: number) {
-    this.breathPayload = JSON.stringify({ t: 'breath', g: gain, p: period });
+  sendBreath(gain: number, period: number, holdScale: number, movePerMs: number) {
+    this.breathPayload = JSON.stringify({ t: 'breath', g: gain, p: period, h: holdScale, m: movePerMs });
     if (this.ws?.readyState === 1) this.ws.send(this.breathPayload);
   }
 }

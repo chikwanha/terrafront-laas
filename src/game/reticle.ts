@@ -6,17 +6,18 @@
  * TerrafrontGame reads the numbers every frame and the panel can mutate them
  * without a rebuild or a circular import.
  *
- *   minRingPx   below this the circle is hidden entirely (ticks still carry the
- *               crosshair). Standing carbine is 0.4–0.6 px, so at the shipped
- *               1.2 px the breathing pulse is invisible at rest BY DESIGN —
- *               drop this to ~0.25 to watch it.
+ *   minRingPx   the circle fades in over `[0.7·minRingPx, minRingPx]` and is
+ *               gone below that (ticks still carry the crosshair). P323: the
+ *               standing first shot is now a real 5–6 MOA cone (≈1.1 px at
+ *               720p), so the floor came down from 1.2 to 0.85 — the pulse is
+ *               finally on screen instead of being clipped away.
  *   ringAlpha   opacity of the 1 px circle stroke.
  *   displayGain multiplier on the drawn radius only. 1 = the honest cone. Any
  *               value > 1 is a debugging aid (the circle no longer equals the
  *               spread), which is why the default is 1.
  */
 export const reticleTuning = {
-  minRingPx: 1.2,
+  minRingPx: 0.85,
   ringAlpha: 0.38,
   displayGain: 1,
 };

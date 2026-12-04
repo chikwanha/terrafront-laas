@@ -44,7 +44,7 @@ import {
   stepRound,
   viewPoint,
 } from '../shared/combat.js';
-import { WEAPONS, WEAPON_ORDER, weaponOf, spreadOffset, spreadRadius, breathFactor, setBreathGain, setBreathPeriod, PELLET_SEED_STEP, SWITCH_SECONDS, setBloomPerRecoil } from '../shared/weapons.js';
+import { WEAPONS, WEAPON_ORDER, weaponOf, spreadOffset, spreadRadius, breathFactor, setBreathGain, setBreathPeriod, setHoldScale, setMovePerMs, PELLET_SEED_STEP, SWITCH_SECONDS, setBloomPerRecoil } from '../shared/weapons.js';
 import { advanceHours, sanitizeTimePatch, timeMessage, timeStateFromSaved } from '../shared/time.js';
 import {
   ENEMY_ATTACK_COOLDOWN,
@@ -1030,11 +1030,13 @@ function handlePacket(entry, id, raw) {
     // setBloomPerRecoil, so a hostile message cannot hose the spread.
     setBloomPerRecoil(Number(msg.v));
   } else if (msg.t === 'breath') {
-    // P322: same reasoning as 'bloom' — breathing scales the cone that the
-    // authority actually fires. Clamped in the setters, so a hostile message
-    // cannot turn the cone into a pinwheel.
+    // P322/P323: same reasoning as 'bloom' — the shooter-side terms scale the
+    // cone that the authority actually fires. Clamped in the setters, so a
+    // hostile message cannot turn the cone into a pinwheel.
     setBreathGain(Number(msg.g));
     setBreathPeriod(Number(msg.p));
+    setHoldScale(Number(msg.h));
+    setMovePerMs(Number(msg.m));
   } else if (msg.t === 'timeSet') {
     // F1 时刻/速度/纬度/季节/循环/手动太阳 sliders write the server clock.
     // The sender does NOT get a private reply: the broadcast goes to every

@@ -75,7 +75,7 @@ console.log('stats', JSON.stringify(stats(await sample(2500))));
 
 console.log('--- standing, gain 0.6, floor back to 1.2 ---');
 await setSlider('wp.breath', 0.6);
-await setSlider('xh.min', 1.2);
+await setSlider('xh.min', 0.85);
 await page.waitForTimeout(300);
 console.log('stats', JSON.stringify(stats(await sample(2500))));
 
@@ -88,9 +88,10 @@ await page.evaluate(() => { const el = document.getElementById('qa-tracers'); el
 
 // restore shipped defaults so the next session is clean
 await setSlider('wp.breath', 0.22);
-await setSlider('xh.min', 1.2);
+await setSlider('xh.min', 0.85);
 await setSlider('wp.breathT', 4);
 await page.waitForTimeout(1600);
 
 await page.screenshot({ path: 'shots/p322-panel.png' });
 await browser.close();
+

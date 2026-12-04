@@ -85,24 +85,36 @@ export const WEAPONS = {
   // A tighter base also tightens the whole ladder proportionally (bloom is
   // derived from recoil, not hand-picked), so sustained-fire cones moved by
   // the same ratio — nothing here was re-tuned gun by gun.
+  //
+  // P323 (owner: "一般射手站姿无依托步枪大约 5–10 MOA") — `hold` is the
+  // SHOOTER's own contribution in the same radius-MOA unit: the offhand wobble
+  // an average body puts on a shouldered gun (5–7 MOA standing unsupported).
+  // It combines with the mechanical base in QUADRATURE — independent angular
+  // errors add as variances — so the standing first shot lands at:
+  //   carbine √(2.5²+5²) ≈ 5.6 MOA   (breath swing 4.6 – 6.6)
+  //   rifle   √(1.5²+6²) ≈ 6.2 MOA   (4.9 – 7.3)
+  //   smg     √(3.0²+7²) ≈ 7.6 MOA   (6.1 – 9.0)
+  //   shotgun √(2.0²+6²) ≈ 6.3 MOA   (bead, before the pellet cone)
+  // all inside the published 5–10 MOA band, while the mechanical number stays
+  // readable as the group a bench/prone shooter would get.
   carbine: {
     name: 'CARBINE', damage: 26, cooldown: 0.08, mag: 30, reserve: 300,
-    reload: 2.1, spread: 0.00073, adsSpread: 0.42, recoil: 1.0, recovery: 0.36,
+    reload: 2.1, spread: 0.00073, hold: 0.0014544, adsSpread: 0.42, recoil: 1.0, recovery: 0.36,
     speed: 880, drag: 0.00104, effective: 500, pellets: 1, tracer: 0xffe29a,
   },
   rifle: {
     name: 'MARKSMAN', damage: 42, cooldown: 0.2, mag: 20, reserve: 160,
-    reload: 2.6, spread: 0.00044, adsSpread: 0.36, recoil: 1.45, recovery: 0.78,
+    reload: 2.6, spread: 0.00044, hold: 0.0017453, adsSpread: 0.36, recoil: 1.45, recovery: 0.78,
     speed: 853, drag: 0.00062, effective: 800, pellets: 1, tracer: 0xffd28a,
   },
   smg: {
     name: 'VULTURE SMG', damage: 17, cooldown: 0.075, mag: 30, reserve: 300,
-    reload: 1.7, spread: 0.00087, adsSpread: 0.55, recoil: 0.60, recovery: 0.18,
+    reload: 1.7, spread: 0.00087, hold: 0.0020362, adsSpread: 0.55, recoil: 0.60, recovery: 0.18,
     speed: 400, drag: 0.0028, effective: 200, pellets: 1, tracer: 0x9ad8ff,
   },
   shotgun: {
     name: 'BREACH', damage: 9, cooldown: 0.25, mag: 8, reserve: 64,
-    reload: 2.9, spread: 0.013, aimError: 0.00058, adsSpread: 0.75,
+    reload: 2.9, spread: 0.013, aimError: 0.00058, hold: 0.0017453, adsSpread: 0.75,
     recoil: 1.70, recovery: 0.6,
     speed: 280, drag: 0.0060, effective: 70, pellets: 9, tracer: 0xffc878,
   },
@@ -163,21 +175,33 @@ export const WEAPON_ORDER = ['carbine', 'rifle', 'smg', 'shotgun'];
  * and the rounds genuinely spread. This is a GAMEPLAY spread change, not a
  * reticle gain — the circle is still exactly `spread * pxPerRad`.
  */
-export const BLOOM_PER_RECOIL = 2.0;
+export const BLOOM_PER_RECOIL = 5.0;
 
 /**
- * P213g: live copy of the bloom constant for the F1 debug panel. The panel
- * mutates `weaponTuning.bloomPerRecoil` and mirrors the value to the authority
- * with `{t:'bloom'}` (same pattern as `muzzleOffset`/'muzzle'), so the reticle
- * cone and the authoritative spread stay one number while you drag the slider.
- * Deleting debug-settings.json / rebooting lands back on BLOOM_PER_RECOIL.
+ * P323 (owner: "把所有影响散布的因素都量化成 MOA"): every term of the cone is
+ * now an ANGULAR RADIUS IN MOA and they combine in quadrature, so the number in
+ * the F1 panel is the number the rounds obey. Units:
+ *   - `bloomPerRecoil` — MOA of extra radius each shot adds, per unit of the
+ *     weapon's recoil impulse. Carbine (recoil 1.0) at 8 shots = 40 MOA, which
+ *     reproduces the P316 "×17 of a 2.5 MOA cone" look without expressing bloom
+ *     as a multiplier any more.
+ *   - `movePerMs` — MOA per m/s of ground speed (walk 1.8 m/s → 18 MOA).
+ *   - `breathGain`/`breathPeriod` — the ±fraction and cycle of the hold wobble.
+ *   - `holdScale` — one multiplier on the shooter's own hold.
+ * Mirrored to the authority with `{t:'bloom'}` / `{t:'breath'}`.
  */
-export const weaponTuning = { bloomPerRecoil: BLOOM_PER_RECOIL, breathGain: 0.22, breathPeriod: 4 };
+export const weaponTuning = {
+  bloomPerRecoil: BLOOM_PER_RECOIL,
+  breathGain: 0.22,
+  breathPeriod: 4,
+  holdScale: 1,
+  movePerMs: 10,
+};
 
-/** Clamp to a range where bloom stays a multiplier, not a firehose. */
+/** Clamp to a range where bloom stays a cone, not a firehose. */
 export function setBloomPerRecoil(v) {
   const n = Number(v);
-  weaponTuning.bloomPerRecoil = Math.min(3, Math.max(0, Number.isFinite(n) ? n : BLOOM_PER_RECOIL));
+  weaponTuning.bloomPerRecoil = Math.min(20, Math.max(0, Number.isFinite(n) ? n : BLOOM_PER_RECOIL));
   return weaponTuning.bloomPerRecoil;
 }
 
@@ -198,6 +222,25 @@ export function setBreathPeriod(v) {
   const n = Number(v);
   weaponTuning.breathPeriod = Math.min(12, Math.max(1, Number.isFinite(n) ? n : 4));
   return weaponTuning.breathPeriod;
+}
+
+/**
+ * P323: one multiplier on the SHOOTER's hold, applied to every weapon. 1 = the
+ * per-gun `hold` MOA as authored (5–7 MOA, average standing shooter); 0 = a
+ * machine rest, 2 = a tired recruit. Mirrored to the authority with the same
+ * `{t:'breath'}` packet (field `h`).
+ */
+export function setHoldScale(v) {
+  const n = Number(v);
+  weaponTuning.holdScale = Math.min(3, Math.max(0, Number.isFinite(n) ? n : 1));
+  return weaponTuning.holdScale;
+}
+
+/** P323: how much cone a metre per second of ground speed buys, in MOA. */
+export function setMovePerMs(v) {
+  const n = Number(v);
+  weaponTuning.movePerMs = Math.min(30, Math.max(0, Number.isFinite(n) ? n : 10));
+  return weaponTuning.movePerMs;
 }
 
 /**
@@ -276,76 +319,55 @@ export function breathFactor(seed = 0, time = Date.now() / 1000) {
 export const MOA = 0.0002908882;
 
 /**
- * Angular radius of the AIM-ERROR circle (P162), in radians — where the
- * gun's whole muzzle is pointed, i.e. the random aim position the reticle
- * describes. Four marksmanship inputs (FM 3-22.9: steady position, sight
- * picture, breathing, trigger control):
- *   - `spread`     standing-aimed base (P213: shouldered aimed fire is the
- *                  only fire mode; single-projectile guns: this IS the aim
- *                  error — one bullet, one cone);
- *   - `speed`      walking/sprinting costs stability; scope walking costs
- *                  DOUBLE the hipfire rate per m/s (P161), but AIM_SPEED 1
- *                  keeps the absolute penalty in check;
- *   - `burst`      quick follow-up shots walk off aim as recoil stacks,
- *                  recovered over the weapon's own clock. The per-shot cone
- *                  growth is DERIVED (P213b): bloom = BLOOM_PER_RECOIL ×
- *                  w.recoil — one free constant, four numbers inherited from
- *                  the impulse ladder. SMG 0.15/shot, CARBINE 0.25, MARKSMAN
- *                  0.3625, BREACH 0.425; recovery clocks (P160 proportions,
- *                  shrunk to 0.6x in P213e for hardcore-style fast recovery)
- *                  decide how much of it survives between shots, so burst
- *                  control still ranks SMG > CARBINE > MARKSMAN > BREACH in
- *                  sustained fire even though the per-shot ladder ends
- *                  BREACH-first. ADS halves the gain like it halves the
- *                  movement penalty.
- *   - `distance`   near targets get a tighter cone, far ones a wider one;
- *   - `breath`     slow sine sway from `breathFactor`.
- *
- * `distance` is the crosshair's traced range (view.dist), shared by both
- * sides, so the on-screen circle and the authoritative cone stay the same.
+ * Angular radius of the AIM-ERROR circle (P162), in radians — where the gun's
+ * whole muzzle is pointed, i.e. the random aim position the reticle describes.
+ * P323: now a thin wrapper on `dispersion()` (see below), which itemises the
+ * budget in MOA; callers here only ever need the total.
  */
 export function aimRadius(type, ctx = {}) {
+  return dispersion(type, ctx).aim;
+}
+
+/**
+ * P323 (owner: "把所有影响散布的因素都量化成 MOA，弹道按这个 MOA 散布") —
+ * the cone as an ITEMISED BUDGET, every line an angular radius in radians
+ * (multiply by 1/MOA for the number shown in the F1 panel):
+ *
+ *   mech    the gun alone: bench/prone mechanical precision (2.5 MOA carbine,
+ *           1.5 match rifle, 3.0 SMG, 2.0 shotgun bead). ADS multiplier rides
+ *           here — it is a sight/barrel property, not a body one.
+ *   hold    the SHOOTER's own wobble: 5-7 MOA of offhand hold for an average
+ *           shooter standing unsupported (owner's reference band 5-10 MOA for a
+ *           rifle). `holdScale` in the panel scales all four guns at once.
+ *   breath  the breathing part of `hold`, as a signed ± swing of it (an inhale
+ *           steadies or loosens the hold; the cone grows and shrinks).
+ *   move    ground speed × `movePerMs` — walking 1.8 m/s adds 18 MOA, so a walk
+ *           costs ~3.4x the standing cone (FM 3-22.9: walking fire is a
+ *           desperation skill, not a technique).
+ *   recoil  MOA added per follow-up shot, derived from the impulse ladder:
+ *           `bloomPerRecoil × w.recoil × shotsInBurst`.
+ *
+ * The total is the QUADRATURE sum: independent angular errors add as variances,
+ * which is why a 2.5 MOA barrel in 5 MOA hands is a 5.6 MOA cone and not 7.5.
+ * The reticle draws `total`, and `spreadOffset` samples a disc of exactly that
+ * radius — one number, both jobs.
+ */
+export function dispersion(type, ctx = {}) {
   const w = weaponOf(type);
   if (typeof ctx === 'boolean') ctx = { aiming: ctx }; // old (type, seed, bool) callers
-  const move = Math.min(Math.max((ctx.speed || 0) / PLAYER_SPEED, 0), 2.5);
-  // P161→P213c (2026-11-30, route A): the aiming rate 1.8 → 2.2 per m/s.
-  // Calibration: walking aimed fire costs ~3-5x standing dispersion (FM 3-22.9
-  // doctrine treats walking fire as a desperation skill), so a full walk now
-  // opens the cone 1 + 1 × 2.2 = 3.2x, and a sprint (move clamps at 2.5) hits
-  // 6.5x — area-fire territory, consistent with sprint breaking ADS (P132).
-  // The old ~2x ADS walk read as too steady. The 0.9 non-aiming rate is kept
-  // only for legacy callers; every real shot is shouldered aimed (P213).
-  const position = 1 + move * (ctx.aiming ? 2.2 : 0.9);
-  // P213g: bloom is derived from the recoil impulse ladder through the single
-  // constant BLOOM_PER_RECOIL (0.25 — user call: the random cone must VISIBLY
-  // open on sustained fire; since P213h the kick is purely positional, so this
-  // cone is the ONLY ballistics channel). A full dump
-  // multiplies the first-shot cone ×2.2 SMG / ×3.0 CARBINE / ×3.9 MARKSMAN /
-  // ×4.4 BREACH. The live value is `weaponTuning.bloomPerRecoil` so the F1
-  // panel can drag it on both ends (P213g); BLOOM_PER_RECOIL is the ship
-  // default it resets to. The recovery clocks are 0.6x the P160 values and the burst
-  // counter decays at 1/recovery per second: sustained plateaus (equilibrium
-  // count = recovery / cadence, 30 Hz tick floor) rank SMG x1.27 <
-  // CARBINE x1.90 < MARKSMAN x2.41 / BREACH x1.96 at semi cadence — short
-  // bursts and pauses pay off, spray-and-pray opens fast. The old P156
-  // shotgun < marksman bloom order is reversed by physics, not taste.
-  // P212: both ADS steadying terms route through ADS_GAINS (false while the
-  // gain suspension is active), so `aiming` alone changes nothing.
   const ads = ADS_GAINS && ctx.aiming;
-  const burst = 1 + Math.min(Math.max(ctx.burst || 0, 0), 8)
-    * (weaponTuning.bloomPerRecoil * w.recoil) * (ads ? 0.5 : 1);
-  // P318 (owner: "武器 MOA 就已经包含距离的影响了吧，没必要再叠一个距离层")
-  // — the range layer (0.45x contact → 1.28x past effective) is GONE. MOA is
-  // an ANGULAR unit: a 2.5 MOA gun already puts a 2.5 MOA cone on screen at
-  // every distance, and the linear group grows with range by construction.
-  // Multiplying by distance on top of that made a close-range first shot
-  // tighter than the barrel can physically shoot and made the reticle mean a
-  // different angle per metre. `ctx.distance` is kept on the signature (the
-  // wire and the reticle still carry the traced range) but no longer scales
-  // the cone.
-  const base = w.aimError ?? w.spread;
-  return base * position * (ads ? w.adsSpread : 1)
-    * burst * (ctx.breath ?? 1);
+  const mech = (w.aimError ?? w.spread) * (ads ? w.adsSpread : 1);
+  const hold = (w.hold ?? 0) * weaponTuning.holdScale;
+  const breath = hold * ((ctx.breath ?? 1) - 1);
+  const speed = Math.min(Math.max(ctx.speed || 0, 0), PLAYER_SPEED * 2.5);
+  const move = speed * weaponTuning.movePerMs * MOA;
+  const shots = Math.min(Math.max(ctx.burst || 0, 0), 8);
+  const recoil = weaponTuning.bloomPerRecoil * MOA * w.recoil * shots * (ads ? 0.5 : 1);
+  const aim = Math.hypot(mech, hold + breath, move, recoil);
+  // Buckshot adds its own fixed barrel cone, and a pellet can land anywhere in
+  // aim ⊕ cone, so the worst case is the LINEAR sum (P148/P162 behaviour kept).
+  const pellet = pelletConeRadius(type);
+  return { mech, hold, breath, move, recoil, pellet, aim, total: aim + pellet };
 }
 
 /** Fixed barrel-cone radius of a multi-pellet shell (P162), in radians —
@@ -364,7 +386,7 @@ export function pelletConeRadius(type) {
  * guns are unchanged — their cone is entirely aim error.
  */
 export function spreadRadius(type, ctx = {}) {
-  return aimRadius(type, ctx) + pelletConeRadius(type);
+  return dispersion(type, ctx).total;
 }
 
 /**

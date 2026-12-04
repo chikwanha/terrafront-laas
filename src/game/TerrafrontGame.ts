@@ -40,6 +40,7 @@ import {
   SWITCH_IN_SECONDS,
   SWITCH_SECONDS,
   breathFactor,
+  dispersion,
   spreadOffset,
   spreadRadius,
   weaponOf,
@@ -161,8 +162,12 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   let toastTimer = 0;
   /** P314: traced crosshair range, mirrored for the reticle (see hudTick). */
   let crosshairDist = 0;
-  /** P314: live reticle numbers, exposed on `__tf.xhair` for probes. */
-  const xhairDbg = { gap: 0, spread: 0, pxPerRad: 0, tick: 0, ring: false, burst: 0, dist: 0 };
+  /** P314: live reticle numbers, exposed on `__tf.xhair` for probes. P323 adds
+   *  the MOA budget so the F1 panel can print where the cone comes from. */
+  const xhairDbg = {
+    gap: 0, spread: 0, pxPerRad: 0, tick: 0, ring: false, burst: 0, dist: 0,
+    disp: { mech: 0, hold: 0, breath: 0, move: 0, recoil: 0, pellet: 0, total: 0 },
+  };
   const toast = (text: string): void => {
     toastEl.textContent = text;
     toastEl.style.opacity = '1';
@@ -727,6 +732,19 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       distance: crosshairDist,
     };
     const spread = spreadRadius(weaponType, spreadCtx);
+    // P323: the same budget, itemised in MOA for the F1 panel — one source of
+    // truth for both the drawn circle and the printed numbers.
+    const dispMoA = dispersion(weaponType, spreadCtx);
+    const toMoA = 1 / 0.0002908882;
+    xhairDbg.disp = {
+      mech: dispMoA.mech * toMoA,
+      hold: dispMoA.hold * toMoA,
+      breath: dispMoA.breath * toMoA,
+      move: dispMoA.move * toMoA,
+      recoil: dispMoA.recoil * toMoA,
+      pellet: dispMoA.pellet * toMoA,
+      total: dispMoA.total * toMoA,
+    };
     // re-measure the projection a few times a second (resize / frame-box change)
     reticleScaleTimer -= dt;
     if (reticleScaleTimer <= 0) {
@@ -755,18 +773,22 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     // channel again: `spread` above already carries `breathFactor` from
     // aimRadius(), so the circle itself inhales/exhales (±22 %, 4 s) while the
     // ticks stay welded to the aim point. No positional drift.
-    // P322: threshold and stroke alpha are panel knobs — with the shipped
-    // 1.2 px floor the 0.4–0.6 px standing circle is deliberately not drawn.
+    // P322: threshold and stroke alpha are panel knobs. P323: the circle FADES
+    // in over the last 30 % below the floor instead of snapping on — with a
+    // 1.1 px standing cone that pulses ±22 %, a hard cutoff flickered.
+    const floorPx = reticleTuning.minRingPx;
+    const fadePx = Math.max(1e-3, floorPx * 0.3);
+    const ringFade = Math.max(0, Math.min(1, (radiusPx - (floorPx - fadePx)) / fadePx));
     crosshairEl.style.setProperty(
       '--ring-a',
-      radiusPx >= reticleTuning.minRingPx ? String(reticleTuning.ringAlpha) : '0',
+      ringFade > 0 ? (reticleTuning.ringAlpha * ringFade).toFixed(3) : '0',
     );
     if (xhairDbg) {
       xhairDbg.gap = radiusPx;
       xhairDbg.spread = spread;
       xhairDbg.pxPerRad = reticlePxPerRad;
       xhairDbg.tick = tickPx;
-      xhairDbg.ring = radiusPx >= reticleTuning.minRingPx;
+      xhairDbg.ring = ringFade > 0.02;
       xhairDbg.burst = me.burst;
       xhairDbg.dist = crosshairDist;
     }
