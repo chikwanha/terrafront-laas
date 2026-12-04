@@ -279,7 +279,7 @@ function segSeg(p1x, p1y, p1z, q1x, q1y, q1z, p2x, p2y, p2z, q2x, q2y, q2z, out)
  * widen it for a round that only spans one tick — a bullet loses nothing, the
  * terrain is smooth at that scale, and it halves the noise evaluations.
  */
-export function castSegment(ox, oy, oz, px, py, pz, targets, out = shotOut, targetDt = 0, step = 0.9, minT = 0) {
+export function castSegment(ox, oy, oz, px, py, pz, targets, out = shotOut, targetDt = 0, step = 0.9, minT = 0, bodyMinT = 0) {
   let dx = px - ox;
   let dy = py - oy;
   let dz = pz - oz;
@@ -305,7 +305,16 @@ export function castSegment(ox, oy, oz, px, py, pz, targets, out = shotOut, targ
   // against. Restart the terrain/obstacle probes just past the player instead
   // of latching the crosshair onto his own backdrop. One restart suffices:
   // minT is only a boom length, and a second blocker beyond it is a legitimate
-  // hit. Body spheres below are deliberately NOT gated by minT.
+  // hit.
+  //
+  // P325 (owner: "瞄准前方开火，敌人在身后经过准星时弹着点却打到后方"): body
+  // spheres are gated by `bodyMinT`, which `viewPoint` sets to the camera→player
+  // distance. Anything a body could be hit at closer than that is BETWEEN the
+  // boom camera and the player — i.e. behind him — and the crosshair must ignore
+  // it: the convergence point it produced sat behind the muzzle, so the solver
+  // obediently aimed the barrel backwards. Round FLIGHT passes bodyMinT = 0
+  // (a projectile only ever covers its own tick), so this gate is sight-line
+  // only and cannot drop a real hit.
   if (minT > 0 && len > minT
     && ((ground > 0 && ground < minT) || (obDist >= 0 && obDist < minT))) {
     const sx = ox + dx * minT;
@@ -354,6 +363,7 @@ export function castSegment(ox, oy, oz, px, py, pz, targets, out = shotOut, targ
       pickS = segOut.s;
     }
     if (!pickTier || entry >= best) continue;
+    if (entry < bodyMinT) continue;
     best = entry;
     target = t.id;
     head = pickTier.head;
@@ -416,13 +426,13 @@ export function zeroedAimPoint(ox, oy, oz, ax, ay, az, zero, out) {
  * `targets` are player records with `{ id, x, y, z, dead }`; the shooter must
  * already be filtered out. Returns `shotOut`, whose `target` is 0 on a miss.
  */
-export function castShot(ox, oy, oz, dx, dy, dz, targets, out = shotOut, maxT = SHOT_RANGE, minT = 0) {
+export function castShot(ox, oy, oz, dx, dy, dz, targets, out = shotOut, maxT = SHOT_RANGE, minT = 0, bodyMinT = 0) {
   // P321: with a 1 km sight ray the old 0.9 m march would cost ~1100 terrain
   // samples every frame. Widen the step with reach so the cost stays flat
   // (~400 bilinear lookups ≈ 20 µs) while staying fine enough not to tunnel
   // through a ridge crest; the bisection still refines the crossing.
   const step = Math.min(2.5, Math.max(0.9, maxT / 400));
-  const hit = castSegment(ox, oy, oz, ox + dx * maxT, oy + dy * maxT, oz + dz * maxT, targets, out, 0, step, minT);
+  const hit = castSegment(ox, oy, oz, ox + dx * maxT, oy + dy * maxT, oz + dz * maxT, targets, out, 0, step, minT, bodyMinT);
   if (hit >= 0) return out;
   out.dist = maxT;
   out.target = 0;
@@ -619,7 +629,12 @@ export function viewPoint(px, py, pz, yaw, pitch, boom, targets, out = shotOut, 
   // P209: the sight ray is born a boom-length behind the player — terrain and
   // trunks/rocks inside that gap (what the player leans against) must not
   // latch the crosshair, or `aimPoint` lands behind him and the round flies
-  // backwards into his own backdrop. Bodies stay on the full segment.
+  // backwards into his own backdrop.
+  // P325: bodies get the same treatment, at the exact camera→player distance
+  // (no margin): the whole gap is behind the shooter, so a body crossing the
+  // crosshair there is not something the gun can point at. Without this the
+  // convergence point was that body's chest, and the round left the muzzle
+  // travelling BACKWARDS.
   const gap = Math.hypot(camScratch[0] - px, camScratch[1] - py, camScratch[2] - pz);
   return castShot(
     camScratch[0],
@@ -632,6 +647,7 @@ export function viewPoint(px, py, pz, yaw, pitch, boom, targets, out = shotOut, 
     out,
     Math.max(maxT, gap + AIM_BACK_MARGIN + 1),
     gap + AIM_BACK_MARGIN,
+    gap,
   );
 }
 

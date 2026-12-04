@@ -267,8 +267,12 @@ function snapshot() {
     // 9th field: trigger level. Remote clients need it to lock the body facing
     // to the aim while firing (and to free-look otherwise).
     // 10th: weapon type. 11th: ADS level, so remotes mirror the `aim` pose.
+    // 13th (P325): "weapon ready" — alive and not sprinting. The client's
+    // upper-body pitch layer is broader than ADS, so remotes need the same bit
+    // or a teammate's hip-carry torso stays square while his gun points uphill.
     const firing = input.fire && !player.dead ? 1 : 0;
-    list.push([player.id, +player.x.toFixed(2), +player.y.toFixed(2), +player.z.toFixed(2), +player.yaw.toFixed(2), +(player.pitch || 0).toFixed(2), Math.round(player.hp), player.dead ? 0 : 1, firing, player.weapon, player.aiming ? 1 : 0, player.torch ? 1 : 0]);
+    const pitchFollow = !player.dead && !(input.sprint && Math.hypot(player.vx, player.vz) > 0.4) ? 1 : 0;
+    list.push([player.id, +player.x.toFixed(2), +player.y.toFixed(2), +player.z.toFixed(2), +player.yaw.toFixed(2), +(player.pitch || 0).toFixed(2), Math.round(player.hp), player.dead ? 0 : 1, firing, player.weapon, player.aiming ? 1 : 0, player.torch ? 1 : 0, pitchFollow]);
   }
   // P223: mobs ride in their OWN array. Old clients ignore an unknown key, so
   // adding it cannot break the 12-column player shape. [id,x,y,z,yaw,hp,alive,kind]

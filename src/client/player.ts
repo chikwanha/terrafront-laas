@@ -1399,6 +1399,12 @@ export class Avatar {
    *  Independent of the clip: `mixer.update` rewrites the bones every frame and
    *  this additive world-space rotation is re-applied right after it. */
   private aimPitch = 0;
+  /** P325 QA scratch (aimPitchInfo). */
+  private readonly qaHead = new Vector3();
+  private readonly qaHips = new Vector3();
+  private readonly qaInv = new Matrix4();
+  private readonly qaUp = new Vector3();
+  private readonly qaQuat = new Quaternion();
   /** Reused per-frame lists (no garbage at 120 fps). */
   private readonly twistSpine: Object3D[] = [];
   private readonly twistLegs: Object3D[] = [];
@@ -1439,6 +1445,8 @@ export class Avatar {
    *  frame, and must not undo the corpse's timed hide. */
   private visible = true;
   private aiming = false;
+  /** P325: upper-body pitch is allowed (weapon in hand, on foot, alive). */
+  private aimPitchOn = true;
   /** Feet travelling backwards while the body stays on the crosshair (P111). */
   private backpedal = false;
   /** Feet travelling sideways while the body stays on the crosshair (P115). */
@@ -1494,6 +1502,16 @@ export class Avatar {
   setAiming(active: boolean) { this.aiming = active; }
 
   /**
+   * P325 (owner: "腰射也要按归零做上半身俯仰") — the upper-body pitch layer used
+   * to ride `aiming` (ADS / trigger / post-shot window), so a shooter standing
+   * in the hip carry looked UP with a perfectly vertical spine: the barrel
+   * pointed at the sky while the torso stayed square to the ground. The pitch
+   * layer is now gated by "the weapon is ready" (alive, not sprinting, not
+   * stowed against a wall), which the stance flag is a subset of.
+   */
+  setAimPitch(active: boolean) { this.aimPitchOn = active; }
+
+  /**
    * P238: cover auto-holster. When the barrel has no room the rifle goes DOWN
    * to the stowed carry on the thigh and the walk cycle keeps the legs — the
    * "put the gun away and walk" state, not just a disabled trigger. Enabled by
@@ -1521,6 +1539,37 @@ export class Avatar {
         ? this.muzzleNode.getWorldPosition(new Vector3()).y
         : null,
     };
+  }
+
+  /**
+   * P325: QA readout for the upper-body pitch layer. `leanDeg` is the SIGNED
+   * angle of hips→head inside the pelvis frame (positive = leaning back), so
+   * the clip's own baseline cancels out and a "pitch" that never reached the
+   * bones cannot masquerade as working.
+   */
+  aimPitchInfo() {
+    const rig = this.rig;
+    const base = {
+      on: this.aimPitchOn,
+      pitch: +this.aimPitch.toFixed(4),
+      leanDeg: null as number | null,
+      chestDeg: null as number | null,
+    };
+    if (!rig?.head || !rig.hips) return base;
+    rig.hips.updateWorldMatrix(true, false);
+    const h = rig.head.getWorldPosition(this.qaHead);
+    const local = this.qaHips.copy(h).applyMatrix4(this.qaInv.copy(rig.hips.matrixWorld).invert());
+    base.leanDeg = +((Math.atan2(local.z, local.y) * 180) / Math.PI).toFixed(2);
+    // The spine chain is a curve, so the hips→head chord under-reports the
+    // joint sum. `chestDeg` reads the top spine bone's OWN axis in world space:
+    // for an upright rig that is world up, and every degree of pitch shows up
+    // one-for-one in it.
+    if (rig.spine2) {
+      rig.spine2.updateWorldMatrix(true, false);
+      const v = this.qaUp.set(0, 1, 0).applyQuaternion(rig.spine2.getWorldQuaternion(this.qaQuat));
+      base.chestDeg = +((Math.atan2(v.z, v.y) * 180) / Math.PI).toFixed(2);
+    }
+    return base;
   }
 
   /** Equip a weapon GLB by type (carbine/rifle/smg/shotgun). */
@@ -3047,11 +3096,15 @@ export class Avatar {
    * camera's pitch, clamped to a human spine's range; the sign is negative
    * because this engine's positive pitch looks DOWN while +X rotation tips
    * the -Z-facing rig UP (same convention as the capsule's `-pitch`).
+   *
+   * P325: gated by `setAimPitch` (weapon ready) rather than the tactical stance
+   * — the hip carry needs the same bend, or the gun tracks the crosshair while
+   * the body points at the horizon.
    */
   private updateAimPitch(pitch: number, dt: number) {
     const rig = this.rig;
     if (!rig) return;
-    const target = this.aiming && !this.dead
+    const target = this.aimPitchOn && !this.dead && !this.lowCarry
       ? Math.max(-AIM_PITCH_MAX, Math.min(AIM_PITCH_MAX, -pitch))
       : 0;
     this.aimPitch += (target - this.aimPitch) * (1 - Math.exp(-dt * AIM_PITCH_SMOOTH));

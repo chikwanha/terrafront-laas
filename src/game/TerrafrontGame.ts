@@ -657,7 +657,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   // build (`__laasDbg = { engine, sunSky, … }`), which wipes anything merged in
   // before it. `__tf` survives for the whole session.
   (window as unknown as { __tf?: Record<string, unknown> }).__tf = {
-    me, netDebug, net, xhair: xhairDbg, holes: bulletHoles, camera, shotLog,
+    me, netDebug, net, xhair: xhairDbg, holes: bulletHoles, camera, shotLog, avatar: meAvatar,
     // F1 QA panel + probes share this: `__tf.debug.allTracers(true)`.
     debug: debugApi,
   };
@@ -1075,6 +1075,9 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       moveRel = wrapPi(Math.atan2(-me.vx, -me.vz) - poseYaw);
     }
     meAvatar.setAiming(stanceAim);
+    // P325: the spine bends to the camera pitch in the hip carry too — the
+    // tactical stance is only a subset of "weapon ready".
+    meAvatar.setAimPitch(meAlive && !sprinting && !wallHolstered);
     meAvatar.setLowCarry(lowCarryForce ?? (wallHolstered && meAlive));
     document.body.classList.toggle('aiming', aimHeld && meAlive);
     document.body.classList.toggle('orbiting', controls.orbiting && meAlive);
@@ -1166,6 +1169,9 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       // inside the avatar (applyTorch), so this is just the flag handoff.
       remote.avatar.setTorch(target.torch && target.alive);
       remote.avatar.setAiming(target.aiming && target.alive);
+      // P325: the authority's own "weapon ready" bit, so a teammate in the hip
+      // carry bends exactly like the local avatar does.
+      remote.avatar.setAimPitch(target.pitchFollow && target.alive);
       const moveRel = moving ? wrapPi(travelYaw - remote.yaw) : 0;
       remote.avatar.setPose(remote.x, remote.y, remote.z,
         remote.yaw, speed, dt, target.pitch, moveRel);

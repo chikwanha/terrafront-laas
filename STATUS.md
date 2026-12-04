@@ -124,6 +124,16 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P325 — 腰射也要上半身俯仰 + 修「准星锁到身后敌人、弹道倒飞」** DONE.
+- **腰射俯仰**（user: "腰射也要按照归零做上半身俯仰"）：`Player.setAimPitch(on)` 取代原来的 `aiming` 判定。门是"武器在手"（活着 + 非冲刺 + 非贴墙收枪），不再要求 ADS/开火。远端玩家靠快照第 13 列 `pf`（服务端 `!dead && !sprint`），`net.ts` 缺这列时回退到旧的 `aiming`。
+- **实测**（`tools/probe-pitch-hip.mjs`，读 spine2 自身世界轴 `chestDeg`）：腰射抬头 20° → 胸腔 +16.20°，ADS 抬头 20° → +16.29°，两者一致；低头 25° → −21.0°；`on` 全程 true。理论值 = 20° × 0.82（spine 0.14 + spine1 0.31 + spine2 0.37，骨盆不吃俯仰）。
+- **坑：用"胯→头"弦测俯仰会少一半**（实测 0.41×）——脊柱是一串关节弯曲线，弦角小于关节角之和。量俯仰要读顶端骨骼自己的世界轴（`spine2` 的 +Y 转世界），别量关节连线。
+- **身后敌人 bug 根因**：`viewPoint` 的准星射线从**吊臂相机**（比身体靠后 3.3–6.4 m）出发，`castSegment` 里地形/树干用 `minT` 挡了，**人体球体故意没挡**（P209 注释）。于是敌人走到相机与角色之间、正好被准星线穿过时，收敛点变成他的胸口 → 瞄准点在枪口**后方** → 枪口按"归零射线"朝后解算，子弹倒飞。
+- **修复**：`castSegment(..., minT, bodyMinT)` / `castShot(..., minT, bodyMinT)` 新增人体门槛，`viewPoint` 传 `bodyMinT = gap`（相机到角色的距离，不加余量）。**飞行路径仍传 0** —— 子弹只覆盖自己那一 tick，门槛只作用于准星射线，不会吞掉真实命中。
+- **离线验证**（真 heightmap + 真模块，平坦带 (0,−60)）：身体在身后 4.8 m、前方 50 m 各一个 → 修复后 `target=2 dist=56.4`（打前方那个），旧逻辑 `target=1 dist=1.6`（锁身后），枪口方向 `z=−1.000` 朝前。
+- 改动文件：`shared/combat.js`、`client/player.ts`（`setAimPitch` + `aimPitchInfo()` QA）、`game/TerrafrontGame.ts`、`client/net.ts`、`server/index.mjs`。`__tf.avatar` 暴露给探针。
+- 已知遗留：远端玩家只在 `pf=1` 时俯仰，服务器不知道"贴墙收枪"（服务端无该状态），所以远端收枪时仍会俯仰。
+
 **P324 — 弹道上抬只在"归零距离"以内补偿，超过就按最大归零打（user: "武器上抬归零范围按对应武器设定…超过最大归零距离后只能按最大归零来上抬弹道；另外上抬弹道时角色上半身俯仰也有按瞄准俯仰变化吗？"）。** DONE.
 - **归零距离** `WEAPONS[type].zero`：卡宾 600 / 精确射手 800（光学瞄具）/ SMG 200 / 霰弹 100（机瞄）。`zeroRange(type)` / `setZeroRange(type, v)`（clamp 25–1200，覆盖表 `zeroOverride`）。
 - **`zeroedAimPoint(ox,oy,oz,ax,ay,az,zero,out)`**（`src/shared/combat.js`）：把瞄准点沿瞄准线拉回到 `min(dist, zero)`，返回这个距离 `liftDist`。`solveLaunchDir` 接到这个点 —— 近于归零距离 = 原来那样"打哪指哪"；超过归零距离 = 枪管只按归零距离那点抬，弹道越过归零距离后**自然逐段落到准星下方**，玩家得自己抬枪（holdover）。

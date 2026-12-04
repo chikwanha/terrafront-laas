@@ -19,6 +19,9 @@ export interface NetPlayer {
   aiming: boolean;
   /** P146: chest flashlight on (cosmetic; the server just echoes it). */
   torch: boolean;
+  /** P325: the upper-body pitch layer is allowed (alive, on foot, gun out).
+   *  Broader than `aiming` — the hip carry bends too. */
+  pitchFollow: boolean;
 }
 
 /**
@@ -140,11 +143,14 @@ export class Net {
         case 'state': {
           const seen = new Set<number>();
           for (const p of msg.players as (number | string)[][]) {
-            const [id, x, y, z, yaw, pitch, hp, alive, fire, weapon, aiming, torchRaw] = p;
+            const [id, x, y, z, yaw, pitch, hp, alive, fire, weapon, aiming, torchRaw, pfRaw] = p;
             seen.add(Number(id));
             const w = String(weapon ?? 'carbine');
             const ads = aiming === 1;
             const torch = torchRaw === 1;
+            // P325: 13th column; absent from an older authority → fall back to
+            // the ADS flag, which is what the layer used before.
+            const pf = pfRaw === undefined ? ads : pfRaw === 1;
             const cur = this.players.get(Number(id));
             if (cur) {
               cur.x = Number(x);
@@ -158,8 +164,9 @@ export class Net {
               cur.weapon = w;
               cur.aiming = ads;
               cur.torch = torch;
+              cur.pitchFollow = pf;
             } else {
-              this.players.set(Number(id), { id: Number(id), x: Number(x), y: Number(y), z: Number(z), yaw: Number(yaw), pitch: Number(pitch), hp: Number(hp), alive: alive === 1, fire: fire === 1, weapon: w, aiming: ads, torch });
+              this.players.set(Number(id), { id: Number(id), x: Number(x), y: Number(y), z: Number(z), yaw: Number(yaw), pitch: Number(pitch), hp: Number(hp), alive: alive === 1, fire: fire === 1, weapon: w, aiming: ads, torch, pitchFollow: pf });
             }
           }
           for (const id of [...this.players.keys()]) if (!seen.has(id)) this.players.delete(id);
