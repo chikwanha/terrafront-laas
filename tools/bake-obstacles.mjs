@@ -8,18 +8,25 @@
  *
  *   public/terrain/laas-obstacles.bin
  *
- * Record layout (9 f32 = 36 B), see src/shared/obstacles.js:
- *   x, y0, z, r0, y1, r1, kind, reserved, reserved
- *   kind 1 = trunk: base (x,y0,z) radius r0 -> top (x,y1,z) radius r1
- *   kind 2 = rock : ground y0, sphere centre y1, visual radius r0, walk r1
+ * Record layout v2 (9 f32 = 36 B), see src/shared/obstacles.js:
+ *   x, y0, z, a, b, c, kind, extra, reserved
+ *   kind 1 = trunk: base (x,y0,z) radius a -> top (x, b, z) radius c
+ *   kind 2 = rock : a = horizontal semi-axis (rx), b = centre Y, c = vertical
+ *            semi-axis (ry), extra = body push-out radius. The ellipsoid's top
+ *            (b + c) is the mesh's own top — see shared/rockCollider.js.
  *
- * Usage: node tools/bake-obstacles.mjs
+ * P329: the rock rows used to be a sphere fitted to the CLASS bounds, which is
+ * both too big (the instance may be a smaller variant) and wrong in shape (a
+ * squat blob is not a ball). Rounds stopped above the stone you could see.
+ *
+ * Usage: node tools/bake-obstacles.mjs   (BASE_URL defaults to the game server)
  */
 import { chromium } from 'playwright';
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { rockCollider, rockWalkRadius } from '../src/shared/rockCollider.js';
 
-const BASE = process.env.BASE_URL ?? 'http://127.0.0.1:5173';
+const BASE = process.env.BASE_URL ?? 'http://127.0.0.1:8791';
 const CHROME = process.env.CHROME_PATH ?? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 const OUT = resolve('public/terrain/laas-obstacles.bin');
 
@@ -27,11 +34,6 @@ const OUT = resolve('public/terrain/laas-obstacles.bin');
 const TRUNK_RADIUS_K = [0.017, 0.021, 0.024, 0.015, 0.045, 0.022];
 /** Trunk radius at the top of the capsule, as a fraction of the base radius. */
 const TRUNK_TOP_K = 0.18;
-/** Rock collider sits inside the visible blob (metaball shells bulge past the
- *  bounding sphere's average radius). */
-const ROCK_R_K = 0.78;
-/** Walking radius as a fraction of the visual radius. */
-const ROCK_WALK_K = 0.82;
 /** Gameplay is confined to the central ±WORLD_HALF of the 4096 m world
  *  (shared/terrain.js clampToWorld). Obstacles further out can never be
  *  touched, so the bake drops them instead of shipping 125 k records the
@@ -64,6 +66,9 @@ try {
   await page.goto(`${BASE}/?preset=low&seed=1`, { waitUntil: 'domcontentloaded', timeout: 90000 });
   await page.waitForFunction(() => Boolean(window.__laas?.ready), null, { timeout: 240000 });
 
+  // The page only ships RAW instance rows (position, scale, idF) plus the
+  // per-variant mesh bounds; the collider math happens here in Node, through
+  // shared/rockCollider.js, so one script can verify what another baked.
   const payload = await page.evaluate(async (cfg) => {
     const dbg = window.__laasDbg;
     const forests = dbg.forests;
@@ -77,15 +82,20 @@ try {
       return { A, B, count: layer.count };
     };
 
+    // per-(class,variant) mesh bounds, straight off the pools
+    const dims = {};
+    for (const p of lib.pools) dims[`${p.cls}:${p.variant}`] = [p.height, p.radius];
+
     const [trees, extras, stones] = await Promise.all([
       readLayer(scatter.trees),
       readLayer(scatter.extras),
       readLayer(scatter.stones),
     ]);
 
-    const rec = [];
-    const stat = { trunk: 0, rock: 0, trunkR: [], rockR: [], dropped: 0 };
     const inPlay = (x, z) => Math.abs(x) <= cfg.limit && Math.abs(z) <= cfg.limit;
+    const trunk = [];
+    const rock = [];
+    let dropped = 0;
 
     // ---- trunks ----------------------------------------------------------
     for (let i = 0; i < trees.count; i++) {
@@ -96,94 +106,81 @@ try {
       const cls = Math.floor(trees.B[i * 4 + 3] / 8);
       const k = cfg.trunkK[cls];
       if (!k) continue;
-      if (!inPlay(x, z)) { stat.dropped++; continue; }
+      if (!inPlay(x, z)) { dropped++; continue; }
       const h = lib.clsHeight[cls] * scale;
       const r0 = k * h;
       if (h < 1.2 || r0 < 0.04) continue;
-      rec.push(x, y, z, r0, y + h, r0 * cfg.trunkTopK, 1, 0, 0);
-      stat.trunk++;
-      stat.trunkR.push(+r0.toFixed(3));
+      trunk.push([x, y, z, r0, y + h, r0 * cfg.trunkTopK]);
     }
 
     // ---- rocks -----------------------------------------------------------
     const addRock = (layer, i, allowed) => {
-      const cls = Math.floor(layer.B[i * 4 + 3] / 8);
-      if (!allowed.has(cls)) return;
+      const idF = layer.B[i * 4 + 3];
+      const cls = Math.floor(idF / 8);
+      const variant = Math.round(idF) - cls * 8;
+      if (!allowed.includes(cls)) return;
       const x = layer.A[i * 4];
       const y = layer.A[i * 4 + 1];
       const z = layer.A[i * 4 + 2];
       const scale = layer.A[i * 4 + 3];
-      if (!inPlay(x, z)) { stat.dropped++; return; }
-      // A slab is wide but flat: its bounding sphere would become an invisible
-      // balloon (r 3.7 m around a 1.1 m plate). Cap the base radius by the
-      // pool's HEIGHT so a collider can never stand taller than the stone it
-      // represents; boulders and StoneL are near-spherical so the cap is inert.
-      const base = Math.min(lib.clsRadius[cls], lib.clsHeight[cls] * 0.9);
-      const r = base * scale * cfg.rockRK;
-      if (r < 0.2) return;
-      const cy = y + r * 0.6; // ball sits in the visible body, base buried
-      rec.push(x, y, z, r, cy, r * cfg.rockWalkK, 2, 0, 0);
-      stat.rock++;
-      stat.rockR.push(+r.toFixed(3));
+      if (!inPlay(x, z)) { dropped++; return; }
+      // The instance's OWN variant bounds — the old bake used the class
+      // maximum, which is the largest of the four variants in the pool.
+      const dim = dims[`${cls}:${variant}`];
+      if (!dim) return;
+      rock.push([x, y, z, scale, dim[0], dim[1], lib.clsHeight[cls], lib.clsRadius[cls]]);
     };
-    for (let i = 0; i < extras.count; i++) addRock(extras, i, new Set(cfg.rockExtras));
-    for (let i = 0; i < stones.count; i++) addRock(stones, i, new Set(cfg.rockStones));
+    for (let i = 0; i < extras.count; i++) addRock(extras, i, cfg.rockExtras);
+    for (let i = 0; i < stones.count; i++) addRock(stones, i, cfg.rockStones);
 
-    // ---- pack ------------------------------------------------------------
-    const count = rec.length / 9;
-    const buf = new ArrayBuffer(32 + count * 36);
-    const dv = new DataView(buf);
-    const magic = 'LAASOB01';
-    for (let i = 0; i < magic.length; i++) dv.setUint8(i, magic.charCodeAt(i));
-    dv.setUint32(8, 1, true);
-    dv.setUint32(12, count, true);
-    dv.setUint32(16, 0, true);
-    const f = new Float32Array(buf, 32, count * 9);
-    f.set(rec);
-
-    // base64 in chunks (a single 6 MB spread would blow the call stack)
-    const bytes = new Uint8Array(buf);
-    let bin = '';
-    const CHUNK = 0x8000;
-    for (let i = 0; i < bytes.length; i += CHUNK) {
-      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
-    }
-
-    const sum = (a) => (a.length ? +(a.reduce((s, v) => s + v, 0) / a.length).toFixed(3) : 0);
-    const range = (a) => (a.length ? [Math.min(...a), Math.max(...a)] : [0, 0]);
-    return {
-      b64: btoa(bin),
-      count,
-      bytes: bytes.length,
-      trunk: stat.trunk,
-      rock: stat.rock,
-      dropped: stat.dropped,
-      trunkR: { mean: sum(stat.trunkR), range: range(stat.trunkR) },
-      rockR: { mean: sum(stat.rockR), range: range(stat.rockR) },
-    };
+    return { trunk, rock, dropped };
   }, {
     trunkK: TRUNK_RADIUS_K,
     trunkTopK: TRUNK_TOP_K,
-    rockRK: ROCK_R_K,
     limit: PLAY_HALF + OUTER_MARGIN,
-    rockWalkK: ROCK_WALK_K,
     rockExtras: [...ROCK_EXTRAS],
     rockStones: [...ROCK_STONES],
   });
 
-  const buf = Buffer.from(payload.b64, 'base64');
-  mkdirSync(dirname(OUT), { recursive: true });
-  writeFileSync(OUT, buf);
+  // ---- pack ----------------------------------------------------------------
+  const rows = [];
+  const rockH = [];
+  const rockRx = [];
+  for (const [x, y, z, r0, top, rTop] of payload.trunk) {
+    rows.push(x, y, z, r0, top, rTop, 1, 0, 0);
+  }
+  for (const [x, y, z, scale, h, r, clsH, clsR] of payload.rock) {
+    const { rx, ry, cy } = rockCollider(y, scale, h, r);
+    if (ry < 0.12) continue; // pebble-sized: no round was ever stopped by it
+    const wr = rockWalkRadius(scale, clsH, clsR);
+    rows.push(x, y, z, rx, cy, ry, 2, wr, 0);
+    rockH.push(+(ry * 2).toFixed(2));
+    rockRx.push(+rx.toFixed(2));
+  }
 
+  const count = rows.length / 9;
+  const buf = new ArrayBuffer(32 + count * 36);
+  const dv = new DataView(buf);
+  const magic = 'LAASOB01';
+  for (let i = 0; i < magic.length; i++) dv.setUint8(i, magic.charCodeAt(i));
+  dv.setUint32(8, 2, true); // version 2: rocks are ellipsoids (rx, cy, ry, walk)
+  dv.setUint32(12, count, true);
+  dv.setUint32(16, 0, true);
+  new Float32Array(buf, 32, count * 9).set(rows);
+  mkdirSync(dirname(OUT), { recursive: true });
+  writeFileSync(OUT, Buffer.from(buf));
+
+  const mean = (a) => (a.length ? +(a.reduce((s, v) => s + v, 0) / a.length).toFixed(2) : 0);
+  const range = (a) => (a.length ? [Math.min(...a), Math.max(...a)] : [0, 0]);
   console.log(JSON.stringify({
     out: OUT,
-    bytes: payload.bytes,
-    records: payload.count,
-    trunks: payload.trunk,
-    rocks: payload.rock,
+    bytes: buf.byteLength,
+    records: count,
+    trunks: payload.trunk.length,
+    rocks: rockH.length,
     droppedOutsidePlayArea: payload.dropped,
-    trunkRadius: payload.trunkR,
-    rockRadius: payload.rockR,
+    rockHeight: { mean: mean(rockH), range: range(rockH) },
+    rockHalfWidth: { mean: mean(rockRx), range: range(rockRx) },
   }, null, 2));
 } finally {
   await browser.close();

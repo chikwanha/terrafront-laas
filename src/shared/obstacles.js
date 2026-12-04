@@ -11,19 +11,23 @@
  *
  *   magic 8B 'LAASOB01', version u32, count u32, reserved u32   (32B header)
  *   count records of 9 f32 (36 B):
- *     [0] x        [1] y0 (ground / trunk base)
- *     [2] z        [3] r0 (trunk base radius / rock visual radius)
- *     [4] y1 (trunk top / rock sphere centre Y)
- *     [5] r1 (trunk top radius / rock walking radius)
+ *     [0] x        [1] y0 (ground / trunk base)        [2] z
+ *     [3] kind 1: trunk base radius, kind 2: rock horizontal semi-axis rx
+ *     [4] kind 1: trunk top Y,        kind 2: rock centre Y
+ *     [5] kind 1: trunk top radius,   kind 2: rock vertical semi-axis ry
  *     [6] kind (1 = trunk, 2 = rock)
- *     [7..8] reserved
+ *     [7] kind 2: body push-out radius (unused for trunks)
+ *     [8] reserved
  *
  * Shapes: a trunk is ONE tapered vertical capsule from (x,y0,z) to (x,y1,z) —
  * the LAAS trees are near-vertical (lean ≤ 0.07 rad), so a second spine
  * segment would cost memory without changing a single hit. A rock is an
- * analytic sphere: the mesh is a metaball blob with no baked hull planes, and
- * a sphere inside the visible silhouette stops rounds at a believable place
- * without 25 MB of per-rock face data.
+ * analytic ELLIPSOID (P329): the mesh is a squat metaball blob, and its own
+ * silhouette is an ellipsoid whose top is the mesh's top, so a round stops on
+ * the stone the player can see instead of in the air above it. (The old
+ * version fitted a sphere to the class bounds — it stood up to 0.87 m proud of
+ * the visible rock.)
+
  *
  * The algorithms (capsule closest point, grid broadphase, relaxation passes,
  * hull/back-off logic) are the upstream ones, kept verbatim so behaviour on
@@ -142,7 +146,7 @@ export function installObstacles(buffer) {
     if (dv.getUint8(i) !== MAGIC.charCodeAt(i)) throw new Error('obstacles: bad magic');
   }
   const version = dv.getUint32(8, true);
-  if (version !== 1) throw new Error(`obstacles: unsupported version ${version}`);
+  if (version !== 2) throw new Error(`obstacles: unsupported version ${version}`);
   const count = dv.getUint32(12, true);
   const need = HEADER_BYTES + count * REC_BYTES;
   if (ab.byteLength < need) {
@@ -177,16 +181,19 @@ export function installObstacles(buffer) {
         n: 1,
       });
     } else if (kind === 2) {
-      const r = r0;
+      const rx = r0;
+      const ry = r1;
+      const wr = f[o + 7];
       rocks.push({
         x, z,
         gy: y0,
         cy: y1,
-        r,
-        rb: r,
-        wr: r1,
-        walk: r1 >= ROCK_WALK_MIN,
-        sphere: true,
+        rx,
+        ry,
+        rz: rx, // yaw only, and the blobs are near-round in plan
+        rb: Math.max(rx, ry),
+        wr,
+        walk: wr >= ROCK_WALK_MIN,
         planes: EMPTY_PLANES,
         sx: 1, sy: 1, sz: 1, cos: 1, sin: 0, variant: 0,
       });
@@ -496,33 +503,53 @@ function raySweep(ox, oy, oz, px, py, pz, trunks, rocks) {
     }
   }
 
-  // ---- rocks: analytic sphere -------------------------------------------
+  // ---- rocks: analytic ellipsoid -----------------------------------------
+  // P329: solve in unit-sphere space (divide the offset and the direction by
+  // the three semi-axes). With a unit direction this quadratic's parameter is
+  // already metres along the ray, so no rescale is needed on the way out.
   for (let ci = 0; ci < rocks.length; ci++) {
     const r = rocks[ci];
     const cx = r.x - ox;
     const cy = r.cy - oy;
     const cz = r.z - oz;
+    // broadphase on the bounding sphere
     const proj = cx * ux + cy * uy + cz * uz;
-    if (proj < 0) continue;
+    if (proj + r.rb < 0 || proj - r.rb > len) continue;
     const perp2 = cx * cx + cy * cy + cz * cz - proj * proj;
     if (perp2 > r.rb * r.rb) continue;
-    const c2 = cx * cx + cy * cy + cz * cz - r.rb * r.rb;
-    const disc = proj * proj - c2;
+
+    // Solve |a + t*b| = 1 with a = (origin - centre)/semi-axes and b = u/axes.
+    // `a` must run ORIGIN-minus-CENTRE: the opposite sign puts both roots in
+    // the past and every rock reads as a clean miss.
+    const ax = (ox - r.x) / r.rx;
+    const ay = (oy - r.cy) / r.ry;
+    const az = (oz - r.z) / r.rz;
+    const bx = ux / r.rx;
+    const by = uy / r.ry;
+    const bz = uz / r.rz;
+    const A = bx * bx + by * by + bz * bz;
+    const B = 2 * (ax * bx + ay * by + az * bz);
+    const C = ax * ax + ay * ay + az * az - 1;
+    const disc = B * B - 4 * A * C;
     if (disc < 0) continue;
     const sq = Math.sqrt(disc);
-    let tEntry = proj - sq;
-    if (tEntry < 0) tEntry = proj + sq; // born inside: report the exit
+    let tEntry = (-B - sq) / (2 * A);
+    if (tEntry < 0) tEntry = (-B + sq) / (2 * A); // born inside: report the exit
     if (tEntry < 0 || tEntry > len) continue;
     if (best >= 0 && tEntry >= best) continue;
     const hx = ox + ux * tEntry - r.x;
     const hy = oy + uy * tEntry - r.cy;
     const hz = oz + uz * tEntry - r.z;
-    const hn = Math.hypot(hx, hy, hz) || 1;
+    // Surface normal = gradient of (x/rx)^2 + (y/ry)^2 + (z/rz)^2
+    const gx = hx / (r.rx * r.rx);
+    const gy = hy / (r.ry * r.ry);
+    const gz = hz / (r.rz * r.rz);
+    const gn = Math.hypot(gx, gy, gz) || 1;
     best = tEntry;
     kind = 3;
-    nx = hx / hn;
-    ny = hy / hn;
-    nz = hz / hn;
+    nx = gx / gn;
+    ny = gy / gn;
+    nz = gz / gn;
   }
 
   if (best < 0) return -1;
@@ -583,10 +610,10 @@ export function pointObstacle(x, y, z) {
   }
   for (let ci = 0; ci < candR.length; ci++) {
     const r = candR[ci];
-    const dx = x - r.x;
-    const dy = y - r.cy;
-    const dz = z - r.z;
-    if (dx * dx + dy * dy + dz * dz < r.rb * r.rb) return true;
+    const dx = (x - r.x) / r.rx;
+    const dy = (y - r.cy) / r.ry;
+    const dz = (z - r.z) / r.rz;
+    if (dx * dx + dy * dy + dz * dz < 1) return true;
   }
   return false;
 }

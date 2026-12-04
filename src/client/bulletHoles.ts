@@ -78,8 +78,8 @@ export class BulletHoles {
 
   /**
    * Stamp one hole. `(x,y,z)` is the impact point, `(nx,ny,nz)` the surface
-   * normal from the authority (trunk: radial from the axis; rock: radial from
-   * the sphere centre).
+   * normal from the authority (trunk: radial from the axis; rock: gradient of
+   * the ellipsoid, i.e. perpendicular to the stone's own shell).
    */
   add(x: number, y: number, z: number, nx: number, ny: number, nz: number): void {
     const i = this.used % CAPACITY;

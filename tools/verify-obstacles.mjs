@@ -65,6 +65,21 @@ console.log(`ground agreement: mean ${(sumDy / n).toFixed(3)} m, max ${maxDy.toF
 if (maxDy > 1.5) bad('heightfield/obstacle ground disagree');
 
 // ---- 2. push-out ---------------------------------------------------------
+/** Is the resolved point still sharing space with a DIFFERENT obstacle? A tree
+ *  growing out of a boulder is a real world, and the solver cannot satisfy two
+ *  push-outs at once — those cases are reported as wedged, not as failures. */
+const wedgedBy = (x, z, self) => {
+  for (const k of rocks) {
+    if (k === self || !k.walk) continue;
+    if (Math.hypot(x - k.x, z - k.z) < k.wr + PLAYER_RADIUS + 0.02) return 'rock';
+  }
+  for (const t of trunks) {
+    if (t === self) continue;
+    if (Math.hypot(x - t.x, z - t.z) < t.rBound + PLAYER_RADIUS + 0.02) return 'trunk';
+  }
+  return null;
+};
+let wedge = 0;
 const checkPush = (o, r, label, kindName) => {
   // A body EXACTLY on the axis has no push direction (dl≈0 in the solver — the
   // upstream code skips it), so probe from 40% of the radius: the case that
@@ -78,7 +93,11 @@ const checkPush = (o, r, label, kindName) => {
   // A neighbour can wedge the body before it clears the full pad (dense forest,
   // relaxation passes converge on a compromise), so the contract is "out of the
   // solid", not "exactly radius + half-width away".
-  if (d1 < r - 0.02) bad(`${kindName} ${label}: pushed to ${d1.toFixed(2)} but radius is ${r.toFixed(2)}`);
+  if (d1 < r - 0.02) {
+    const other = wedgedBy(nx, nz, o);
+    if (other) { wedge++; return d1 - d0; }
+    bad(`${kindName} ${label}: pushed to ${d1.toFixed(2)} but radius is ${r.toFixed(2)}`);
+  }
   return d1 - d0;
 };
 
@@ -99,7 +118,7 @@ for (let i = 0; i < playRocks.length; i += 7) {
   pushR += checkPush(k, k.wr, `#${i} r=${k.wr.toFixed(2)}`, 'rock');
   cntR++;
 }
-console.log(`push-out: ${cntT} trunks (avg ${(pushT / cntT).toFixed(2)} m), ${cntR} rocks (avg ${(pushR / cntR).toFixed(2)} m)`);
+console.log(`push-out: ${cntT} trunks (avg ${(pushT / cntT).toFixed(2)} m), ${cntR} rocks (avg ${(pushR / cntR).toFixed(2)} m), ${wedge} wedged against a neighbour`);
 
 // ---- 3. ballistics -------------------------------------------------------
 let hitT = 0;
@@ -142,14 +161,19 @@ for (let i = 0; i < playRocks.length; i += 7) {
   const d = rayObstacles(ox, y, k.z, k.x, y, k.z);
   if (d < 0) { bad(`rock #${i}: round passed through`); continue; }
   const surface = 12 - d;
-  if (surface > k.rb + 0.3) continue; // a nearer object took the round
-  if (Math.abs(surface - k.rb) > 0.2) {
-    bad(`rock #${i}: stopped ${surface.toFixed(2)} m from centre, radius ${k.rb.toFixed(2)}`);
+  if (surface > k.rx + 0.3) continue; // a nearer object took the round
+  if (Math.abs(surface - k.rx) > 0.2) {
+    bad(`rock #${i}: stopped ${surface.toFixed(2)} m from centre, rx ${k.rx.toFixed(2)}`);
     continue;
   }
   if (obstacleHit.kind !== 3) bad(`rock #${i}: kind ${obstacleHit.kind}`);
   hitR++;
 }
+// NOTE: "does the collider stand proud of the mesh?" is NOT testable here —
+// this script has no mesh, only the table. A level ray above the collider top
+// is stopped by whatever taller rock stands behind, so the check is vacuous.
+// The mesh agreement lives in tools/probe-rock-collider.mjs, which joins the
+// instance buffers with the table (collider top - visible top must be 0.00).
 console.log(`ballistics: ${hitR} rock hits verified`);
 
 // ---- 4. point test -------------------------------------------------------
