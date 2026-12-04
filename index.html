@@ -150,6 +150,9 @@
         content: ""; position: absolute; left: calc(-1 * var(--gap)); top: calc(var(--base) - 2 * var(--gap));
         width: calc(var(--gap) * 2); height: calc(var(--gap) * 2);
         border: 1px solid rgba(255, 255, 255, var(--ring-a)); border-radius: 50%;
+        /* P320: breathing sway — the ring drifts with the muzzle while the ticks
+         * stay on the aim point (that gap IS the breathing). */
+        transform: translate(var(--bdx, 0px), var(--bdy, 0px));
       }
       #crosshair::after {
         content: ""; position: absolute; left: -1px; top: -1px; width: 2px; height: 2px;
