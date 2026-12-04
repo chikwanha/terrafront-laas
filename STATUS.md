@@ -124,6 +124,12 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P331 — 首发为什么不在静止圈里（user: "为什么首发不是按散布圈？"）** 已查清，修法待定.
+- 现象（用户当前 F1 调参：后坐 100 MOA/发、上限 150）：静止圈 **1.27 px = 6.4 MOA**，首发实际用的锥 **100.2 MOA（15.6 倍）**，第 2 发起撞上限 150。
+- 根因：`me.burst += 1` 在 `launchLocalRound()` **之前**（`TerrafrontGame` 开火分支），服务端 `player.burst = min(8,+1)` 也在 `fire(player)` 之前 —— 两侧同序，所以不是同步问题，是**首发天生吃掉 1 发后坐**；而准星圈按 `burst = 0` 画。默认阶梯（10 MOA/发）下只差 6.4 → 12.6 MOA（约 1 px，看不出来），后坐拉到 100 才暴露。
+- 新增调试镜像：`__tf.xhair.fire`（该发的 speed/burst/ringPx/ringMoa）+ `__tf.xhair.fireLog`（最近 12 发），诊断工具 `tools/probe-first-shot.mjs`。
+- 待定：⒜ 自增移到解算之后（首发 = 纯基础散布，圈即首发，两侧各改 2 行）；⒝ 弹道不动，把静止圈按 `burst + 1` 画（圈 = 下一发）。
+
 **P330 — 各武器 基准/后坐/上限 MOA 进 F1 面板（user: "各武器的基准MOA、后坐力MOA、最大MOA参数也加入到F1面板里"；随后"区间调大点，每发后座MOA滑块上限调到跟最大MOA滑块上限一样大"）** DONE (owner visual review pending).
 - 面板新增「散布 MOA（每把枪）」组，13 行：每枪 **基准**（机械精度，霰弹取 `aimError`）、**后坐 每发**（默认 = `bloomPerRecoil × recoil`，一旦拖动就脱离全局 `wp.bloom`）、**上限**（硬顶，0 = 不限），霰弹多一行 **弹丸锥**（它的锥是 45 MOA 的固定弹丸散布，不单列会看起来"基准滑了没反应"）。区间：基准 0–100、后坐 **0–300**、上限 0–300、弹丸锥 0–300。
 - 实现走新的一层 getter（`baseMoa / recoilMoa / coneMoa / maxMoa / sustainedMoa`，`src/shared/weapons.js`），`dispersion()` 里 `mech / recoil / pellet` 全部改读它，**上限只压瞄准误差盘、不压弹丸锥**（锥是枪管属性），被压住时返回 `capped`。

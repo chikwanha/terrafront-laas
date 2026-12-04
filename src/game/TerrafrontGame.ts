@@ -175,6 +175,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
      *  above the sight line in MOA. */
     zero: 0, aimDist: 0, liftDist: 0, elevMoa: 0,
     disp: { mech: 0, hold: 0, breath: 0, move: 0, recoil: 0, pellet: 0, total: 0, cappedMoa: 0 },
+    /** P331: inputs of the LAST shot's cone (speed/burst at the trigger pull),
+     *  plus the last 12 in `fireLog` so a probe can see the whole burst. */
+    fire: { speed: 0, burst: 0, ringPx: 0, ringMoa: 0 },
+    fireLog: [] as { speed: number; burst: number; ringPx: number; ringMoa: number; at: number }[],
   };
   const toast = (text: string): void => {
     toastEl.textContent = text;
@@ -594,6 +598,17 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       breath: breathFactor(me.id),
     });
     ringAtFirePx = lift * reticlePxPerRad;
+    // P331 debug mirror: the exact inputs the cone was laid out with, so a probe
+    // can answer "why is this round outside the circle I was shown" without
+    // re-deriving them from the HUD (which samples a DIFFERENT moment).
+    xhairDbg.fire = {
+      speed: Math.hypot(me.vx, me.vz),
+      burst: me.burst,
+      ringPx: ringAtFirePx,
+      ringMoa: (lift / 0.0002908882),
+    };
+    fireLog.push({ ...xhairDbg.fire, at: performance.now() });
+    if (fireLog.length > 12) fireLog.shift();
     // P324: the barrel is only elevated for the weapon's ZERO range. Past it the
     // group keeps its angular size but rides the zero line, so the rounds fall
     // below the crosshair and the player has to hold over.
@@ -652,6 +667,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   const shotLog: { x: number; y: number; z: number; r: number; rf?: number; along?: number; off?: number; t: number }[] = [];
   /** P318: ring radius (px) the last local round was solved against. */
   let ringAtFirePx = 0;
+  /** P331: the last 12 shots' cone inputs, for probe-side burst forensics.
+   *  Aliased to the `__tf.xhair.fireLog` array so the probe reads the SAME one
+   *  the game pushes into (a second literal here would silently never fill). */
+  const fireLog = xhairDbg.fireLog;
   /** P324: sight line of the last local round (unit dir + the perpendicular
    *  "up" used to sign the impact residual in shotLog). */
   const shotRay = { ox: 0, oy: 0, oz: 0, dx: 0, dy: 1, dz: 0, ux: 0, uy: 0, uz: 0, dirLen: 0 };
