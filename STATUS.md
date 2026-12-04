@@ -124,6 +124,21 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P314 — 准星圈不随散布缩放（user: "准星圈没有按照散布缩放"）。** DONE.
+- **根因（三件事叠在一起）**：`--gap = max(2, spread * 900)`。
+  1. `900 px/rad` 与画幅无关。P311 锁了 16:9，但窗口高度（一个弧度投影成多少像素）仍在变，同一个圆在不同窗口代表不同的角度。
+  2. **那个 `max(2, …)` 把每一档非射击状态都吃掉了**：卡宾站立 4 MOA ≈ 0.00096 rad ≈ 720p 下 0.65 px，于是 idle / 走路 / ADS 全部被夹到同一个 2 px（环直径 4 px，还被 7 px 的刻线埋住）——看起来就是"圈冻结了"，只有连续射击的 bloom 能把它顶开。实测：idle 2 px、走路 2 px、开火 7.7 px。
+  3. 客户端算散布时**漏传 `distance`**（`spreadRadius` 的距离项最多 ×1.85，服务器用 view.dist 算的是含距离的锥）。SS 里写的是"两边同一个数、圆永远包住弹着"，实际客户端圆比真实锥小。
+- **修法**：`--gap` 改成 `max(RETICLE_FLOOR_PX, honestPx, legiblePx)`：
+  - `pxPerRad = (画布CSS高/2) / tan(camera.fov/2)`，每 0.25 s 重测一次（跟着 16:9 盒走，与分辨率/窗口解耦）；
+  - `honestPx = spread * pxPerRad` —— **P136 契约保持不变：圆永远不小于真实锥**（霰弹 0.014 rad ≈ 9.5 px 是按真值画的，没有任何压缩）；
+  - `legiblePx = 7 px * (spread / RETICLE_REF_RAD)^0.55`，`RETICLE_REF_RAD` = 卡宾站立锥 —— **一把全局尺子**（不是每枪归一化）：大锥 ⇒ 大圆，跨枪可比；指数 0.55 是压缩，满 bloom（×7.7 锥）落在 ×3 半径，不会占满屏。
+  - 客户端补上 `distance: crosshairDist`（`viewPoint().dist`，与 authority 同源）。
+  - 环线 alpha 0.26 → 0.38：新的最小半径下环会被刻线根部吞掉。
+- 实测（1280×720，`__tf.xhair` 暴露 `{gap, spread, pxPerRad, gain, dist}`）：卡宾 **idle 7.1 px → 走路 8.6–10.6 → 连续射击 23.6 px**；霰弹站立 **30.7 px**（真值 9.5 px，压缩后更易读）、开火 34.9 px；四种枪 idle 都在 6–31 px 且随 bloom 单调张开。截图 `shots/ret2-idle/walk/spray.png`、`shots/wep-sgspray.png`。
+- **注意**：ADS 圈**不会**变紧——`ADS_GAINS = false`（P212 的临时开关），机瞄当前只是相机姿态，锥完全不变，所以圆也不该变。恢复 ADS 精度加成时圆会自动跟着收紧（同一份 `spreadRadius`）。
+- 探针：`tools/probe-crosshair.mjs`（逐状态读 `--gap`/环盒/刻线偏移）、`probe-reticle-shots.mjs`（idle/走/ADS/连射 3× DPR 微距截图）、`probe-reticle-weapons.mjs`（四枪 idle + 霰弹开火）、`probe-reticle-ads.mjs`（ADS 是否真的进散布）。
+
 **P313 — 植被材质合并落地（P312 方案①②的第一个可交付切片，user 已点头 "那就做 1-3"）。** DONE.
 - **为什么能动**：唯一阻止材质共享的东西是 `fetchInstance()` 里每材质一个 `groupBase` runiform（每个 draw 一个材质，250 个主视图材质每帧全量刷新 uniform 链）。改成 **per-geometry 顶点常量 `gbase`**（`Forests.geoWithBase()`：复用原 attributes/index，只加一条 Float32 常量属性），材质就和 draw 解耦了。**没走 `firstInstance` 间接绘制**：非零值需要 GPU feature `indirect-first-instance`（three 没请求 → 该 draw 直接 no-op，MDN 明写）。
 - **共享键**：`PoolPart.key`（`VegLibrary`）只标"配方不含 per-population 参数"的部件 —— 树种 bark/card/leaf = `${sp.id}:{bark|card|leaf}`，4 个 variant 共用。缓存键 `Forests.matCache`：主视图 `${key}|c${cls}|r${ring}`（fade 只由 (cls,ring) 决定）、caster `…|cast`（跨 4 级联共用一份）、crown proxy `proxy|c${cls}|v${variant}|r${ring}`（dims 逐 variant 拟合，所以 variant 要进键）。**其它 pool（understory/extras/stones/deadfall）的配方闭包里有每 pool 参数（rock tone/moss）→ key 留空，行为与之前完全一致。**

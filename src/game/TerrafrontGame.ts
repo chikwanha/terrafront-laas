@@ -134,6 +134,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   const statsEl = el('stats');
 
   let toastTimer = 0;
+  /** P314: traced crosshair range, mirrored for the reticle (see hudTick). */
+  let crosshairDist = 0;
+  /** P314: live reticle numbers, exposed on `__tf.xhair` for probes. */
+  const xhairDbg = { gap: 0, spread: 0, pxPerRad: 0, gain: 1, dist: 0 };
   const toast = (text: string): void => {
     toastEl.textContent = text;
     toastEl.style.opacity = '1';
@@ -518,7 +522,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   // Its own global, not `__laasDbg`: the LAAS scene REPLACES that object during
   // build (`__laasDbg = { engine, sunSky, … }`), which wipes anything merged in
   // before it. `__tf` survives for the whole session.
-  (window as unknown as { __tf?: Record<string, unknown> }).__tf = { me, netDebug, net };
+  (window as unknown as { __tf?: Record<string, unknown> }).__tf = { me, netDebug, net, xhair: xhairDbg };
   let wasAlive = true;
   let netAccum = 0;
 
@@ -536,6 +540,56 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   window.addEventListener('keydown', onKey);
 
   // ---------------------------------------------------------------- HUD
+
+  /* P314 — the reticle ring now tracks the cone it claims to draw.
+   *
+   * Two things were wrong with `--gap = max(2, spread * 900)`:
+   *   1. 900 px/rad is blind to the frame box. P311 locked 16:9 but the window
+   *      height (and therefore the projected size of a radian) still varies,
+   *      so the circle meant a different angle on every screen.
+   *   2. The 2 px floor swallowed every non-firing state: a carbine's 4 MOA
+   *      standing cone is ~0.65 px at 720p, so idle / walking / ADS all snapped
+   *      to the SAME 4 px dot — the ring looked frozen and hid behind the 7 px
+   *      ticks. Only the spray bloom ever opened it.
+   *
+   * The cone is sub-pixel at these FOVs, so the drawn radius keeps the P136
+   * invariant (visible circle ⊇ real cone) and adds ONE global legibility
+   * scale: `RETICLE_REF_RAD` (the carbine's standing cone) draws at
+   * RETICLE_MIN_PX, and every gun/bloom reads against that same reference —
+   * bigger cone ⇒ bigger circle, across weapons, not per-weapon normalised.
+   * Two guards keep it sane:
+   *   - `max(honestPx, …)`: the circle is never drawn smaller than the true
+   *     cone (shotgun 0.014 rad ≈ 9.5 px standing is drawn honestly), so no
+   *     round can leave it — the P136 contract survives;
+   *   - the scale is COMPRESSED (p = 0.55): a full spray bloom (×7.7 spread)
+   *     lands at ×3 radius instead of a dinner plate over the whole screen.
+   * NB the ratio is computed from the same spreadRadius() the authority launches
+   * with (breath, movement, bloom and traced range included), so the ring is a
+   * monotone function of the real cone. */
+  const RETICLE_MIN_PX = 7;
+  const RETICLE_FLOOR_PX = 2;
+  const RETICLE_COMPRESS = 0.55;
+  let reticlePxPerRad = 680;
+  let reticleScaleTimer = 0;
+
+  /** standing-aimed cone of the reference gun, radians (scale anchor) */
+  const RETICLE_REF_RAD = spreadRadius('carbine', {
+    speed: 0,
+    burst: 0,
+    breath: 1,
+    aiming: false,
+    distance: 0,
+  });
+
+  /** px per radian at the screen centre, from the camera's own vertical FOV. */
+  const measureReticleScale = (): void => {
+    const h = renderer.domElement.getBoundingClientRect().height || 720;
+    const halfFov = (camera.fov * Math.PI) / 360;
+    reticlePxPerRad = h / 2 / Math.max(1e-3, Math.tan(halfFov));
+  };
+
+  measureReticleScale();
+
   const hudTick = (dt: number): void => {
     if (toastTimer > 0) {
       toastTimer -= dt;
@@ -558,13 +612,38 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     }
     hpFill.style.width = `${Math.max(0, Math.min(100, me.hp))}%`;
     deadEl.style.display = meAlive ? 'none' : 'block';
+    // P314: same inputs the AUTHORITY uses — including the traced range, which
+    // the old call omitted (the server multiplies the cone by up to 1.5× at
+    // long range, so the drawn circle was smaller than the real cone and
+    // rounds could land outside it).
     const spread = spreadRadius(weaponType, {
       aiming: controls.aiming,
       speed: Math.hypot(me.vx, me.vz),
       burst: me.burst,
       breath: breathFactor(me.id),
+      distance: crosshairDist,
     });
-    crosshairEl.style.setProperty('--gap', `${Math.max(2, spread * 900)}px`);
+    // re-measure the projection a few times a second (resize / frame-box change)
+    reticleScaleTimer -= dt;
+    if (reticleScaleTimer <= 0) {
+      reticleScaleTimer = 0.25;
+      measureReticleScale();
+    }
+    const restPx = RETICLE_REF_RAD * reticlePxPerRad;
+    const honestPx = spread * reticlePxPerRad;
+    const legiblePx = RETICLE_MIN_PX * Math.pow(
+      spread / RETICLE_REF_RAD,
+      RETICLE_COMPRESS,
+    );
+    const radiusPx = Math.max(RETICLE_FLOOR_PX, honestPx, legiblePx);
+    crosshairEl.style.setProperty('--gap', `${radiusPx.toFixed(2)}px`);
+    if (xhairDbg) {
+      xhairDbg.gap = radiusPx;
+      xhairDbg.spread = spread;
+      xhairDbg.pxPerRad = reticlePxPerRad;
+      xhairDbg.gain = radiusPx / Math.max(1e-6, honestPx);
+      xhairDbg.dist = crosshairDist;
+    }
     if (statsEl) statsEl.textContent = `${Math.round(engine.stats.fps)} fps`;
   };
 
@@ -788,6 +867,8 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     const myRenderY = me.y;
     const crosshair = viewPoint(me.x, myRenderY, me.z, yaw, controls.pitch,
       aimHeld ? 3.3 : CAMERA_DISTANCE, refreshTargets());
+    // P314: the reticle and the authority must consume the SAME range term
+    crosshairDist = crosshair.dist;
     aimPoint(crosshair, torchAimArr);
     torchAim.set(torchAimArr[0], torchAimArr[1], torchAimArr[2]);
     // Death pose rides the same path as terrafront (main.ts setDead): without

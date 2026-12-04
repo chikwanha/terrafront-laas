@@ -102,7 +102,11 @@
        * ring is its boundary. main.ts sets --gap every frame from the SAME
        * spreadRadius() the authority uses to launch the round, so ADS tightens
        * it, movement/quick-fire/distance/breathing widen it, and no round can
-       * land outside the visible circle. */
+       * land outside the visible circle.
+       * P314: --gap is now px-per-radian × cone × a per-weapon legibility gain
+       * (see TerrafrontGame), so the ring actually reads at every stance
+       * instead of pinning to a 2 px floor. Border alpha 0.26 → 0.35: at the
+       * new floor radius the ring was being swallowed by the tick roots. */
       #crosshair { position: absolute; left: 50%; top: 50%; width: 0; height: 0; --gap: 11px; }
       #crosshair i { position: absolute; display: block; background: rgba(255, 255, 255, 0.88); box-shadow: 0 0 2px rgba(0, 0, 0, 0.85); }
       #crosshair i:nth-child(1) { width: 1.5px; height: 7px; left: -0.75px; top: calc(-1 * var(--gap) - 7px); }
@@ -112,7 +116,7 @@
       #crosshair::before {
         content: ""; position: absolute; left: calc(-1 * var(--gap)); top: calc(-1 * var(--gap));
         width: calc(var(--gap) * 2); height: calc(var(--gap) * 2);
-        border: 1px solid rgba(255, 255, 255, 0.26); border-radius: 50%;
+        border: 1px solid rgba(255, 255, 255, 0.38); border-radius: 50%;
       }
       #crosshair::after {
         content: ""; position: absolute; left: -1px; top: -1px; width: 2px; height: 2px;
