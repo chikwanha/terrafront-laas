@@ -40,8 +40,6 @@ import {
   SWITCH_IN_SECONDS,
   SWITCH_SECONDS,
   breathFactor,
-  breathSway,
-  breathSwayScale,
   spreadOffset,
   spreadRadius,
   weaponOf,
@@ -554,10 +552,6 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       breath: breathFactor(me.id),
     });
     ringAtFirePx = lift * reticlePxPerRad;
-    // P320: breathing sways the muzzle — the ring below drifts with it, and the
-    // rounds are laid out around the SAME drifting centre.
-    const sway = breathSway(me.id, Date.now() / 1000,
-      breathSwayScale(Math.hypot(me.vx, me.vz), controls.aiming));
     for (let p = 0; p < pellets; p++) {
       const [sx, sy, sz] = spreadOffset(weaponType, seed + p * PELLET_SEED_STEP, {
         aiming: controls.aiming,
@@ -569,7 +563,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
         // P319: same round-of-magazine key as the authority, so the "之" path
         // matches on both ends (the server counts w.mag − ammo, i.e. 0-based).
         shot: n - 1,
-      }, [baseX, baseY, baseZ], lift, sway);
+      }, [baseX, baseY, baseZ], lift);
       solveLaunchDir(
         muzzleWorld.x, muzzleWorld.y, muzzleWorld.z,
         aimWorld[0] + sx * aimDist,
@@ -779,12 +773,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     // the circle's bottom edge. Idle/walk rings stay sub-pixel and are faded,
     // so the anchor is only ever seen on a grown circle.
     crosshairEl.style.setProperty('--base', '0px');
-    // P320: breathing = slow figure-of-eight drift of the muzzle. The ring moves
-    // with it (screen y is inverted), the ticks stay on the aim point.
-    const sway = breathSway(me.id, Date.now() / 1000,
-      breathSwayScale(Math.hypot(me.vx, me.vz), controls.aiming));
-    crosshairEl.style.setProperty('--bdx', `${(sway[0] * reticlePxPerRad).toFixed(2)}px`);
-    crosshairEl.style.setProperty('--bdy', `${(-sway[1] * reticlePxPerRad).toFixed(2)}px`);
+    // P321 (owner: "呼吸还是想用准星圈放大缩小模拟") — breathing is on the RADIUS
+    // channel again: `spread` above already carries `breathFactor` from
+    // aimRadius(), so the circle itself inhales/exhales (±22 %, 4 s) while the
+    // ticks stay welded to the aim point. No positional drift.
     crosshairEl.style.setProperty(
       '--ring-a',
       radiusPx >= RETICLE_MIN_RING_PX ? '0.38' : '0',

@@ -44,7 +44,7 @@ import {
   stepRound,
   viewPoint,
 } from '../shared/combat.js';
-import { WEAPONS, WEAPON_ORDER, weaponOf, spreadOffset, spreadRadius, breathFactor, breathSway, breathSwayScale, PELLET_SEED_STEP, SWITCH_SECONDS, setBloomPerRecoil } from '../shared/weapons.js';
+import { WEAPONS, WEAPON_ORDER, weaponOf, spreadOffset, spreadRadius, breathFactor, PELLET_SEED_STEP, SWITCH_SECONDS, setBloomPerRecoil } from '../shared/weapons.js';
 import { advanceHours, sanitizeTimePatch, timeMessage, timeStateFromSaved } from '../shared/time.js';
 import {
   ENEMY_ATTACK_COOLDOWN,
@@ -503,11 +503,6 @@ function fire(player) {
   // lifted one radius up — same value the client draws with. All rounds then
   // land between the aim point and the top of the circle.
   const lift = spreadRadius(w, scope);
-  // P320: breathing is a positional sway of the muzzle (figure-of-eight, 4 s),
-  // not a cone scale. Same function/clock on the client, so the reticle drifts
-  // with the rounds instead of pulsing.
-  const sway = breathSway(player.id, Date.now() / 1000,
-    breathSwayScale(Math.hypot(player.vx, player.vz), player.aiming));
   // P150m: every pellet's launched direction goes on the wire so remote
   // clients can fan the tracer volley out exactly where the authority flies.
   const pelletDirs = [];
@@ -519,7 +514,7 @@ function fire(player) {
     // centre (from the shot seed) under its own fixed barrel cone.
     scope.pellet = p;
     const [sx, sy, sz] = spreadOffset(player.weapon,
-      player.lastFire * 1000 + p * PELLET_SEED_STEP + roundId, scope, [dx, dy, dz], lift, sway);
+      player.lastFire * 1000 + p * PELLET_SEED_STEP + roundId, scope, [dx, dy, dz], lift);
     // angular jitter × range = lateral offset in the target plane (metres)
     solveLaunchDir(
       muzzleOut[0], muzzleOut[1], muzzleOut[2],

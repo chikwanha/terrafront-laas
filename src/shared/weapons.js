@@ -240,57 +240,19 @@ export function weaponOf(type) {
 }
 
 /**
- * Breathing sway as a multiplier around 1 (±22 %, 4 s cycle). Both authority
- * and client call this with wall-clock seconds, so the phase stays aligned
- * across processes that share a clock; a small reticle margin covers drift.
- * P213c (2026-11-30, route A): the old ±8 % was ~7x lighter than reality —
- * respiratory sway on a shouldered gun is a multi-MOA vertical wander, so the
- * equivalent cone modulation lands around ±22 % (respiratory period 3.75-5 s
- * keeps the 4 s cycle honest). The structural fix — a directional sway with a
- * usable post-exhale pause window — is the planned breath/fatigue rework.
- *
- * P320: this is now LEGACY. Breathing is not a radius multiplier at all — it
- * moves the muzzle (`breathSway` below), so the cone no longer pulses with it.
- * Kept exported because probes/older callers still read it.
+ * Breathing as a cone-size cycle: ±22 % around 1, 4 s period. The owner
+ * (P321) asked for exactly this visual — "准星圈放大缩小模拟" — so breathing is
+ * back on the RADIUS channel; the positional figure-of-eight (P320) is retired.
+ * Amplitude lives in `BREATH_GAIN` so it can be tuned without touching the
+ * shape of the curve.
  */
+export const BREATH_GAIN = 0.22;
 export function breathFactor(seed = 0, time = Date.now() / 1000) {
-  return 1 + 0.22 * Math.sin(time * (Math.PI * 2 / 4) + (seed % 16) * 0.7);
+  return 1 + BREATH_GAIN * Math.sin(time * (Math.PI * 2 / 4) + (seed % 16) * 0.7);
 }
 
 /** One MOA in radians (1/60 degree). */
 export const MOA = 0.0002908882;
-
-/**
- * P320 (owner: "呼吸的影响不明显，有按现实站姿模拟吗") — breathing is a
- * POSITIONAL sway of the muzzle, not a ±22 % resize of the cone.
- *
- * A standing shooter's sight picture walks a slow figure-of-eight: the chest
- * rises/falls (vertical, one cycle per breath) while the ribcage widens
- * (horizontal, twice per cycle) — hence `sin(θ)` across and `sin(2θ)` up. Real
- * wobble for an unsupported standing shooter is roughly 4-6 MOA peak, with a
- * quiet window right after the exhale; 5 MOA is the "average shooter" figure.
- *
- * At 56° FOV that is ~1 px at 720p (1 MOA = 0.2 px), so this is deliberately on
- * the honest end: it reads as a slow drift you can time, not a shaking screen.
- *
- * Returns `[dx, dy]` in RADIANS along the shot's right / up axes.
- */
-export const BREATH_SWAY_MOA = 5;
-export function breathSway(seed = 0, time = Date.now() / 1000, scale = 1) {
-  const A = BREATH_SWAY_MOA * MOA * scale;
-  const period = 4;
-  const th = (time * Math.PI * 2) / period + (seed % 16) * 0.37;
-  // Respiratory envelope: loudest mid-breath, quietest at the post-exhale pause.
-  const env = 0.35 + 0.65 * (0.5 + 0.5 * Math.cos(th));
-  return [A * env * Math.sin(th), A * 0.55 * env * Math.sin(2 * th)];
-}
-
-/** Stance multiplier for `breathSway`: walking costs steadiness, shouldering
- *  helps. Shared so the authority and the reticle sway together. */
-export function breathSwayScale(speed = 0, aiming = false) {
-  const move = Math.min(Math.max(speed / PLAYER_SPEED, 0), 2.5);
-  return (1 + move * 0.8) * (aiming ? 0.6 : 1);
-}
 
 /**
  * Angular radius of the AIM-ERROR circle (P162), in radians — where the
@@ -362,7 +324,7 @@ export function aimRadius(type, ctx = {}) {
   // the cone.
   const base = w.aimError ?? w.spread;
   return base * position * (ads ? w.adsSpread : 1)
-    * burst;
+    * burst * (ctx.breath ?? 1);
 }
 
 /** Fixed barrel-cone radius of a multi-pellet shell (P162), in radians —
@@ -508,15 +470,13 @@ export function serpentineOffset(R, shot) {
  *  With `forward` the offset lies in the plane perpendicular to the barrel;
  *  its length is always <= spreadRadius, which is what makes the reticle
  *  honest. The 3-argument form is kept for legacy callers/tests. */
-export function spreadOffset(type, seed, ctx = {}, forward = null, lift = 0, bias = null) {
-  const [h0, v0] = spreadAngles(type, seed, ctx);
+export function spreadOffset(type, seed, ctx = {}, forward = null, lift = 0) {
+  const [h, v0] = spreadAngles(type, seed, ctx);
   // P317: the reticle's bottom vertex is pinned to the aim point and the circle
   // grows upward, so the PATTERN is lifted by one radius (`lift`, radians)
   // along the same up axis: group centre = +R, group radius <= R, lowest round
   // exactly on the aim point. See spreadLift() for the caller-side value.
-  // P320: `bias` adds the breathing sway (radians, [right, up]) on top.
-  const h = h0 + (bias ? bias[0] : 0);
-  const v = v0 + lift + (bias ? bias[1] : 0);
+  const v = v0 + lift;
   if (!forward) return [h, v, 0];
   const b = spreadBasis(forward[0], forward[1], forward[2]);
   return [

@@ -25,8 +25,12 @@ import { terrainHeight } from './terrain.js';
 import { obstacleHit, pointObstacle, rayObstacles } from './obstacles.js';
 
 /** Furthest the crosshair trace looks, metres. Not a range limit: the round's
- *  own flight time is. Sky shots are the only ones that walk this far. */
-export const SHOT_RANGE = 420;
+ *  own flight time is. Sky shots are the only ones that walk this far.
+ *  P321 (owner: "准星能瞄1000米") — raised 420 → 1000 so the sight ray (and the
+ *  solver's target plane) reaches a kilometre. Drag stays the same model: past
+ *  ~500 m it is optimistic on retained speed, which only makes drop slightly
+ *  shallower than a real round would (see DRAG_K). */
+export const SHOT_RANGE = 1000;
 /** Ray origin height above the feet. Slightly under the eye, so the muzzle
  *  line and the sight line agree at the ranges that matter. */
 export const SHOT_ORIGIN = 1.58;
@@ -70,7 +74,8 @@ export const MUZZLE_SPEED = 780;
  *   100 m → 831 m/s (published 844), 300 m → 676 (published 658).
  * Within ~3% across the supersonic band. The transonic drag peak is NOT
  * modelled by a pure v² law, so past ~500 m the model is optimistic on speed
- * — acceptable here, where SHOT_RANGE is 420 m. This is the "简易" part.
+ * — acceptable here, where SHOT_RANGE is 1000 m and only the sight solve cares.
+ * This is the "简易" part.
  */
 export const DRAG_K = 0.00104;
 /** Seconds a round stays in the air. With quadratic drag a level shot covers
@@ -383,7 +388,12 @@ export function castSegment(ox, oy, oz, px, py, pz, targets, out = shotOut, targ
  * already be filtered out. Returns `shotOut`, whose `target` is 0 on a miss.
  */
 export function castShot(ox, oy, oz, dx, dy, dz, targets, out = shotOut, maxT = SHOT_RANGE, minT = 0) {
-  const hit = castSegment(ox, oy, oz, ox + dx * maxT, oy + dy * maxT, oz + dz * maxT, targets, out, 0, 0.9, minT);
+  // P321: with a 1 km sight ray the old 0.9 m march would cost ~1100 terrain
+  // samples every frame. Widen the step with reach so the cost stays flat
+  // (~400 bilinear lookups ≈ 20 µs) while staying fine enough not to tunnel
+  // through a ridge crest; the bisection still refines the crossing.
+  const step = Math.min(2.5, Math.max(0.9, maxT / 400));
+  const hit = castSegment(ox, oy, oz, ox + dx * maxT, oy + dy * maxT, oz + dz * maxT, targets, out, 0, step, minT);
   if (hit >= 0) return out;
   out.dist = maxT;
   out.target = 0;
