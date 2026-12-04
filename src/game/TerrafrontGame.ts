@@ -139,7 +139,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   /** P314: traced crosshair range, mirrored for the reticle (see hudTick). */
   let crosshairDist = 0;
   /** P314: live reticle numbers, exposed on `__tf.xhair` for probes. */
-  const xhairDbg = { gap: 0, spread: 0, pxPerRad: 0, tick: 0, dist: 0 };
+  const xhairDbg = { gap: 0, spread: 0, pxPerRad: 0, tick: 0, burst: 0, dist: 0 };
   const toast = (text: string): void => {
     toastEl.textContent = text;
     toastEl.style.opacity = '1';
@@ -654,6 +654,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       xhairDbg.spread = spread;
       xhairDbg.pxPerRad = reticlePxPerRad;
       xhairDbg.tick = tickPx;
+      xhairDbg.burst = me.burst;
       xhairDbg.dist = crosshairDist;
     }
     if (statsEl) statsEl.textContent = `${Math.round(engine.stats.fps)} fps`;
@@ -662,6 +663,16 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   // ---------------------------------------------------------------- update
   const update = (dt: number): void => {
     controls.update(dt);
+
+    // P314d (owner: "连射后不会恢复散布精度？") — the quick-fire counter only
+    // ever went UP on this side: every local shot added to `me.burst` and
+    // nothing ever took it away, so after one magazine the cone (and the
+    // reticle) stayed pinned at the 8-shot ceiling for the rest of the life.
+    // The authority has always decayed it at 1/recovery per second, which is
+    // why the server's rounds kept landing tighter than the circle asked for.
+    // Mirror that clock here, on the same weapon, so the drawn circle and the
+    // authoritative cone converge again as the gun settles.
+    me.burst = Math.max(0, me.burst - dt / Math.max(1e-3, weaponOf(weaponType).recovery));
 
     if (switchLeft > 0) {
       switchLeft = Math.max(0, switchLeft - dt);
