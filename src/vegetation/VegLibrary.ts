@@ -54,6 +54,12 @@ export interface PoolPart {
    * per-pool params, e.g. rock tone/moss, so sharing would change the look).
    */
   key?: string;
+  /**
+   * P313b: per-geometry vertex constants the recipe reads as attributes
+   * (`rmoss`/`rtone`, `wdim`, `petc`). Values are per-vertex copies, so a
+   * constant stays constant across the whole part.
+   */
+  consts?: Record<string, number[]>;
 }
 
 export interface VegPool {
@@ -105,6 +111,26 @@ const FLOWER_COLOR: Record<FlowerKind, { r: number; g: number; b: number }> = {
   bell: { r: 0.28, g: 0.14, b: 0.5 },
   daisy: { r: 0.85, g: 0.72, b: 0.12 },
 };
+
+/** mid-gray lit-rock tone (the default every rock pool used before P313b) */
+const ROCK_TONE = { r: 0.285, g: 0.255, b: 0.215 };
+
+/**
+ * Per-geometry shading constants (P313b) — the rock/deadwood/flower recipes
+ * read these as vertex attributes instead of constructor args, which lets one
+ * material serve every pool that used to need its own.
+ */
+const rockConsts = (
+  moss: number,
+  tone: { r: number; g: number; b: number } = ROCK_TONE,
+): Record<string, number[]> => ({
+  rmoss: [moss],
+  rtone: [tone.r, tone.g, tone.b],
+});
+
+const dimConsts = (dim: { r: number; g: number; b: number }): Record<string, number[]> => ({
+  wdim: [dim.r, dim.g, dim.b],
+});
 
 function bounds(geos: BufferGeometry[]): { height: number; radius: number } {
   let height = 0.5;
@@ -281,6 +307,7 @@ export async function buildVegLibrary(
           tris: shrub.bark.index ? shrub.bark.index.count / 3 : 0,
           make: () => barkTexturedMaterial(barkOf(2)),
           castShadow: true,
+          key: `under:${sp.id}:bark`,
         },
       ];
       if (shrub.foliage && atlas) {
@@ -289,6 +316,7 @@ export async function buildVegLibrary(
           tris: shrub.foliage.index ? shrub.foliage.index.count / 3 : 0,
           make: () => foliageCardMaterial(atlas, { color: sp.foliageColor }),
           castShadow: true,
+          key: `under:${sp.id}:card`,
         });
       }
       const b = bounds(parts.map((p) => p.geo));
@@ -324,6 +352,7 @@ export async function buildVegLibrary(
               make: () =>
                 foliageCardMaterial(fernAtlas, { color: FERN_CAPTURE.foliageColor }),
               castShadow: false,
+              key: 'fern',
             },
           ]
         : null,
@@ -354,8 +383,16 @@ export async function buildVegLibrary(
           {
             geo,
             tris,
-            make: () => flowerMaterial(FLOWER_COLOR[kind]),
+            make: () => flowerMaterial(),
             castShadow: false,
+            key: 'flower',
+            consts: {
+              petc: [
+                FLOWER_COLOR[kind].r,
+                FLOWER_COLOR[kind].g,
+                FLOWER_COLOR[kind].b,
+              ],
+            },
           },
         ],
         r2: null,
@@ -386,7 +423,9 @@ export async function buildVegLibrary(
         {
           geo: log.geometry,
           tris: log.tris,
-          make: () => deadwoodMaterial(deadTex, logDim),
+          make: () => deadwoodMaterial(deadTex),
+          consts: dimConsts(logDim),
+          key: 'deadwood',
           castShadow: true,
         },
       ],
@@ -409,7 +448,9 @@ export async function buildVegLibrary(
         {
           geo: stump.geometry,
           tris: stump.tris,
-          make: () => deadwoodMaterial(deadTex, logDim),
+          make: () => deadwoodMaterial(deadTex),
+          consts: dimConsts(logDim),
+          key: 'deadwood',
           castShadow: true,
         },
       ],
@@ -444,7 +485,9 @@ export async function buildVegLibrary(
           {
             geo: hi.geometry,
             tris: hi.stats.tris,
-            make: () => rockMaterial({ moss: vMoss, tone }),
+            make: () => rockMaterial(),
+            consts: rockConsts(vMoss, tone),
+            key: 'rock',
             castShadow: true,
           },
         ],
@@ -452,7 +495,9 @@ export async function buildVegLibrary(
           {
             geo: lo.geometry,
             tris: lo.stats.tris,
-            make: () => rockMaterial({ moss: vMoss, tone }),
+            make: () => rockMaterial(),
+            consts: rockConsts(vMoss, tone),
+            key: 'rock',
             castShadow: true,
           },
         ],
@@ -503,7 +548,9 @@ export async function buildVegLibrary(
           {
             geo: hi.geometry,
             tris: hi.stats.tris,
-            make: () => rockMaterial({ moss, tone }),
+            make: () => rockMaterial(),
+            consts: rockConsts(moss, tone),
+            key: 'rock',
             castShadow: sc.cls !== VegClass.StoneS,
           },
         ],
@@ -512,7 +559,9 @@ export async function buildVegLibrary(
               {
                 geo: lo.geometry,
                 tris: lo.stats.tris,
-                make: () => rockMaterial({ moss, tone }),
+                make: () => rockMaterial(),
+            consts: rockConsts(moss, tone),
+            key: 'rock',
                 castShadow: sc.cls === VegClass.StoneL,
               },
             ]
@@ -541,7 +590,9 @@ export async function buildVegLibrary(
         {
           geo,
           tris,
-          make: () => deadwoodMaterial(deadTex, branchDim),
+          make: () => deadwoodMaterial(deadTex),
+          consts: dimConsts(branchDim),
+          key: 'deadwood',
           castShadow: false,
         },
       ],
@@ -551,7 +602,9 @@ export async function buildVegLibrary(
         {
           geo: geo.clone(),
           tris,
-          make: () => deadwoodMaterial(deadTex, branchDim),
+          make: () => deadwoodMaterial(deadTex),
+          consts: dimConsts(branchDim),
+          key: 'deadwood',
           castShadow: false,
         },
       ],

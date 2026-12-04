@@ -525,13 +525,24 @@ export class Forests {
      * was the only reason every vegetation draw needed its own material — and
      * therefore the reason 250 materials had to be re-bound per frame.
      */
-    const geoWithBase = (src: BufferGeometry, base: number): BufferGeometry => {
+    const geoWithBase = (
+      src: BufferGeometry,
+      base: number,
+      consts?: Record<string, number[]>,
+    ): BufferGeometry => {
       const g = geoView(src);
       const n = src.attributes.position?.count ?? 0;
       g.setAttribute(
         'gbase',
         new BufferAttribute(new Float32Array(n).fill(base), 1),
       );
+      // per-part shading constants (P313b): same trick as gbase — a vertex
+      // attribute is per-draw, a material uniform is not
+      for (const [name, v] of Object.entries(consts ?? {})) {
+        const arr = new Float32Array(n * v.length);
+        for (let i = 0; i < n; i++) arr.set(v, i * v.length);
+        g.setAttribute(name, new BufferAttribute(arr, v.length));
+      }
       return g;
     };
 
@@ -699,7 +710,12 @@ export class Forests {
             }
             if (matKey !== null) this.matCache.set(matKey, mat);
           }
-          addDraw(geoWithBase(part.geo, offsets[g] ?? 0), mat, g, part.tris);
+          addDraw(
+            geoWithBase(part.geo, offsets[g] ?? 0, part.consts),
+            mat,
+            g,
+            part.tris,
+          );
           // per-cascade caster siblings. Tree R2 skips its card/bark parts —
           // the crown proxy below carries the whole far shadow (a cascade
           // texel ≥0.5 m out there; 1.8k-tri cards bought nothing but raster)
@@ -732,7 +748,13 @@ export class Forests {
                 });
                 if (casterKey !== null) this.matCache.set(casterKey, cmat);
               }
-              addDraw(geoWithBase(part.geo, offsets[cg] ?? 0), cmat, cg, 0, 2 + c);
+              addDraw(
+                geoWithBase(part.geo, offsets[cg] ?? 0, part.consts),
+                cmat,
+                cg,
+                0,
+                2 + c,
+              );
             }
           }
         }

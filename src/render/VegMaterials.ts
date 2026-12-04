@@ -148,14 +148,16 @@ export function rockMaterial(opts?: {
   // band tint: alternating warm/cool sediment layers + grain
   const bandTint = valueNoise3(vec3(float(0), strataT.mul(7.3), float(0)).add(wp.mul(0.02)));
   const grain = fbm3(wp.mul(2.1), 3).mul(0.5).add(0.5);
-  // mid-gray default: the old near-black tone (0.21/0.165/0.12 peak) was
-  // darker than ANY ground splat — boulders read as alien dark blobs on
-  // pale dry soil (user feedback). Moss + canopy shade still darken
-  // forest rocks; lit field rock is mid-gray in every reference.
-  const tone = opts?.tone ?? { r: 0.285, g: 0.255, b: 0.215 };
+  // P313b: tone and moss arrive as per-geometry vertex constants (`rtone`,
+  // `rmoss`) instead of constructor args, so ONE rock material serves every
+  // boulder/slab/talus/cobble pool — same picture, a fraction of the per-frame
+  // NodeMaterial uniform refresh.
+  const toneC = opts?.tone
+    ? vec3(opts.tone.r, opts.tone.g, opts.tone.b)
+    : (attribute('rtone', 'vec3') as unknown as NV3);
   let albedo = mix(
-    vec3(tone.r * 0.42, tone.g * 0.44, tone.b * 0.55),
-    vec3(tone.r, tone.g, tone.b),
+    toneC.mul(vec3(0.42, 0.44, 0.55)),
+    toneC,
     bandTint.mul(0.55).add(grain.mul(0.45)).clamp(0, 1),
   ) as unknown as NV3;
   // pale lichen patches on exposed faces
@@ -171,16 +173,17 @@ export function rockMaterial(opts?: {
     .mul(smoothstep(0.45, 0.8, steep))
     .mul(0.55);
   albedo = mix(albedo, albedo.mul(vec3(0.5, 0.46, 0.4)), streak) as unknown as NV3;
-  const mossAmt = opts?.moss ?? 0.25;
-  if (mossAmt > 0) {
-    const mossN = smoothstep(0.45, 0.75, fbm3(wp.mul(1.7), 3).mul(0.5).add(0.5));
-    const moss = smoothstep(0.45, 0.85, upness)
-      .mul(mossN).mul(d.w).mul(mossAmt * 2).clamp(0, 1);
-    albedo = mix(albedo, vec3(0.045, 0.085, 0.03), moss) as unknown as NV3;
-    mat.roughnessNode = mix(float(0.93), float(1), moss).sub(lich.mul(0.06));
-  } else {
-    mat.roughnessNode = float(0.93).sub(lich.mul(0.06));
-  }
+  // P313b: `rmoss`/`rtone` are per-geometry vertex constants when the pool
+  // system builds them (one shared rock material); debug callers that pass
+  // explicit args still get literal nodes.
+  const mossAmt = opts?.moss !== undefined
+    ? float(opts.moss)
+    : (attribute('rmoss', 'float') as unknown as NF);
+  const mossN = smoothstep(0.45, 0.75, fbm3(wp.mul(1.7), 3).mul(0.5).add(0.5));
+  const moss = smoothstep(0.45, 0.85, upness)
+    .mul(mossN).mul(d.w).mul(mossAmt.mul(2)).clamp(0, 1);
+  albedo = mix(albedo, vec3(0.045, 0.085, 0.03), moss) as unknown as NV3;
+  mat.roughnessNode = mix(float(0.93), float(1), moss).sub(lich.mul(0.06));
   mat.colorNode = albedo.mul(d.w.mul(0.35).add(0.65));
   mat.aoNode = d.w;
   mat.metalness = 0;
@@ -206,8 +209,13 @@ export function deadwoodMaterial(
   const d = vdata();
   const a = texture(tex.texA, uv() as never) as unknown as NV4;
   const b = texture(tex.texB, uv() as never) as unknown as NV4;
+  // P313b: the dry-wood darkening is a per-geometry `wdim` constant (1,1,1 =
+  // none), so logs / stumps / branches share one material.
   let albedo = a.rgb.mul(a.rgb) as unknown as NV3;
-  if (dim) albedo = albedo.mul(vec3(dim.r, dim.g, dim.b)) as unknown as NV3;
+  const dimC = dim
+    ? vec3(dim.r, dim.g, dim.b)
+    : (attribute('wdim', 'vec3') as unknown as NV3);
+  albedo = albedo.mul(dimC) as unknown as NV3;
   const mossN = smoothstep(0.24, 0.58, fbm3(positionWorld.mul(2.6), 3).mul(0.5).add(0.5));
   const moss = smoothstep(0.05, 0.65, normalWorld.y).mul(d.z).mul(mossN).clamp(0, 1);
   albedo = mix(albedo, vec3(0.05, 0.1, 0.032), moss) as unknown as NV3;
@@ -229,7 +237,7 @@ export function deadwoodMaterial(
 /**
  * Flower shading by vdata.x part id: 0 stem/leaf, 0.5 flower center, 1 petal.
  */
-export function flowerMaterial(petal: {
+export function flowerMaterial(petal?: {
   r: number;
   g: number;
   b: number;
@@ -238,7 +246,11 @@ export function flowerMaterial(petal: {
   const d = vdata();
   const stem = vec3(0.045, 0.1, 0.03);
   const center = vec3(0.5, 0.32, 0.045);
-  const petalC = vec3(petal.r, petal.g, petal.b);
+  // P313b: petal colour is a per-geometry `petc` constant — one material for
+  // umbel / bell / daisy instead of one per kind.
+  const petalC = petal
+    ? vec3(petal.r, petal.g, petal.b)
+    : (attribute('petc', 'vec3') as unknown as NV3);
   const centerK = smoothstep(0.12, 0.02, d.x.sub(0.5).abs());
   const petalK = smoothstep(0.85, 0.95, d.x);
   let albedo = mix(stem, center, centerK) as unknown as NV3;
