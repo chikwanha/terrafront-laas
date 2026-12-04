@@ -38,9 +38,7 @@ import {
   PELLET_SEED_STEP,
   SWITCH_IN_SECONDS,
   SWITCH_SECONDS,
-  aimRadius,
   breathFactor,
-  pelletConeRadius,
   spreadOffset,
   spreadRadius,
   weaponOf,
@@ -139,7 +137,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   /** P314: traced crosshair range, mirrored for the reticle (see hudTick). */
   let crosshairDist = 0;
   /** P314: live reticle numbers, exposed on `__tf.xhair` for probes. */
-  const xhairDbg = { gap: 0, spread: 0, pxPerRad: 0, tick: 0, burst: 0, dist: 0 };
+  const xhairDbg = { gap: 0, spread: 0, pxPerRad: 0, tick: 0, ring: false, burst: 0, dist: 0 };
   const toast = (text: string): void => {
     toastEl.textContent = text;
     toastEl.style.opacity = '1';
@@ -456,6 +454,15 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   net.onImpact = (msg) => {
     if (!Array.isArray(msg.o)) return;
     shotEnd.set(msg.o[0], msg.o[1], msg.o[2]);
+    // P314f: debug mirror of the AUTHORITY's impact points, so a probe can
+    // check that the holes really fill the drawn circle (ground hits leave no
+    // decal, so the decals alone can't answer it).
+    shotLog.push({
+      x: shotEnd.x, y: shotEnd.y, z: shotEnd.z,
+      r: xhairDbg.gap, // ring radius that was on screen at that instant
+      t: performance.now(),
+    });
+    if (shotLog.length > 96) shotLog.shift();
     tracers.impact(shotEnd, msg.v !== 0, msg.b);
     if ((msg.s === 2 || msg.s === 3) && Array.isArray(msg.n)) {
       bulletHoles.add(shotEnd.x, shotEnd.y, shotEnd.z, msg.n[0], msg.n[1], msg.n[2]);
@@ -521,10 +528,14 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
    *  correction was pulling BACKWARDS while the player walked forward, which is
    *  the "rubber-band drag" the user feels. */
   const netDebug = { dist: 0, dragMps: 0, dragAlong: 0, snaps: 0 };
+  /** P314f: authority impact points (ring-fill probe); capped, debug only. */
+  const shotLog: { x: number; y: number; z: number; r: number; t: number }[] = [];
   // Its own global, not `__laasDbg`: the LAAS scene REPLACES that object during
   // build (`__laasDbg = { engine, sunSky, … }`), which wipes anything merged in
   // before it. `__tf` survives for the whole session.
-  (window as unknown as { __tf?: Record<string, unknown> }).__tf = { me, netDebug, net, xhair: xhairDbg };
+  (window as unknown as { __tf?: Record<string, unknown> }).__tf = {
+    me, netDebug, net, xhair: xhairDbg, holes: bulletHoles, camera, shotLog,
+  };
   let wasAlive = true;
   let netAccum = 0;
 
@@ -559,7 +570,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
    * the real cone; the only remaining liberty is one GLOBAL, uniform
    * magnification so the 4 MOA standing cone isn't sub-pixel:
    *
-   *     radiusPx = max(FLOOR, RETICLE_DRAW_GAIN * aimRadius * pxPerRad + conePx)
+   *     radiusPx = max(FLOOR, gain * aimRadius * pxPerRad + conePx)   (retired)
    *
    * Every term of `spread` still behaves exactly as the authority models it —
    * per-weapon mechanical precision × movement × bloom (recoil) × breathing ×
@@ -582,11 +593,31 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
    *      first shot reads as a compact plus that opens up under bloom.
    *
    * The `max(realPx)` guard is folded into the gain (> 1), so the P136
-   * invariant (drawn circle ⊇ real cone) still holds. */
-  const RETICLE_FLOOR_PX = 2;
-  /** legibility magnification of the AIM ERROR only (cone stays 1:1).
-   *  The ONLY non-physical constant in the reticle: 1 = exact projection. */
-  const RETICLE_DRAW_GAIN = 4;
+   * invariant (drawn circle ⊇ real cone) still holds.
+   *
+   * P314f (owner: "子弹散布目前没有按照散布圈分布") — the gain and the floor were
+   * both lies, and the owner saw through them: at 720p one radian is ~677 px,
+   * so a carbine's 2.5 MOA standing cone is **0.23 px** at close range while
+   * the ring was drawing 2 px (≈9× too big) and 4× the cone everywhere else.
+   * Rounds go where the cone says, so every hole landed in a dot at the centre
+   * of a circle that promised a spread. Both crutches are gone:
+   *
+   *     radiusPx = spread * pxPerRad          (exact, nothing else)
+   *
+   * Legibility moved entirely into the TICKS, which already travel with the
+   * radius and keep a 2.5 px minimum, so a tight gun reads as a small plus.
+   * The ring is only drawn once it is a real, visible circle (>= 1.2 px):
+   * before that a "circle" would be a 2-3 px blob claiming a spread the gun
+   * does not have. Honest and, at these MOA values, correct: a carbine at 8 m
+   * really does put every round through one hole.
+   *
+   * The P314e bottom-vertex anchor is dropped with it: a cone is centred on the
+   * aim ray, so a circle pinned 2 px below the crosshair could never match the
+   * holes. --base is still written, but as the radius itself, which makes the
+   * pinned-bottom layout degenerate into the centred one (see index.html). */
+  /** below this the ring is not drawn at all: a sub-2 px "circle" is a blob
+   *  that claims dispersion the weapon does not have. Ticks carry legibility. */
+  const RETICLE_MIN_RING_PX = 1.2;
   let reticlePxPerRad = 680;
   let reticleScaleTimer = 0;
 
@@ -598,10 +629,6 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   };
 
   measureReticleScale();
-  // P314e: the ring grows UP from a pinned base vertex (recoil climbs, it does
-  // not bloom in every direction). The pin is the same floor the radius maths
-  // clamps to, so the anchor and the minimum radius can never disagree.
-  crosshairEl.style.setProperty('--base', `${RETICLE_FLOOR_PX}px`);
 
   const hudTick = (dt: number): void => {
     if (toastTimer > 0) {
@@ -643,21 +670,28 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       reticleScaleTimer = 0.25;
       measureReticleScale();
     }
-    // aim error × gain, pellet cone 1:1 (see the P314c note above)
-    const aimPx = aimRadius(weaponType, spreadCtx) * reticlePxPerRad
-      * RETICLE_DRAW_GAIN;
-    const conePx = pelletConeRadius(weaponType) * reticlePxPerRad;
-    const radiusPx = Math.max(RETICLE_FLOOR_PX, aimPx + conePx);
+    // P314f: the drawn radius IS the cone, projected. No gain, no floor — a
+    // round can land at spread * pxPerRad and the circle now shows exactly
+    // that, so the holes fill the ring instead of hiding in its centre.
+    const radiusPx = spread * reticlePxPerRad;
     // ticks travel with the radius so a tight shot is a compact plus, not a
     // fixed-size crosshair that swallows the ring
     const tickPx = Math.min(7, Math.max(2.5, 1.6 + radiusPx * 0.38));
     crosshairEl.style.setProperty('--gap', `${radiusPx.toFixed(2)}px`);
     crosshairEl.style.setProperty('--tick', `${tickPx.toFixed(2)}px`);
+    // --base == radius makes the bottom-pinned layout degenerate into a
+    // CENTRED circle, which is where the cone actually is (index.html).
+    crosshairEl.style.setProperty('--base', `${radiusPx.toFixed(2)}px`);
+    crosshairEl.style.setProperty(
+      '--ring-a',
+      radiusPx >= RETICLE_MIN_RING_PX ? '0.38' : '0',
+    );
     if (xhairDbg) {
       xhairDbg.gap = radiusPx;
       xhairDbg.spread = spread;
       xhairDbg.pxPerRad = reticlePxPerRad;
       xhairDbg.tick = tickPx;
+      xhairDbg.ring = radiusPx >= RETICLE_MIN_RING_PX;
       xhairDbg.burst = me.burst;
       xhairDbg.dist = crosshairDist;
     }
