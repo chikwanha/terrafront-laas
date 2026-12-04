@@ -13,7 +13,11 @@ import {
   MUZZLE_FWD, MUZZLE_RIGHT, MUZZLE_UP, muzzleOffset, setMuzzleOffset,
   setShoulderOffset, shoulderOffset,
 } from '../shared/combat.js';
-import { setBloomPerRecoil, setBreathGain, setBreathPeriod, setHoldScale, setMovePerMs, setZeroRange, weaponTuning, zeroRange } from '../shared/weapons.js';
+import {
+  baseMoa, coneMoa, maxMoa, recoilMoa, resetSpreadMoa, setBaseMoa, setConeMoa,
+  setMaxMoa, setRecoilMoa, setBloomPerRecoil, setBreathGain, setBreathPeriod,
+  setHoldScale, setMovePerMs, setZeroRange, sustainedMoa, weaponTuning, zeroRange,
+} from '../shared/weapons.js';
 import { resetReticleTuning, reticleTuning } from '../game/reticle';
 import { cameraSettings, DEFAULT_CAMERA, resetCameraSettings } from '../shared/camera.js';
 import {
@@ -78,6 +82,7 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     sendBloom(v: number): void;
     sendZero(weapon: string, v: number): void;
     sendBreath(gain: number, period: number, holdScale: number, movePerMs: number): void;
+    sendMoa(weapon: string, v: { base: number; recoil: number; max: number; cone: number } | null): void;
     sendTime(p: { h?: number; s?: number; lat?: number; d?: number }): void;
     onTime?: (m: { h: number; s?: number; lat?: number; d?: number }) => void;
   };
@@ -145,6 +150,27 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     add({ key: `wp.zero.${w}`, label: `归零 ${w} (m)`, min: 25, max: 1200, step: 5,
       get: () => zeroRange(w),
       set: (v) => { setZeroRange(w, v); net.sendZero(w, v); } });
+  });
+  // P330 (owner: "各武器的基准 MOA、后坐力 MOA、最大 MOA 参数也加进 F1") — the
+  // three numbers a shooter names, per gun. `sendMoa` mirrors all four fields of
+  // that gun at once, because `dispersion()` runs on BOTH ends: a local-only
+  // slider would leave the drawn circle and the real spread on different guns.
+  (['carbine', 'rifle', 'smg', 'shotgun'] as const).forEach((w) => {
+    const push = (): void => {
+      net.sendMoa(w, { base: baseMoa(w), recoil: recoilMoa(w), max: maxMoa(w), cone: coneMoa(w) });
+    };
+    add({ key: `moa.${w}.base`, label: `${w} 基准 MOA`, min: 0, max: 100, step: 0.1,
+      get: () => baseMoa(w), set: (v) => { setBaseMoa(w, v); push(); } });
+    add({ key: `moa.${w}.recoil`, label: `${w} 后坐 每发 MOA`, min: 0, max: 300, step: 0.1,
+      get: () => recoilMoa(w), set: (v) => { setRecoilMoa(w, v); push(); } });
+    add({ key: `moa.${w}.max`, label: `${w} 上限 MOA (0=不限)`, min: 0, max: 300, step: 1,
+      get: () => maxMoa(w), set: (v) => { setMaxMoa(w, v); push(); } });
+    if (w === 'shotgun') {
+      // The shotgun's cone is ALL pellet cone (≈45 MOA), so its "base" row alone
+      // would look inert — the barrel cone needs its own handle.
+      add({ key: `moa.${w}.cone`, label: `${w} 弹丸锥 MOA`, min: 0, max: 300, step: 0.5,
+        get: () => coneMoa(w), set: (v) => { setConeMoa(w, v); push(); } });
+    }
   });
   add({ key: 'muzzle.right', label: '枪口 右向 (m)', min: -1.2, max: 1.2, step: 0.01,
     get: () => muzzleOffset.right,
@@ -452,6 +478,11 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
       <button class="btn" data-act="cam-reset">复位相机</button></div>
     <div class="grp"><h3>弹道 / 挂点</h3>${bindings.filter((b) => b.key.startsWith('wp.') || b.key.startsWith('muzzle.') || b.key.includes('shoulder')).map(rowHtml).join('')}
       <label><input type="checkbox" id="qa-tracers"> 全部曳光弹（每发都画曳光）</label></div>
+    <div class="grp"><h3>散布 MOA（每把枪）</h3>
+      <div class="stat" id="qa-moa">-</div>
+      ${bindings.filter((b) => b.key.startsWith('moa.')).map(rowHtml).join('')}
+      <button class="btn" data-act="moa-reset">按代码默认复位</button>
+      <label class="hint">基准 = 枪械机械精度；后坐 = 每发新增；上限 = 硬顶（0 = 不限，拖小才压得住连发）。三行都同步到服务器（弹道与命中同一套数）</label></div>
     <div class="grp"><h3>准星圈（仅显示，不改弹道）</h3>${bindings.filter((b) => b.key.startsWith('xh.')).map(rowHtml).join('')}
       <button class="btn" data-act="xh-reset">复位准星圈</button>
       <label class="hint">圈 = 枪械机械精度 ⊕ 射手晃动（正交叠加，默认站姿 5–6 MOA）</label></div>
@@ -590,6 +621,26 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
   act('cam-reset', () => { resetCameraSettings(); msg.textContent = '相机已复位'; });
   act('rig-reset', () => { resetWeaponRig(weaponType); touchWeaponRig(weaponType); msg.textContent = `${weaponType} 挂点已复位`; });
   act('xh-reset', () => { resetReticleTuning(); msg.textContent = '准星圈显示参数已复位'; });
+  // P330: back to the code ladder — clears every per-gun override locally AND on
+  // the authority (a reset that only touched this client would leave the server
+  // firing the tuned cone, so the reticle would lie again).
+  act('moa-reset', async () => {
+    resetSpreadMoa();
+    for (const w of ['carbine', 'rifle', 'smg', 'shotgun'] as const) net.sendMoa(w, null);
+    // The autosave bakes EVERY persisted row, so a reset has to drop the keys it
+    // just stopped using as well — otherwise the next boot restores the numbers
+    // this button was supposed to forget (the P196 trap in debug-settings.json).
+    const old = await fetch('/api/debug-settings').then((r) => (r.ok ? r.json() : {})).catch(() => ({}));
+    let dropped = 0;
+    for (const k of Object.keys(old)) {
+      if (k.startsWith('moa.')) { delete old[k]; dropped++; }
+    }
+    await fetch('/api/debug-settings', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ...old, savedAt: new Date().toISOString() }),
+    });
+    msg.textContent = `散布 MOA 已复位（前后端同时，清掉 ${dropped} 条存档键）`;
+  });
   act('spawn', () => { game.setPose([0, 0, 0]); msg.textContent = '已回到出生点'; });
   act('origin', () => { game.setPose([0, 0, 0]); msg.textContent = '已传送到 (0,0)'; });
   lowCarry.addEventListener('change', () => {
@@ -683,8 +734,21 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     return `${(d.total ?? 0).toFixed(1)} MOA = 枪 ${(d.mech ?? 0).toFixed(1)}`
       + ` ⊕ 持 ${(d.hold ?? 0).toFixed(1)} ⊕ 呼吸 ${one(d.breath ?? 0)}`
       + ` ⊕ 移 ${(d.move ?? 0).toFixed(1)} ⊕ 后坐 ${(d.recoil ?? 0).toFixed(1)}`
-      + ((d.pellet ?? 0) > 0 ? ` ＋ 弹丸锥 ${(d.pellet ?? 0).toFixed(1)}` : '');
+      + ((d.pellet ?? 0) > 0 ? ` ＋ 弹丸锥 ${(d.pellet ?? 0).toFixed(1)}` : '')
+      + (d.cappedMoa > 0 ? ` ⟵ 已被上限 ${d.cappedMoa.toFixed(0)} 压住` : '');
   };
+
+  // P330: one line per gun — what the ladder is set to, and the number the model
+  // reaches on its own (`轴`), so the `上限` row has a reference: a ceiling above
+  // it cannot bite, below it clamps the sustained cone.
+  const moaText = (cur?: string): string =>
+    (['carbine', 'rifle', 'smg', 'shotgun'] as const).map((w) => {
+      const mark = cur === w ? '▶' : ' ';
+      return `${mark}${w.padEnd(8)} 基 ${baseMoa(w).toFixed(1)} · 坐 ${recoilMoa(w).toFixed(1)}`
+        + ` · 顶 ${maxMoa(w) > 0 ? maxMoa(w).toFixed(0) : '不限'}`
+        + ` · 满连发 ${sustainedMoa(w).toFixed(0)}`
+        + (coneMoa(w) > 0 ? ` · 锥 ${coneMoa(w).toFixed(0)}` : '');
+    }).join('\n');
 
   // Live stats, throttled; only while open.
   window.setInterval(() => {    if (!visible) return;
@@ -699,6 +763,8 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     const obs = (window as unknown as { __obstacles?: { trunks: number; rocks: number } }).__obstacles;
     const xhair = (window as unknown as { __tf?: { xhair?: { spread: number; gap: number; disp?: Record<string, number> } } }).__tf?.xhair;
     const collision = obs ? `${obs.trunks} trunks / ${obs.rocks} rocks` : 'not installed';
+    const moaEl = panel.querySelector('#qa-moa') as HTMLDivElement | null;
+    if (moaEl) moaEl.textContent = moaText(self?.weapon);
     stat.textContent =
       `FPS       ${engine.stats.fps.toFixed(0)}\n` +
       `frame     ${engine.stats.frameMs.toFixed(1)} ms (p95 ${engine.stats.frameMsP95.toFixed(0)})\n` +

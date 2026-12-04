@@ -174,7 +174,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
      *  allowed to compensate for (min(aimDist, zero)), plus the barrel tilt
      *  above the sight line in MOA. */
     zero: 0, aimDist: 0, liftDist: 0, elevMoa: 0,
-    disp: { mech: 0, hold: 0, breath: 0, move: 0, recoil: 0, pellet: 0, total: 0 },
+    disp: { mech: 0, hold: 0, breath: 0, move: 0, recoil: 0, pellet: 0, total: 0, cappedMoa: 0 },
   };
   const toast = (text: string): void => {
     toastEl.textContent = text;
@@ -803,6 +803,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       recoil: dispMoA.recoil * toMoA,
       pellet: dispMoA.pellet * toMoA,
       total: dispMoA.total * toMoA,
+      // P330: 0 when the ceiling is off or not reached; otherwise the ceiling
+      // itself, so the panel can say "被上限压住" instead of silently printing a
+      // total that no longer equals the sum of the terms above it.
+      cappedMoa: dispMoA.capped ? dispMoA.cap : 0,
     };
     // re-measure the projection a few times a second (resize / frame-box change)
     reticleScaleTimer -= dt;

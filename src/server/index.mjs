@@ -47,7 +47,7 @@ import {
   viewPoint,
   zeroedAimPoint,
 } from '../shared/combat.js';
-import { WEAPONS, WEAPON_ORDER, weaponOf, spreadOffset, spreadRadius, breathFactor, setBreathGain, setBreathPeriod, setHoldScale, setMovePerMs, setZeroRange, zeroRange, PELLET_SEED_STEP, SWITCH_SECONDS, setBloomPerRecoil } from '../shared/weapons.js';
+import { WEAPONS, WEAPON_ORDER, weaponOf, spreadOffset, spreadRadius, breathFactor, setBreathGain, setBreathPeriod, setHoldScale, setMovePerMs, setZeroRange, zeroRange, PELLET_SEED_STEP, SWITCH_SECONDS, setBloomPerRecoil, setBaseMoa, setRecoilMoa, setMaxMoa, setConeMoa, resetSpreadMoa, baseMoa, recoilMoa, maxMoa, coneMoa } from '../shared/weapons.js';
 import { advanceHours, sanitizeTimePatch, timeMessage, timeStateFromSaved } from '../shared/time.js';
 import {
   ENEMY_ATTACK_COOLDOWN,
@@ -852,6 +852,16 @@ const handler = async (req, res) => {
           rounds: rounds.length,
           gpu: lastGpu,
           dayNight: { ...timeState },
+          // P330: the spread ladder the AUTHORITY is firing with. `dispersion()`
+          // runs on both ends, so a probe can compare this echo with the client's
+          // F1 panel and prove a slider actually reached the hit calc instead of
+          // just redrawing the reticle.
+          spreadMoa: Object.fromEntries(WEAPON_ORDER.map((w) => [w, {
+            base: +baseMoa(w).toFixed(2),
+            recoil: +recoilMoa(w).toFixed(2),
+            max: +maxMoa(w).toFixed(2),
+            cone: +coneMoa(w).toFixed(2),
+          }])),
           roster: [...players.values()].map(({ player, input }) => ({
             id: player.id,
             pos: [player.x.toFixed(2), player.y.toFixed(2), player.z.toFixed(2)],
@@ -1068,6 +1078,21 @@ function handlePacket(entry, id, raw) {
     setBreathPeriod(Number(msg.p));
     setHoldScale(Number(msg.h));
     setMovePerMs(Number(msg.m));
+  } else if (msg.t === 'moa') {
+    // P330: per-weapon spread MOA from the F1 panel (base / per-shot recoil /
+    // ceiling / pellet cone). `dispersion()` is the same function on both ends,
+    // so the authority must ride these rows or the hits it judges stop matching
+    // the circle the client drew. Clamped inside the setters.
+    if (WEAPONS[msg.w]) {
+      if (msg.reset) {
+        resetSpreadMoa(msg.w);
+      } else {
+        setBaseMoa(msg.w, Number(msg.b));
+        setRecoilMoa(msg.w, Number(msg.r));
+        setMaxMoa(msg.w, Number(msg.m));
+        setConeMoa(msg.w, Number(msg.c));
+      }
+    }
   } else if (msg.t === 'timeSet') {
     // F1 时刻/速度/纬度/季节/循环/手动太阳 sliders write the server clock.
     // The sender does NOT get a private reply: the broadcast goes to every

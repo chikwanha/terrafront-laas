@@ -355,6 +355,108 @@ export function breathFactor(seed = 0, time = Date.now() / 1000) {
 export const MOA = 0.0002908882;
 
 /**
+ * P330 (owner: "各武器的基准 MOA、后坐力 MOA、最大 MOA 参数也加入到 F1 面板里")
+ * — the three numbers a shooter would actually name, per gun, each an ANGULAR
+ * RADIUS in MOA (the same unit the panel budget prints, so the slider value and
+ * the printed line are the same number):
+ *
+ *   base    the BARREL alone — bench/prone mechanical precision. This is
+ *           `w.spread` for single-projectile guns and `w.aimError` for the
+ *           shotgun (whose `spread` is the pellet cone, see `cone`).
+ *   recoil  MOA the cone gains PER FOLLOW-UP SHOT. Default stays derived from
+ *           the impulse ladder (`bloomPerRecoil × w.recoil`) so a new weapon
+ *           inherits one — but dragging the row detaches THAT gun from the
+ *           global `wp.bloom` slider, which is the whole point of a per-gun row.
+ *   max     a HARD CEILING on the whole cone (aim error + pellet cone). 0 =
+ *           不限. `sustainedMoa()` below is what the model reaches on its own at
+ *           the 8-shot cap, so the panel prints it as the reference number:
+ *           a ceiling at/above it changes nothing, below it clamps.
+ *   cone    the fixed barrel cone of a multi-pellet shell (shotgun only): immune
+ *           to stance, breath, recoil and ADS — a barrel property (P148/P162).
+ *
+ * Everything is read through the getters below, so a panel override reaches the
+ * reticle, the client's predicted tracers AND the authority's hit calc at once.
+ * Overrides live in memory; the panel persists them to debug-settings.json the
+ * same way it does `wp.bloom` / `wp.zero.*`.
+ */
+const SPREAD_MOA_LIMITS = {
+  base: [0, 100], recoil: [0, 300], max: [0, 300], cone: [0, 300],
+};
+/** type -> { base?, recoil?, max?, cone? }; a missing key means "code default". */
+const spreadMoaOverride = new Map();
+const moaSlot = (type) => {
+  let s = spreadMoaOverride.get(type);
+  if (!s) { s = {}; spreadMoaOverride.set(type, s); }
+  return s;
+};
+
+/** Shots in a burst the model counts before the recoil term stops growing. */
+export const BURST_CLAMP = 8;
+
+/** Code default of a gun's mechanical radius, in MOA. */
+export function naturalBaseMoa(type) {
+  const w = weaponOf(type);
+  return (w.aimError ?? w.spread) / MOA;
+}
+/** Code default per-shot bloom: global k × the gun's own recoil impulse. */
+export function naturalRecoilMoa(type) {
+  return weaponTuning.bloomPerRecoil * weaponOf(type).recoil;
+}
+/** Code default fixed pellet cone (0 for single-projectile guns). */
+export function naturalConeMoa(type) {
+  const w = weaponOf(type);
+  return (w.pellets || 1) > 1 ? w.spread / MOA : 0;
+}
+
+export function baseMoa(type) {
+  const o = spreadMoaOverride.get(type)?.base;
+  return Number.isFinite(o) ? o : naturalBaseMoa(type);
+}
+export function recoilMoa(type) {
+  const o = spreadMoaOverride.get(type)?.recoil;
+  return Number.isFinite(o) ? o : naturalRecoilMoa(type);
+}
+export function coneMoa(type) {
+  const o = spreadMoaOverride.get(type)?.cone;
+  return Number.isFinite(o) ? o : naturalConeMoa(type);
+}
+/** Hard ceiling in MOA; 0 (default) = no ceiling. */
+export function maxMoa(type) {
+  return spreadMoaOverride.get(type)?.max ?? 0;
+}
+/**
+ * The cone the model reaches on its own: standing, still, burst at the clamp,
+ * breathing at its widest. Printed by the F1 panel next to the `max` row so the
+ * ceiling has a reference — anything at or above this cannot bite.
+ */
+export function sustainedMoa(type) {
+  const w = weaponOf(type);
+  const hold = (w.hold ?? 0) * weaponTuning.holdScale * (1 + weaponTuning.breathGain);
+  return Math.hypot(baseMoa(type), hold, recoilMoa(type) * BURST_CLAMP) + coneMoa(type);
+}
+
+function writeMoa(type, key, v) {
+  if (!weaponChecksOut(type)) return; // unknown type: ignore, never throw
+  const n = Number(v);
+  const [lo, hi] = SPREAD_MOA_LIMITS[key];
+  const c = Math.min(hi, Math.max(lo, Number.isFinite(n) ? n : 0));
+  moaSlot(type)[key] = c;
+  return c;
+}
+function weaponChecksOut(type) {
+  return Object.prototype.hasOwnProperty.call(WEAPONS, type);
+}
+export function setBaseMoa(type, v) { return writeMoa(type, 'base', v); }
+export function setRecoilMoa(type, v) { return writeMoa(type, 'recoil', v); }
+export function setConeMoa(type, v) { return writeMoa(type, 'cone', v); }
+export function setMaxMoa(type, v) { return writeMoa(type, 'max', v); }
+/** Drop every override for one gun (or all of them) — back to code defaults. */
+export function resetSpreadMoa(type) {
+  if (type) spreadMoaOverride.delete(type);
+  else spreadMoaOverride.clear();
+}
+
+/**
  * Angular radius of the AIM-ERROR circle (P162), in radians — where the gun's
  * whole muzzle is pointed, i.e. the random aim position the reticle describes.
  * P323: now a thin wrapper on `dispersion()` (see below), which itemises the
@@ -392,27 +494,41 @@ export function dispersion(type, ctx = {}) {
   const w = weaponOf(type);
   if (typeof ctx === 'boolean') ctx = { aiming: ctx }; // old (type, seed, bool) callers
   const ads = ADS_GAINS && ctx.aiming;
-  const mech = (w.aimError ?? w.spread) * (ads ? w.adsSpread : 1);
+  const mech = baseMoa(type) * MOA * (ads ? w.adsSpread : 1);
   const hold = (w.hold ?? 0) * weaponTuning.holdScale;
   const breath = hold * ((ctx.breath ?? 1) - 1);
   const speed = Math.min(Math.max(ctx.speed || 0, 0), PLAYER_SPEED * 2.5);
   const move = speed * weaponTuning.movePerMs * MOA;
-  const shots = Math.min(Math.max(ctx.burst || 0, 0), 8);
-  const recoil = weaponTuning.bloomPerRecoil * MOA * w.recoil * shots * (ads ? 0.5 : 1);
-  const aim = Math.hypot(mech, hold + breath, move, recoil);
+  const shots = Math.min(Math.max(ctx.burst || 0, 0), BURST_CLAMP);
+  const recoil = recoilMoa(type) * MOA * shots * (ads ? 0.5 : 1);
   // Buckshot adds its own fixed barrel cone, and a pellet can land anywhere in
   // aim ⊕ cone, so the worst case is the LINEAR sum (P148/P162 behaviour kept).
-  const pellet = pelletConeRadius(type);
-  return { mech, hold, breath, move, recoil, pellet, aim, total: aim + pellet };
+  let pellet = coneMoa(type) * MOA;
+  let aim = Math.hypot(mech, hold + breath, move, recoil);
+  let total = aim + pellet;
+  // P330: the panel's `max` row is an absolute ceiling. It shrinks the AIM
+  // disc, never the barrel cone (the cone is not a stance effect), so a pellet
+  // always lands inside `max` as drawn.
+  const cap = maxMoa(type);
+  let capped = false;
+  if (cap > 0) {
+    const capR = cap * MOA;
+    if (total > capR) {
+      pellet = Math.min(pellet, capR);
+      aim = Math.max(0, capR - pellet);
+      total = aim + pellet;
+      capped = true;
+    }
+  }
+  return { mech, hold, breath, move, recoil, pellet, aim, total, cap, capped };
 }
 
 /** Fixed barrel-cone radius of a multi-pellet shell (P162), in radians —
  *  00 buck patterns are a BARREL property: no stance, no recoil bloom, no
  *  breath, no ADS. Returns 0 for single-projectile guns (their whole cone
- *  is aim error). */
+ *  is aim error). P330: the number now comes from the `cone` MOA row. */
 export function pelletConeRadius(type) {
-  const w = weaponOf(type);
-  return (w.pellets || 1) > 1 ? w.spread : 0;
+  return coneMoa(type) * MOA;
 }
 
 /**

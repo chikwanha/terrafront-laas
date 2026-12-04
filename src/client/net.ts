@@ -106,6 +106,8 @@ export class Net {
   private bloomPayload: string | null = null;
   /** Last breathing tuning, replayed after every reconnect (see sendBreath). */
   private breathPayload: string | null = null;
+  /** P330: per-weapon spread MOA, replayed after every reconnect (sendMoa). */
+  private moaPayloads = new Map<string, string>();
 
   connect() {
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -122,6 +124,7 @@ export class Net {
       if (this.bloomPayload) ws.send(this.bloomPayload);
       if (this.breathPayload) ws.send(this.breathPayload);
       for (const p of this.zeroPayloads.values()) ws.send(p);
+      for (const p of this.moaPayloads.values()) ws.send(p);
     };
     ws.onclose = () => {
       this.connected = false;
@@ -285,5 +288,20 @@ export class Net {
   sendBreath(gain: number, period: number, holdScale: number, movePerMs: number) {
     this.breathPayload = JSON.stringify({ t: 'breath', g: gain, p: period, h: holdScale, m: movePerMs });
     if (this.ws?.readyState === 1) this.ws.send(this.breathPayload);
+  }
+
+  /**
+   * P330: the per-weapon spread MOA rows (base / per-shot recoil / ceiling /
+   * pellet cone). `dispersion()` runs on BOTH ends — the drawn circle, the
+   * predicted tracers and the authoritative hit test — so the authority has to
+   * ride the same numbers or the reticle stops describing the real spread.
+   * `null` clears the overrides for that gun (back to code defaults).
+   */
+  sendMoa(weapon: string, v: { base: number; recoil: number; max: number; cone: number } | null) {
+    const payload = v
+      ? JSON.stringify({ t: 'moa', w: weapon, b: v.base, r: v.recoil, m: v.max, c: v.cone })
+      : JSON.stringify({ t: 'moa', w: weapon, reset: true });
+    this.moaPayloads.set(weapon, payload);
+    if (this.ws?.readyState === 1) this.ws.send(payload);
   }
 }
