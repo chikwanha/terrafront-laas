@@ -28,7 +28,8 @@ server 的代码默认值，**实际启动必须用 PORT=8791**，vite proxy 也
 
 ## 1. 冷启动阅读顺序（rehydration，STATUS.md 开头也有）
 
-1. 本文件 — 环境、约定、红线、目录地图。
+1. 本文件 — §2 环境 / §4 红线 / **§6 各系统特点与规则**（动哪个系统先读那一节）/
+   §7 补丁史 / §9 最贵的十个坑。
 2. `STATUS.md` 全文 — 当前状态、诊断日志、决策史、坑清单（append-only 的
    Gotchas 区尤其值钱）。
 3. `PROJECT_LAAS_v2.md` — 绑定性 spec（六 Pillar、floors、banned outcomes）。
@@ -102,13 +103,13 @@ docs/            THREE-NOTES / DELTA / DEVIATIONS
 
 ## 4. 工作流红线
 
-1. **git 纪律（当前最大风险）**：基线 commit 只有 1 个纯 LAAS "Gate copy"。
-   整个游戏移植层（`src/client`、`src/game`、`src/server`、`src/shared`、
-   `src/sky/dayNight.ts`、`src/sky/stars.ts`、`src/render/ShadowBias.ts`、
-   `public/`、`certs/`、全部新 probe、`debug-settings.json`）当时是
-   untracked/dirty。**接手后第一件事：把当前工作树提交成一个干净基线**，
-   之后恢复"每个 milestone 一个 descriptive commit"的纪律。任何
-   `git clean / reset --hard / checkout .` 在此之前都是灾难。
+1. **git 纪律**（2026-12-05 已恢复正常，历史遗留问题已关闭）：工作树干净、基线已建立、
+   每个 milestone 一个 descriptive commit。远端有两个：
+   - `chikwanha` → `github.com/chikwanha/terrafront-laas.git` **是本仓库的主远端**，
+     推这里（`git push chikwanha main`）。
+   - `origin` → `github.com/Braffolk/fable5-world-demo.git` 是**父工程**仓库，
+     不要往它推本项目的移植层提交（会污染上游 demo 的历史）。
+   `git clean / reset --hard / checkout .` 前先确认没有未提交的探针和调参快照。
 2. 改前端 → `npm run build`（要上 8791 验证）+ `npm run typecheck`；
    改 `src/server|shared` → 重启 8791。
 3. 每个 meaningful step 回写 STATUS.md；不许出现"改了代码没记录"。
@@ -167,7 +168,164 @@ docs/            THREE-NOTES / DELTA / DEVIATIONS
 
 ---
 
-## 6. 当前状态快照（2026-12-01 写本说明书时）
+## 6. 各系统特点与规则（按系统查阅）
+
+> 这一节是**上手手册**：每个系统的权威在哪、它自己的物理/契约是什么、改它会牵动谁。
+> §4 是工作流红线（你必须遵守的做法），这一节讲的是**系统本身的性质**——违反了不会
+> 报错，只会得到"看起来对但手感/数值错"的结果。
+
+### 6.0 总图：谁算、谁权威
+
+| 层 | 职责 | 规则 |
+|---|---|---|
+| `src/server/` | 权威：hp / 命中 / 弹药池 / 换枪 / 重生 / 时钟 | 客户端说的都不算，只算它给的 |
+| `src/shared/` | **双端各跑一遍的纯函数** | 任何"两边都算一次"的量必须有同一个函数，禁止各写一份 |
+| `src/client/` + `src/game/` | 表现 + 预测（准星圈、弹道、动画、HUD） | 预测错了由服务端包校正，不要反推服务器状态 |
+| `debug-settings.json` | 面板持久化 | 只放"玩家偏好"，测试完删临时键 |
+
+### 6.1 地形与高度
+
+- 4096² 高度场：GPU 烘焙 → 渲染读 GPU；**碰撞与移动读 CPU 镜像**，两者必须一致。
+- **高度缩放契约（P226/P267）**：`reliefHeight()` / `reliefSlope()` 是唯一换算入口。
+  `TERRAIN_HEIGHT_SCALE` 绕 `SEA_LEVEL` 缩放（海岸线不漂）；坡度换算是
+  `s' = k·s/(1−(1−k)s)`，**不是乘 k**。
+- **改高度必须七处同动**：GPU bake / CPU mirror / `waterY(+Far)` / far-shell 解析高度 /
+  `fieldsTex.w` / 所有高度·坡度·水深阈值 / 两套烘焙 bin。漏一处 = 水面浮在地面上方。
+- 河流：`RIVER_DEPTH=1.35`、`WALK_MIN_HEIGHT = SEA_LEVEL − 2.1`（加深必须同步放宽，
+  否则河床变墙）；峡谷开闸必须 `smoothstep(0.2,0.45,canyon)`。
+- 诊断单点用 `__debugRiver(z).center`，别全图扫最低点（会扫到海沟）。验收
+  `tools/verify_river.mjs` / `verify-obstacles.mjs`。
+
+### 6.2 移动与坡度
+
+- **1.8 m/s 走速是全项目锚点**（P333）：所有"每秒"单位的参数都以它为一倍。给速度加指数时
+  写成 `v·k·(v/1.8)^(p−1)`——锚点处数值不变，旧默认值、旧探针、旧注释都不用改。
+- Rapier KCC 双阈值：**>50° 是墙**（爬不上去）、**>32° 开始滑落**；下坡 1.4× 加速、
+  滑落目标速度 3.5 m/s、`MOVE_BRAKE=9`。滑落必须折进**目标速度**，不能每帧往 `p.v`
+  上累加（会失控）。
+- 俯仰限制 38° 抬 / 60° 压：上限由**几何**算出来（`EYE_HEIGHT/tanθ` 决定准星落地点），
+  不是骨骼行程。60° → 落点 0.92 m > 脚掌 0.6 m，仍有余量；35°~60° 之间枪在准星前方，
+  姿态是"善意的谎言"，这是有意为之。
+- 改走速要连带看四处：脚步相位（`legCycles`）、`WALK_TIME_MIN`、`movePerMs`、冲刺 FOV kick。
+
+### 6.3 武器与散布（P330–P333 是现行模型）
+
+- **四层语义，别混**：
+  - `aimError / spread` = **枪管**机械精度（卡宾 2.5 / 步枪 1.5 / SMG 3.0 / 霰弹 2.0 MOA），
+    可以直接拿去对真实验收标准（M4 台架 2.5~5 MOA 组 ⇒ 1.25~2.5 MOA 半径）；
+  - `hold` = **射手**（站姿无依托 5~7 MOA），呼吸再叠 ±22% / 4 s 周期；
+  - `curve` = **连发**（指数饱和 `S(n)=Base+(Max−Base)(1−e^(−3n/N95))`，不是每发固定加）；
+  - `move` = **步态**（超线性 `v^1.6` + 竖向 ×1.4）。
+- 合成是**二次方和**（独立角误差按方差相加）：`aim = hypot(mech, hold+breath, bloom)`，再与
+  `move` 合成；`total = aim + pellet`。所以 2.5 MOA 枪 + 5 MOA 手 = **5.6**，不是 7.5。
+- **`max` 只压射手项**（持枪/呼吸/连发），不压移动、不压弹丸锥。P333 教训：SMG 的 25 MOA
+  上限会把整个走路吃掉，冲刺和慢走一样准。
+- **`reset` 必须大于该枪冷却**（步枪 0.35 vs 0.2 s），否则半自动每发都触发"忘记发数"，
+  曲线永远是摆设。这类"参数之间的大小关系"要写在默认值旁边。
+- **先解算、后记账**：首发 = 纯 Base。`launchLocalRound()` → `noteShot()`；服务端
+  `fire()` → `noteShot()`。**两端顺序必须成对改**，只改一端会让准星圈和权威弹道差一发。
+- 椭圆采样：`dispersion()` 返回 `aimX/aimY`，`spreadAngles()` 在单位圆取点再分轴缩放；
+  `total` 取**最差轴**，所以准星圈仍能把每一发包住（4000 样品越界 0）。
+- 面板：F1「散布 MOA」下拉按枪分组，**行仍全部在 DOM**（`data-moa-block` 只切 display）；
+  `/health.spreadMoa` 回显权威端六参数 + `S(1)/S(5)/S(8)`，可三方对账。
+- 归零 `zeroRange()`：枪管只抬到"在该距离命中准星"，超过就下坠，玩家要自己压枪。
+- 遗留：弹道无穿透、无风偏；贴墙换弹只有服务器计时、无动作。
+
+### 6.4 网络 / 时钟 / 断线
+
+- 30 Hz tick（`TICK_RATE`）。协议：`welcome/state/hit/mobHit/mobDown/ammo/weapon/shot/
+  impact/spawn/mobSpawn/mobAttack/pong` + 调参包 `time/moa/breath`。
+- **所有客户端偏好包必须断线重放**：`net.ts` 存 `lastMoa/lastBreath/lastTime`，重连后
+  重发。加新包照这个模式，否则重连后服务器回默认值，玩家看到的和实际不一致。
+- 时钟权威在 `shared/time.js`：服务器 0.5 s 发一次，客户端**每帧预测**、包到只校正
+  （0.25 s 缓入 / 大跳 snap）。永远不要"包到才动太阳"——那是 0.5 s 一次阶跃，fps 不变
+  但体感卡。
+- 探针冻结时间必须 `__laas.onTimePacket = () => {}`（no-op）；设 `null` 会回退到旧
+  `setTimeOfDay` 路径，被服务器每 0.5 s 拽回去。
+
+### 6.5 相机 / ADS / 贴墙收枪
+
+- 相机是**吊臂**，比身体靠后 3.3–6.4 m。**任何从相机出发的射线，先问起点比角色靠后多少**
+  （P325）：`castSegment` 必须传 `bodyMinT` 排除这段，否则走到相机与角色之间的敌人会被
+  当成"前方目标"，准星收敛到他身上、子弹倒飞。飞行路径仍传 0（子弹只覆盖自己那一 tick）。
+- 吊臂只对**地形**做碰撞（不对树/墙）；靠墙靠 `weaponClipDistance()` 收枪。
+- 收枪判据必须先过 `HOLSTER_SMOOTH_TAU = 0.09 s` 指数平均再比 IN/OUT 阈值。裸布尔判定在
+  临界 gap 上每帧翻转 179 次（实测），gate 版 0 次——**别退回裸布尔**。
+- 低姿持枪是三层混合（腿来自 `legBase/idleLegs`、躯干+手臂取 idle 上半身），低速 idle/walk
+  另加**速度滞回**（进 1.3× / 出 0.7× 走速），否则贴墙低速会在两态互切。
+- **每帧都变的相机参数（fov / 姿态）先查会不会让 view-dependent 缓存失效**（P302）：
+  后坐 +1° fov = `CachedCsmShadowNode` 每帧重刷整套级联，开火 +6.8 ms。
+
+### 6.6 昼夜 / 天空 / 光照
+
+- `SunSky` 三分，且**三者不同帧**：`tick(dt)` 每帧写 sunDir（纯 CPU 灯色）、
+  `bakeSkyView` 5 Hz 且 Δdir≥0.15°、`refreshIBL` 6 s 且 ≥4°。
+- **一盏灯两个主人**：`moonI > sunI` 时同一盏 DirectionalLight 切成月亮（强度/色/方向全换），
+  CSM 跟着走。不要加第二盏——CSM 只认一盏。
+- `skyLevel` 按**太阳高度**算，不按透射亮度：−3° 时直射没了但天穹还亮（民用暮光）。
+- GI 是慢 IIR（65k 探针，一圈 1.4 s 只混 22%）：`lightScale` 必须**在 publish 时**乘
+  `0.04+0.96·skyLevel`，否则跳时间后十几秒还在用白天反弹。
+- 曝光上限 `cap = 1.35 + 2.65·skyLevel^0.4`（正午 4 / 满月 2.15 / 新月 1.35）。不设这个，
+  月夜与白天的物理差异会被 tonemap 全部抹平。
+- **负 mu 进 transmittance LUT = 掠射列 = 纯红**：太阳在地平线下必须 `clamp(mu,0,1)` ×
+  地球遮挡项（Atmosphere / Clouds / ProbeGI 三处都要）。
+- 把时变量烘进 LUT 的地方（skyView / env cube / shadow map）：刷新周期按**该量在该区间的
+  颜色敏感度**定，且必须配交叉淡入，否则黄昏必现台阶（P305/P309）。
+
+### 6.7 水
+
+- 默认 **TSL 水面**（`src/client/waterFallback.ts`）：双波谱（开阔海 / 河道互斥）、幂律
+  非均匀网格、解析法线、Fresnel 天空反射。`?water=fft` 是 SeedOcean 备选——它的 reflector
+  每帧多渲一遍全场景，强度设 0 也压不掉。
+- 波幅必须**按河深标定**：河道总幅 0.65 m < `RIVER_DEPTH` 1.35 m，否则整条河在翻。
+- 泡沫只有 **Jacobian 折叠**能出白浪；别用 crest 门控、别拿噪声当 aged。阈值必须跟波谱联调。
+- 性能红线：泡沫噪声单层 `gradNoise`；4 次 fbm/像素会让 WebGPU 117→46 fps。
+
+### 6.8 植被预算
+
+- `veg.*` 是**画质档**参数 → 进 QUALITY localStorage，**不进 `debug-settings.json`**。
+- 实时可调：`treeDensity / treeFar / bushRange`；**需要 rebuild**：`grassRange`（构造期
+  buffer）、`bushDensity`（buildPlants 一次写实例）。
+- 灌木淡出要**给两个材质都传 fade**（wood + leaf）；花走 `applyBushRangeFade` 且材质
+  `alphaTest > 0`。
+- 空组隐藏（`readStats` 异步回读驱动 `mesh.visible`）必须排除 hero / 近景石头 / 近景树，
+  并加转头保护：恢复延迟 = 回读周期（实测 273 ms），玩家 0.4 s 内会转头看到的东西不该参与。
+
+### 6.9 性能与管线预热
+
+- 当前瓶颈是 **CPU submit**（~11–13 ms/帧；同页 16× 少像素只省 1%），GPU 还有 ~10 ms 余量
+  → "加画质"比"减画质"更接近免费。
+- 新材质 / 网格 / compute kernel 首次被绘制或 dispatch 必然现编管线，体感是一次卡顿
+  （已知 110–150 ms 级）。新增可视内容的强制项见 §4-8。
+- 测量纪律：关掉所有 Chrome 窗口（13 个 tab 能把 71 fps 读成 39）、同页 A/B、走 CDP
+  `TaskDuration`。单次采样不能当基线。
+- 本机 headless + swiftshader 会让 WebGPU `requestAdapter` 返回 null → 回退 WebGL2（假阴性）。
+  植被 / 夜间 / 动效验证要 `HEADED=1 CHANNEL=chromium`。
+
+### 6.10 F1 调试面板规则
+
+- 只有 `persist !== false` 的绑定进自动保存；保存是**整文件 collect**，所以"复位"必须
+  连存档键一起 `delete`（P196/P330），否则下次开机又被旧值覆盖回去。
+- 面板分区按**前缀**过滤：新增控件必须在 HTML 里给它找个分组，否则控件静默消失（P310）。
+- 行数一多就分组，但**别按需重建 DOM**——只切 `display`，否则 `bindings` 里缓存的 input
+  引用会集体失效、自动保存和探针全静默（P332）。
+
+### 6.11 验证工具索引
+
+- `tools/probe-*.mjs`（约 140 个）= 每个 bug 的回归探针，**命名即用途**；新 bug 修完必须
+  留下一个，别只修不钉。
+- `tools/verify-*.mjs` = 数据一致性（河流 / 障碍物 / 烘焙默认值 / 石头碰撞）。
+- `tools/shoot.ts` / `compare.ts` / `battery.ts` = 出图与批量对照（截图进 `shots/`）。
+- 探针三个常踩的坑：⒜ 开火是"按住"判定，短点击落在抬枪窗口里一发都打不出；
+  ⒝ `shotLog` 记的是**命中**不是发数（朝天开枪恒为 0），发数读 `/health`；
+  ⒞ `page.evaluate` 里的长块要当**字符串**传，否则 tsx 注入的 `__name` 会 ReferenceError。
+
+---
+
+## 7. 补丁史与状态快照（P285–P333）
+
+> 这里是**按时间倒序**的详细条目，每条都带当次的教训。要查"某个系统为什么是现在这样"，
+> 先在 §6 找该系统，再回这里按编号读细节；STATUS.md 同名条目是完整版。
 
 - **已完成**：Phase 0–6 全部关闭；Phase 7 perf pass 1/2 落地（半分辨率
   GTAO、depth prepass、cascade 缓存、CsmCached、GpuProfiler 逐 pass 计时、
@@ -237,7 +395,7 @@ docs/            THREE-NOTES / DELTA / DEVIATIONS
 
 ---
 
-## 7. 与 terrafront 的同步约定
+## 8. 与 terrafront 的同步约定
 
 - `src/sky/dayNight.ts` 与 terrafront 同名文件 **byte-for-byte** 同步（月历/
   恒星时/太阳）。移植新天体逻辑前先读 terrafront 对应 P 编号的结论
@@ -251,7 +409,7 @@ docs/            THREE-NOTES / DELTA / DEVIATIONS
 
 ---
 
-## 8. 最贵的坑 Top 10（细节必读 THREE-NOTES "Gotchas" + STATUS "Gotchas"）
+## 9. 最贵的坑 Top 10（细节必读 THREE-NOTES "Gotchas" + STATUS "Gotchas"）
 
 1. **TSL `.assign()/.toVar()` 需要 Fn() 栈**；材质节点图里只能写纯表达式
    链（共享 helper 一律 pure expression builder，如 pcg2d）。
