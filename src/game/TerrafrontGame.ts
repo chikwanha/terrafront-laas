@@ -560,6 +560,9 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
         distance: view.dist,
         breath: breathFactor(me.id),
         pellet: p,
+        // P319: same round-of-magazine key as the authority, so the "之" path
+        // matches on both ends (the server counts w.mag − ammo, i.e. 0-based).
+        shot: n - 1,
       }, [baseX, baseY, baseZ], lift);
       solveLaunchDir(
         muzzleWorld.x, muzzleWorld.y, muzzleWorld.z,

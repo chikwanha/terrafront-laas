@@ -476,6 +476,10 @@ function fire(player) {
     burst: player.burst || 0,
     distance: view.dist,
     breath: breathFactor(player.id),
+    // P319: which round of the magazine this is — the serpentine path is keyed
+    // on it so the authority and the client draw the SAME "之" (the random seed
+    // still differs per side; the pattern does not).
+    shot: shotNumber,
   };
   // P275: hold the volley's FIRST round in a local, not `rounds[firstRound]`.
   // The MAX_ROUNDS trim below splices from the front, which shifts every index;

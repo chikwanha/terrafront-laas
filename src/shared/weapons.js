@@ -424,7 +424,45 @@ export function spreadAngles(type, seed, ctx = {}) {
   const a = u * Math.PI * 2;
   // sqrt keeps the area uniform; without it shots crowd the centre.
   const r = s * Math.sqrt(v);
-  return [Math.cos(a) * r, Math.sin(a) * r];
+  const rndX = Math.cos(a) * r;
+  const rndY = Math.sin(a) * r;
+  // P319 (owner: "连发走'之'字可以考虑加入") — sustained fire walks a SERPENTINE
+  // inside the same disc instead of re-rolling an independent random point per
+  // shot: rows alternate left→right / right→left while climbing, which is what
+  // a real muzzle does as the barrel walks. No compensation is required — the
+  // whole serpentine is bounded by the cone, so the reticle still contains it.
+  // Blend in over the first shots so the FIRST round stays uniform random (a
+  // deterministic first shot would always print at the same offset).
+  const burst = Math.min(Math.max(ctx.burst || 0, 0), 8);
+  const blend = Math.min(1, burst / 2) * 0.85;
+  if (blend > 0 && ctx.shot) {
+    const path = serpentineOffset(s, ctx.shot);
+    return [rndX + (path[0] - rndX) * blend, rndY + (path[1] - rndY) * blend];
+  }
+  return [rndX, rndY];
+}
+
+/**
+ * Deterministic "之" path inside a disc of radius `R`, one point per shot.
+ *
+ * Rows are horizontal sweeps; successive rows alternate direction and step UP,
+ * so a 30-round dump reads as a zigzag climbing through the circle. Horizontal
+ * amplitude is clipped to the circle at that height (`sqrt(R²-y²)`), which is
+ * what keeps every point strictly inside the drawn cone.
+ */
+export function serpentineOffset(R, shot) {
+  const ROWS = 4;
+  const COLS = 6;
+  const k = Math.abs(Math.round(shot));
+  const cycle = k % (ROWS * COLS);
+  const row = Math.floor(cycle / COLS);
+  const col = cycle % COLS;
+  const yn = -1 + (2 * row + 1) / ROWS; // -0.75 … 0.75
+  const y = yn * R * 0.78;
+  const span = Math.sqrt(Math.max(0, R * R - y * y)) * 0.9;
+  const dir = row % 2 === 0 ? 1 : -1;
+  const x = dir * (-1 + (2 * (col + 0.5)) / COLS) * span;
+  return [x, y];
 }
 
 /** Deterministic per-shot jitter added to the unit launch direction.
