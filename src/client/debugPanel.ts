@@ -14,8 +14,9 @@ import {
   setShoulderOffset, shoulderOffset,
 } from '../shared/combat.js';
 import {
-  baseMoa, coneMoa, maxMoa, recoilMoa, resetSpreadMoa, setBaseMoa, setConeMoa,
-  setMaxMoa, setRecoilMoa, setBloomPerRecoil, setBreathGain, setBreathPeriod,
+  baseMoa, coneMoa, maxMoa, n95Of, recoveryDelayOf, recoveryRateOf, resetSpreadMoa,
+  resetWindowOf, setBaseMoa, setConeMoa, setMaxMoa, setN95, setRecoveryDelay,
+  setRecoveryRate, setResetWindow, setBreathGain, setBreathPeriod,
   setHoldScale, setMovePerMs, setZeroRange, sustainedMoa, weaponTuning, zeroRange,
 } from '../shared/weapons.js';
 import { resetReticleTuning, reticleTuning } from '../game/reticle';
@@ -46,8 +47,13 @@ type NumBinding = {
   persist?: boolean;
 };
 
-const fmt = (v: number, step: number): string =>
-  step >= 1 ? String(Math.round(v)) : v.toFixed(step >= 0.1 ? 2 : 3).replace(/0+$/, '').replace(/\.$/, '');
+/** P332 (owner: "MOA 调节项太长，做成下拉按武器区分") — the four guns the
+ *  spread group switches between. One block of rows is drawn per gun, and only
+ *  the selected one is visible; every row still exists in the DOM, so probes and
+ *  `debug-settings.json` keep addressing `moa.<gun>.<field>` regardless. */
+const MOA_GUNS = WEAPON_TYPES;
+
+const fmt = (v: number, step: number): string =>  step >= 1 ? String(Math.round(v)) : v.toFixed(step >= 0.1 ? 2 : 3).replace(/0+$/, '').replace(/\.$/, '');
 
 const CSS = `
 #qa-panel{position:fixed;top:0;right:0;width:328px;max-height:100vh;overflow-y:auto;overflow-x:hidden;
@@ -82,7 +88,10 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     sendBloom(v: number): void;
     sendZero(weapon: string, v: number): void;
     sendBreath(gain: number, period: number, holdScale: number, movePerMs: number): void;
-    sendMoa(weapon: string, v: { base: number; recoil: number; max: number; cone: number } | null): void;
+    sendMoa(weapon: string, v: {
+      base: number; max: number; n95: number;
+      delay: number; rate: number; reset: number; cone: number;
+    } | null): void;
     sendTime(p: { h?: number; s?: number; lat?: number; d?: number }): void;
     onTime?: (m: { h: number; s?: number; lat?: number; d?: number }) => void;
   };
@@ -127,9 +136,10 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     });
 
   // --- ballistics / mount ----------------------------------------------------
-  add({ key: 'wp.bloom', label: '后坐 每发 MOA', min: 0, max: 20, step: 0.1,
-    get: () => weaponTuning.bloomPerRecoil,
-    set: (v) => { setBloomPerRecoil(v); net.sendBloom(v); } });
+  // P332: the global 「后坐 每发 MOA」 row is GONE. The burst is no longer a fixed
+  // per-shot increment (its shape now comes from each gun's N95/max in the spread
+  // group below), so `bloomPerRecoil` had no consumer left and the row was a
+  // promise the panel could not keep.
   // P322/P323 (owner: "把影响散布的因素都量化成 MOA，参数放 F1") — the rest of
   // the shooter-side budget, all in MOA so the numbers add up on screen.
   add({ key: 'wp.hold', label: '持枪晃动 ×', min: 0, max: 3, step: 0.05,
@@ -151,24 +161,35 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
       get: () => zeroRange(w),
       set: (v) => { setZeroRange(w, v); net.sendZero(w, v); } });
   });
-  // P330 (owner: "各武器的基准 MOA、后坐力 MOA、最大 MOA 参数也加进 F1") — the
-  // three numbers a shooter names, per gun. `sendMoa` mirrors all four fields of
-  // that gun at once, because `dispersion()` runs on BOTH ends: a local-only
-  // slider would leave the drawn circle and the real spread on different guns.
-  (['carbine', 'rifle', 'smg', 'shotgun'] as const).forEach((w) => {
+  // P330/P332 (owner: "各武器的基准 MOA、后坐力 MOA、最大 MOA 参数也加进 F1" +
+  // "MOA 调节项太长，做成下拉按武器区分") — the doc's curve, one block per gun,
+  // only the selected block is drawn. `sendMoa` mirrors ALL fields of that gun at
+  // once, because `dispersion()` runs on BOTH ends: a local-only slider would
+  // leave the drawn circle and the real spread on different guns.
+  MOA_GUNS.forEach((w) => {
     const push = (): void => {
-      net.sendMoa(w, { base: baseMoa(w), recoil: recoilMoa(w), max: maxMoa(w), cone: coneMoa(w) });
+      net.sendMoa(w, {
+        base: baseMoa(w), max: maxMoa(w), n95: n95Of(w),
+        delay: recoveryDelayOf(w), rate: recoveryRateOf(w), reset: resetWindowOf(w),
+        cone: coneMoa(w),
+      });
     };
-    add({ key: `moa.${w}.base`, label: `${w} 基准 MOA`, min: 0, max: 100, step: 0.1,
+    add({ key: `moa.${w}.base`, label: '基准 MOA', min: 0, max: 100, step: 0.1,
       get: () => baseMoa(w), set: (v) => { setBaseMoa(w, v); push(); } });
-    add({ key: `moa.${w}.recoil`, label: `${w} 后坐 每发 MOA`, min: 0, max: 300, step: 0.1,
-      get: () => recoilMoa(w), set: (v) => { setRecoilMoa(w, v); push(); } });
-    add({ key: `moa.${w}.max`, label: `${w} 上限 MOA (0=不限)`, min: 0, max: 300, step: 1,
+    add({ key: `moa.${w}.max`, label: '最大 MOA (渐近)', min: 1, max: 300, step: 1,
       get: () => maxMoa(w), set: (v) => { setMaxMoa(w, v); push(); } });
+    add({ key: `moa.${w}.n95`, label: 'N95 (发到 95%)', min: 1, max: 40, step: 0.5,
+      get: () => n95Of(w), set: (v) => { setN95(w, v); push(); } });
+    add({ key: `moa.${w}.delay`, label: '恢复延迟 (s)', min: 0, max: 1, step: 0.01,
+      get: () => recoveryDelayOf(w), set: (v) => { setRecoveryDelay(w, v); push(); } });
+    add({ key: `moa.${w}.rate`, label: '恢复速率 (MOA/s)', min: 0, max: 1200, step: 5,
+      get: () => recoveryRateOf(w), set: (v) => { setRecoveryRate(w, v); push(); } });
+    add({ key: `moa.${w}.reset`, label: '短点射重置 (s)', min: 0.02, max: 2, step: 0.01,
+      get: () => resetWindowOf(w), set: (v) => { setResetWindow(w, v); push(); } });
     if (w === 'shotgun') {
       // The shotgun's cone is ALL pellet cone (≈45 MOA), so its "base" row alone
       // would look inert — the barrel cone needs its own handle.
-      add({ key: `moa.${w}.cone`, label: `${w} 弹丸锥 MOA`, min: 0, max: 300, step: 0.5,
+      add({ key: `moa.${w}.cone`, label: '弹丸锥 MOA', min: 0, max: 300, step: 0.5,
         get: () => coneMoa(w), set: (v) => { setConeMoa(w, v); push(); } });
     }
   });
@@ -478,11 +499,12 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
       <button class="btn" data-act="cam-reset">复位相机</button></div>
     <div class="grp"><h3>弹道 / 挂点</h3>${bindings.filter((b) => b.key.startsWith('wp.') || b.key.startsWith('muzzle.') || b.key.includes('shoulder')).map(rowHtml).join('')}
       <label><input type="checkbox" id="qa-tracers"> 全部曳光弹（每发都画曳光）</label></div>
-    <div class="grp"><h3>散布 MOA（每把枪）</h3>
+    <div class="grp"><h3>散布 MOA（按武器）</h3>
+      <select id="qa-moa-sel">${MOA_GUNS.map((w) => `<option value="${w}">${w}</option>`).join('')}</select>
       <div class="stat" id="qa-moa">-</div>
-      ${bindings.filter((b) => b.key.startsWith('moa.')).map(rowHtml).join('')}
+      ${MOA_GUNS.map((w) => `<div data-moa-block="${w}">${bindings.filter((b) => b.key.startsWith(`moa.${w}.`)).map(rowHtml).join('')}</div>`).join('')}
       <button class="btn" data-act="moa-reset">按代码默认复位</button>
-      <label class="hint">基准 = 枪械机械精度；后坐 = 每发新增；上限 = 硬顶（0 = 不限，拖小才压得住连发）。三行都同步到服务器（弹道与命中同一套数）</label></div>
+      <label class="hint">曲线 S(n)=基+(最大−基)(1−e^(−3n/N95))；N95 越小升得越快。恢复 = 停火 N 秒后按速率回收；重置 = 停多久忘记发数（必须大于射速间隔）。全部同步到服务器。</label></div>
     <div class="grp"><h3>准星圈（仅显示，不改弹道）</h3>${bindings.filter((b) => b.key.startsWith('xh.')).map(rowHtml).join('')}
       <button class="btn" data-act="xh-reset">复位准星圈</button>
       <label class="hint">圈 = 枪械机械精度 ⊕ 射手晃动（正交叠加，默认站姿 5–6 MOA）</label></div>
@@ -520,6 +542,15 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
   const adapt = panel.querySelector('#qa-adapt') as HTMLInputElement;
   const lowCarry = panel.querySelector('#qa-lowcarry') as HTMLInputElement;
   const weaponSel = panel.querySelector('#qa-weapon') as HTMLSelectElement;
+  // P332: the spread dropdown. Rows for the other three guns stay in the DOM
+  // (hidden) so `rangeOf`/`syncValues`/the autosave keep working unchanged.
+  const moaSel = panel.querySelector('#qa-moa-sel') as HTMLSelectElement;
+  const moaBlocks = Array.from(panel.querySelectorAll<HTMLDivElement>('[data-moa-block]'));
+  const showMoaBlock = (w: string): void => {
+    for (const el of moaBlocks) el.style.display = el.dataset.moaBlock === w ? '' : 'none';
+  };
+  showMoaBlock(moaSel.value);
+  moaSel.addEventListener('change', () => { showMoaBlock(moaSel.value); syncValues(); });
   const rangeOf = (key: string): HTMLInputElement | null => panel.querySelector(`input[data-key="${key}"]`);
   const valOf = (key: string): HTMLSpanElement | null => panel.querySelector(`span[data-val="${key}"]`);
   const syncValues = (): void => {
@@ -597,6 +628,13 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     tab.style.display = v ? 'none' : '';
     controls.setPanelMode(v);
     if (v) {
+      // P332: land the spread dropdown on the gun in hand — the panel is opened
+      // to tune what you are holding, not to hunt for it in a list.
+      const held = net.players?.get(net.id)?.weapon;
+      if (held && (MOA_GUNS as readonly string[]).includes(held)) {
+        moaSel.value = held;
+        showMoaBlock(held);
+      }
       syncValues();
       gradeLock.checked = laas?.post?.gradeLocked === true;
     }
@@ -733,22 +771,22 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     const one = (v: number): string => (v >= 0 ? `+${v.toFixed(1)}` : v.toFixed(1));
     return `${(d.total ?? 0).toFixed(1)} MOA = 枪 ${(d.mech ?? 0).toFixed(1)}`
       + ` ⊕ 持 ${(d.hold ?? 0).toFixed(1)} ⊕ 呼吸 ${one(d.breath ?? 0)}`
-      + ` ⊕ 移 ${(d.move ?? 0).toFixed(1)} ⊕ 后坐 ${(d.recoil ?? 0).toFixed(1)}`
+      + ` ⊕ 移 ${(d.move ?? 0).toFixed(1)} ⊕ 连射 ${(d.bloom ?? 0).toFixed(1)}`
+      + ` (S=${(d.curve ?? 0).toFixed(0)})`
       + ((d.pellet ?? 0) > 0 ? ` ＋ 弹丸锥 ${(d.pellet ?? 0).toFixed(1)}` : '')
-      + (d.cappedMoa > 0 ? ` ⟵ 已被上限 ${d.cappedMoa.toFixed(0)} 压住` : '');
+      + (d.cappedMoa > 0 ? ` ⟵ 已被最大 ${d.cappedMoa.toFixed(0)} 压住` : '');
   };
 
-  // P330: one line per gun — what the ladder is set to, and the number the model
-  // reaches on its own (`轴`), so the `上限` row has a reference: a ceiling above
-  // it cannot bite, below it clamps the sustained cone.
-  const moaText = (cur?: string): string =>
-    (['carbine', 'rifle', 'smg', 'shotgun'] as const).map((w) => {
-      const mark = cur === w ? '▶' : ' ';
-      return `${mark}${w.padEnd(8)} 基 ${baseMoa(w).toFixed(1)} · 坐 ${recoilMoa(w).toFixed(1)}`
-        + ` · 顶 ${maxMoa(w) > 0 ? maxMoa(w).toFixed(0) : '不限'}`
-        + ` · 满连发 ${sustainedMoa(w).toFixed(0)}`
-        + (coneMoa(w) > 0 ? ` · 锥 ${coneMoa(w).toFixed(0)}` : '');
-    }).join('\n');
+  // P332: the selected gun's whole curve on one line, so every slider has a
+  // reference: 基 → 最大 的曲线由 N95 决定，恢复/重置决定连射之间的手感。
+  const moaLine = (w: string): string =>
+    `基 ${baseMoa(w).toFixed(1)} → 顶 ${maxMoa(w).toFixed(0)}`
+    + ` · N95 ${n95Of(w).toFixed(1)} · 8发 ${sustainedMoa(w).toFixed(0)}`
+    + ` · 恢复 ${recoveryDelayOf(w).toFixed(2)}s 后 ${recoveryRateOf(w).toFixed(0)} MOA/s`
+    + ` · 重置 ${resetWindowOf(w).toFixed(2)}s`
+    + (coneMoa(w) > 0 ? ` · 锥 ${coneMoa(w).toFixed(0)}` : '');
+  const moaText = (cur?: string, sel?: string): string =>
+    MOA_GUNS.map((w) => `${cur === w ? '▶' : ' '}${sel === w ? '◆' : ' '}${w.padEnd(8)}${moaLine(w)}`).join('\n');
 
   // Live stats, throttled; only while open.
   window.setInterval(() => {    if (!visible) return;
@@ -764,7 +802,7 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     const xhair = (window as unknown as { __tf?: { xhair?: { spread: number; gap: number; disp?: Record<string, number> } } }).__tf?.xhair;
     const collision = obs ? `${obs.trunks} trunks / ${obs.rocks} rocks` : 'not installed';
     const moaEl = panel.querySelector('#qa-moa') as HTMLDivElement | null;
-    if (moaEl) moaEl.textContent = moaText(self?.weapon);
+    if (moaEl) moaEl.textContent = moaText(self?.weapon, moaSel.value);
     stat.textContent =
       `FPS       ${engine.stats.fps.toFixed(0)}\n` +
       `frame     ${engine.stats.frameMs.toFixed(1)} ms (p95 ${engine.stats.frameMsP95.toFixed(0)})\n` +

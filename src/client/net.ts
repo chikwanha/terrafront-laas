@@ -291,15 +291,22 @@ export class Net {
   }
 
   /**
-   * P330: the per-weapon spread MOA rows (base / per-shot recoil / ceiling /
+   * P330/P332: the per-weapon spread rows (base / max / N95 / recovery clocks /
    * pellet cone). `dispersion()` runs on BOTH ends — the drawn circle, the
    * predicted tracers and the authoritative hit test — so the authority has to
    * ride the same numbers or the reticle stops describing the real spread.
    * `null` clears the overrides for that gun (back to code defaults).
    */
-  sendMoa(weapon: string, v: { base: number; recoil: number; max: number; cone: number } | null) {
+  sendMoa(weapon: string, v: {
+    base: number; max: number; n95: number;
+    delay: number; rate: number; reset: number; cone: number;
+  } | null) {
     const payload = v
-      ? JSON.stringify({ t: 'moa', w: weapon, b: v.base, r: v.recoil, m: v.max, c: v.cone })
+      ? JSON.stringify({
+        t: 'moa', w: weapon,
+        b: v.base, m: v.max, n: v.n95,
+        d: v.delay, r: v.rate, s: v.reset, c: v.cone,
+      })
       : JSON.stringify({ t: 'moa', w: weapon, reset: true });
     this.moaPayloads.set(weapon, payload);
     if (this.ws?.readyState === 1) this.ws.send(payload);

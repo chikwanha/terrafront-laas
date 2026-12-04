@@ -124,11 +124,20 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
-**P331 — 首发为什么不在静止圈里（user: "为什么首发不是按散布圈？"）** 已查清，修法待定.
-- 现象（用户当前 F1 调参：后坐 100 MOA/发、上限 150）：静止圈 **1.27 px = 6.4 MOA**，首发实际用的锥 **100.2 MOA（15.6 倍）**，第 2 发起撞上限 150。
-- 根因：`me.burst += 1` 在 `launchLocalRound()` **之前**（`TerrafrontGame` 开火分支），服务端 `player.burst = min(8,+1)` 也在 `fire(player)` 之前 —— 两侧同序，所以不是同步问题，是**首发天生吃掉 1 发后坐**；而准星圈按 `burst = 0` 画。默认阶梯（10 MOA/发）下只差 6.4 → 12.6 MOA（约 1 px，看不出来），后坐拉到 100 才暴露。
-- 新增调试镜像：`__tf.xhair.fire`（该发的 speed/burst/ringPx/ringMoa）+ `__tf.xhair.fireLog`（最近 12 发），诊断工具 `tools/probe-first-shot.mjs`。
-- 待定：⒜ 自增移到解算之后（首发 = 纯基础散布，圈即首发，两侧各改 2 行）；⒝ 弹道不动，把静止圈按 `burst + 1` 画（圈 = 下一发）。
+**P331 — 首发为什么不在静止圈里（user: "为什么首发不是按散布圈？"）** 已查清并在 P332 修掉（选了方案 ⒜）。
+- 现象（当时用户 F1 调参：后坐 100 MOA/发、上限 150）：静止圈 **1.27 px = 6.4 MOA**，首发实际用的锥 **100.2 MOA（15.6 倍）**。
+- 根因：`me.burst += 1` 在 `launchLocalRound()` **之前**（`TerrafrontGame` 开火分支），服务端 `player.burst = min(8,+1)` 也在 `fire(player)` 之前 —— 两侧同序，所以不是同步问题，是**首发天生吃掉 1 发后坐**；而准星圈按 `burst = 0` 画。
+- 留下的调试镜像（后一直被 P332 使用）：`__tf.xhair.fire`（该发的 speed/burst/spreadMoa/ringPx/ringMoa）+ `__tf.xhair.fireLog`（最近 12 发），工具 `tools/probe-first-shot.mjs`。
+
+**P332 — 首发修正（方案 ⒜）＋ 按 `weapon-spread-moa-spec-realistic.md` v1.1 换成指数饱和曲线（user: "按1的修法并且理解这个文档的方法来改进当前后坐力 moa 因素；F1 面板里的 moa 调节项太长了可以把调节项做成下拉选项，按武器区分"）** DONE.
+- **首发**：客户端 `launchLocalRound()` 之后才 `noteShot()`，服务端 `fire(player)` 之后才 `noteShot()`。首发 = 纯 Base（实测 carbine 2.51 MOA；旧行为是 Base + 1 发后坐 = 39 MOA）。
+- **模型**：`S(n) = Base + (Max−Base)(1−e^(−3n/N95))` 夹到 Max；停火 `delay` 后按 `rate` MOA/s 回收，静默超 `reset` 就忘掉发数（下一枪从 n=1 重来）。取代原来的「每发固定 MOA × 发数」。文档 §7 验收表逐条对齐：M4 39.25/81.86/114.15、MK14 100.09/183.88/209.12。
+- **状态机**：`player.spread = {shots, moa, last}`（`makePlayer` 初始化），两端各跑一份 `stepSpread / spreadMoaAt / noteShot`；`player.burst` 降级成发数镜像（蛇形弹道与 netsync 仍读它）。
+- **面板**：`散布 MOA` 组改成下拉（carbine/rifle/smg/shotgun），一次只显示该枪 6 行：基准 / 最大 / N95 / 恢复延迟 / 恢复速率 / 短点射重置（霰弹多一行弹丸锥）。开面板自动选中手上的枪。全局「后坐 每发 MOA」行删除（`bloomPerRecoil` 已无消费者）。`/health.spreadMoa` 回显六参数 + S(1)/S(5)/S(8)。
+- **验证**：`tools/probe-spread-moa.mjs` 全 PASS（62 项，含首发 = Base 的端到端断言）；tsc + build 通过。
+- **两个已知取舍**：①`reset` 必须 > 该枪射击间隔（步枪 0.35 vs 0.2 s 冷却），否则半自动每发都重置发数、永不散开；②文档的「S = Base 瞬时重置」改成继续按速率回收 —— 否则停火 0.2 s 准星圈会硬跳一下。
+- **手感提醒**：按文档参数（M4 2.5→120/N95 8），**第二发就是 39 MOA**（旧的固定阶梯是 12.6），输出型连射会比以前散得多；嫌猛就把 N95 拉大或 Max 拉小，两个都在下拉里。
+
 
 **P330 — 各武器 基准/后坐/上限 MOA 进 F1 面板（user: "各武器的基准MOA、后坐力MOA、最大MOA参数也加入到F1面板里"；随后"区间调大点，每发后座MOA滑块上限调到跟最大MOA滑块上限一样大"）** DONE (owner visual review pending).
 - 面板新增「散布 MOA（每把枪）」组，13 行：每枪 **基准**（机械精度，霰弹取 `aimError`）、**后坐 每发**（默认 = `bloomPerRecoil × recoil`，一旦拖动就脱离全局 `wp.bloom`）、**上限**（硬顶，0 = 不限），霰弹多一行 **弹丸锥**（它的锥是 45 MOA 的固定弹丸散布，不单列会看起来"基准滑了没反应"）。区间：基准 0–100、后坐 **0–300**、上限 0–300、弹丸锥 0–300。

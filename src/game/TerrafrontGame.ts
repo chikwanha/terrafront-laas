@@ -44,8 +44,12 @@ import {
   SWITCH_SECONDS,
   breathFactor,
   dispersion,
+  newSpreadState,
+  noteShot,
+  spreadMoaAt,
   spreadOffset,
   spreadRadius,
+  stepSpread,
   weaponOf,
   zeroRange,
 } from '../shared/weapons.js';
@@ -174,11 +178,14 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
      *  allowed to compensate for (min(aimDist, zero)), plus the barrel tilt
      *  above the sight line in MOA. */
     zero: 0, aimDist: 0, liftDist: 0, elevMoa: 0,
-    disp: { mech: 0, hold: 0, breath: 0, move: 0, recoil: 0, pellet: 0, total: 0, cappedMoa: 0 },
+    disp: {
+      mech: 0, hold: 0, breath: 0, move: 0, bloom: 0, curve: 0, recoil: 0,
+      pellet: 0, total: 0, cappedMoa: 0,
+    },
     /** P331: inputs of the LAST shot's cone (speed/burst at the trigger pull),
      *  plus the last 12 in `fireLog` so a probe can see the whole burst. */
-    fire: { speed: 0, burst: 0, ringPx: 0, ringMoa: 0 },
-    fireLog: [] as { speed: number; burst: number; ringPx: number; ringMoa: number; at: number }[],
+    fire: { speed: 0, burst: 0, spreadMoa: 0, ringPx: 0, ringMoa: 0 },
+    fireLog: [] as { speed: number; burst: number; spreadMoa: number; ringPx: number; ringMoa: number; at: number }[],
   };
   const toast = (text: string): void => {
     toastEl.textContent = text;
@@ -344,6 +351,9 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     weaponType = type;
     meAvatar.setWeapon(type);
     if (!changed) return;
+    // P332: a fresh gun is a fresh burst — same as the authority's `burst = 0`
+    // on swap, now on the curve clock.
+    me.spread = newSpreadState();
     me.burst = 0;
     const w = weaponOf(type);
     // P256: save the PREDICTED mag, not `magServer` — the server-confirmed
@@ -590,13 +600,20 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     const tracerRule = debugAllTracers ? true : pellets > 1 ? n % 3 === 0 : n % 4 === 0 || n > w.mag - 3;
     // P317: same lift as the authority — the reticle's bottom vertex is the aim
     // point, so the pattern rides one radius up and stays inside the circle.
-    const lift = spreadRadius(weaponType, {
+    // P332: the cone comes from the burst CLOCK (`spreadMoaAt`), not from a
+    // per-shot increment, and the round is laid out BEFORE the clock records it
+    // — that is the P331 fix: the first round of a burst is pure base spread.
+    const fireNow = performance.now() / 1000;
+    const fireMoa = spreadMoaAt(me.spread, weaponType, fireNow);
+    const fireCtx = {
       aiming: controls.aiming,
       speed: Math.hypot(me.vx, me.vz),
       burst: me.burst,
+      spreadMoa: fireMoa,
       distance: view.dist,
       breath: breathFactor(me.id),
-    });
+    };
+    const lift = spreadRadius(weaponType, fireCtx);
     ringAtFirePx = lift * reticlePxPerRad;
     // P331 debug mirror: the exact inputs the cone was laid out with, so a probe
     // can answer "why is this round outside the circle I was shown" without
@@ -604,6 +621,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     xhairDbg.fire = {
       speed: Math.hypot(me.vx, me.vz),
       burst: me.burst,
+      spreadMoa: fireMoa,
       ringPx: ringAtFirePx,
       ringMoa: (lift / 0.0002908882),
     };
@@ -622,6 +640,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
         aiming: controls.aiming,
         speed: Math.hypot(me.vx, me.vz),
         burst: me.burst,
+        spreadMoa: fireMoa,
         distance: view.dist,
         breath: breathFactor(me.id),
         pellet: p,
@@ -806,6 +825,9 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       aiming: controls.aiming,
       speed: Math.hypot(me.vx, me.vz),
       burst: me.burst,
+      // P332: the same clock reading the next round will use, so the circle is
+      // literally the cone the trigger promises.
+      spreadMoa: spreadMoaAt(me.spread, weaponType, performance.now() / 1000),
       breath: breathFactor(me.id),
       distance: crosshairDist,
     };
@@ -819,7 +841,9 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       hold: dispMoA.hold * toMoA,
       breath: dispMoA.breath * toMoA,
       move: dispMoA.move * toMoA,
-      recoil: dispMoA.recoil * toMoA,
+      bloom: dispMoA.bloom * toMoA,
+      curve: dispMoA.curve,
+      recoil: dispMoA.bloom * toMoA,
       pellet: dispMoA.pellet * toMoA,
       total: dispMoA.total * toMoA,
       // P330: 0 when the ceiling is off or not reached; otherwise the ceiling
@@ -884,12 +908,14 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     // P314d (owner: "连射后不会恢复散布精度？") — the quick-fire counter only
     // ever went UP on this side: every local shot added to `me.burst` and
     // nothing ever took it away, so after one magazine the cone (and the
-    // reticle) stayed pinned at the 8-shot ceiling for the rest of the life.
-    // The authority has always decayed it at 1/recovery per second, which is
-    // why the server's rounds kept landing tighter than the circle asked for.
-    // Mirror that clock here, on the same weapon, so the drawn circle and the
-    // authoritative cone converge again as the gun settles.
-    me.burst = Math.max(0, me.burst - dt / Math.max(1e-3, weaponOf(weaponType).recovery));
+    // reticle) stayed pinned at the ceiling for the rest of the life.
+    // P332: the clock now lives in `me.spread` and recovers exactly like the
+    // authority's (doc §3: quiet for `delay`, then `rate` MOA/s, round count
+    // forgotten after `reset`), so the drawn circle and the fired cone converge
+    // again once the gun settles. `me.burst` stays as a read-only mirror.
+    const nowS = performance.now() / 1000;
+    stepSpread(me.spread, weaponType, nowS);
+    me.burst = me.spread.shots;
 
     if (switchLeft > 0) {
       switchLeft = Math.max(0, switchLeft - dt);
@@ -961,7 +987,6 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     const activeWeapon = weaponOf(weaponType);
     const shotInterval = Math.ceil(activeWeapon.cooldown * TICK_RATE) / TICK_RATE;
     const triggerHeld = controls.fire && meAlive && !switching;
-    const nowS = performance.now() / 1000;
     const shotDue = nowS - lastShotAt >= shotInterval;
     // P326/P327: aim window gate. `Controls.pitch` is clamped into
     // [-MAX_ELEVATION_RAD, MAX_DEPRESSION_RAD], so this predicate is normally
@@ -983,8 +1008,14 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       // same frame, but the audio node is the only thing with a device queue.
       audio.localShot(weaponType);
       faceAimHold = FACE_AIM_HOLD;
-      me.burst = Math.min(8, me.burst + 1);
+      // P331/P332: the round is solved FIRST, then the burst clock records it.
+      // Incrementing before `launchLocalRound()` charged the first round of a
+      // burst for a shot it had not fired yet — the reticle showed 6.4 MOA and
+      // the round used 100. `noteShot` advances n and moves the cone to S(n) for
+      // the NEXT round, exactly like the doc's `onShot`.
       launchLocalRound();
+      noteShot(me.spread, weaponType, nowS);
+      me.burst = me.spread.shots;
       kickCamera(camShake, recoilScale(activeWeapon, controls.aiming, Math.hypot(me.vx, me.vz)));
       mag = Math.max(0, mag - 1);
       ammoDirty = true;

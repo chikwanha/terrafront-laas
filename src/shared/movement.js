@@ -163,8 +163,14 @@ export function makePlayer(id, name, x, z) {
     /** Current loadout weapon (shared/weapons.js). Authority-owned. */
     weapon: 'carbine',
     lastFire: 0,
-    /** Quick-fire count feeding the shot cone (P136); decays in 0.3 s. */
+    /** Quick-fire count feeding the shot cone (P136). P332: it is now a MIRROR
+     *  of `spread.shots` — the round count of the current burst, kept for the
+     *  snapshot/serpentine/probe readers; the cone itself comes from `spread`. */
     burst: 0,
+    /** P332: the burst clock (`shared/weapons.js` — { shots, moa, last }).
+     *  Literal here rather than `newSpreadState()` because weapons.js imports
+     *  PLAYER_SPEED from this file; the shape is the contract. */
+    spread: { shots: 0, moa: 0, last: -1e9 },
     lastHit: 0,
     /** Rounds in the magazine, spare rounds, and the tick the reload finishes.
      *  `reloadUntil === 0` means "not reloading"; the server owns all three. */

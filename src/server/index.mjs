@@ -47,7 +47,7 @@ import {
   viewPoint,
   zeroedAimPoint,
 } from '../shared/combat.js';
-import { WEAPONS, WEAPON_ORDER, weaponOf, spreadOffset, spreadRadius, breathFactor, setBreathGain, setBreathPeriod, setHoldScale, setMovePerMs, setZeroRange, zeroRange, PELLET_SEED_STEP, SWITCH_SECONDS, setBloomPerRecoil, setBaseMoa, setRecoilMoa, setMaxMoa, setConeMoa, resetSpreadMoa, baseMoa, recoilMoa, maxMoa, coneMoa } from '../shared/weapons.js';
+import { WEAPONS, WEAPON_ORDER, weaponOf, spreadOffset, spreadRadius, breathFactor, setBreathGain, setBreathPeriod, setHoldScale, setMovePerMs, setZeroRange, zeroRange, PELLET_SEED_STEP, SWITCH_SECONDS, setBloomPerRecoil, setBaseMoa, setMaxMoa, setConeMoa, setN95, setRecoveryDelay, setRecoveryRate, setResetWindow, resetSpreadMoa, baseMoa, maxMoa, coneMoa, n95Of, recoveryDelayOf, recoveryRateOf, resetWindowOf, curveMoa, newSpreadState, noteShot, spreadMoaAt, stepSpread } from '../shared/weapons.js';
 import { advanceHours, sanitizeTimePatch, timeMessage, timeStateFromSaved } from '../shared/time.js';
 import {
   ENEMY_ATTACK_COOLDOWN,
@@ -384,6 +384,7 @@ function switchWeapon(entry, type) {
   player.weapon = type;
   player.reloadUntil = 0;
   player.burst = 0;
+  player.spread = newSpreadState(); // P332: a fresh gun is a fresh burst
   // The animated swap owns the hands for SWITCH_SECONDS: fire, reload and ADS
   // are refused until it expires (the client gates the identical window, so a
   // predicted round can never be one the authority drops). The weapon TYPE flips
@@ -483,6 +484,9 @@ function fire(player) {
     aiming: player.aiming,
     speed: Math.hypot(player.vx, player.vz),
     burst: player.burst || 0,
+    // P332: the saturation curve value at this instant (the shot is laid out
+    // with it; `noteShot` records the round afterwards).
+    spreadMoa: spreadMoaAt(player.spread, player.weapon, simTime),
     distance: view.dist,
     breath: breathFactor(player.id),
     // P319: which round of the magazine this is — the serpentine path is keyed
@@ -686,6 +690,7 @@ function simulate(dt) {
         player.switchUntil = 0;
         player.lastFire = 0;
         player.burst = 0;
+        player.spread = newSpreadState(); // P332
         player.firePrev = false;
         // A dead body's queued shot reports are stale: drop them.
         input.shotQueue = 0;
@@ -697,11 +702,12 @@ function simulate(dt) {
       continue;
     }
 
-    // Quick-fire sway recovers over the weapon's own clock (P160: a heavy
-    // recoiling gun settles visibly slower — MARKSMAN 1.3 s vs SMG 0.3 s);
-    // the same counter feeds the cone the shooter sees and the one the
-    // authority fires.
-    player.burst = Math.max(0, (player.burst || 0) - dt / weaponOf(player.weapon).recovery);
+    // P332: the burst clock (doc §3: quiet for `delay`, then `rate` MOA/s back
+    // toward Base, round count forgotten after `reset`). Same maths as the
+    // client's `stepSpread`, so the cone the shooter sees is the cone the
+    // authority fires. `burst` stays as a mirror of the round count.
+    stepSpread(player.spread, player.weapon, simTime);
+    player.burst = player.spread.shots;
     // P171: the animated swap gate expires on the tick it was set for.
     if (player.switchUntil && tick >= player.switchUntil) player.switchUntil = 0;
     // REWARD-style run-and-gun: movement and fire are independent now.
@@ -747,9 +753,14 @@ function simulate(dt) {
           startReload(entry);
         } else {
           player.lastFire = simTime;
-          player.burst = Math.min(8, (player.burst || 0) + 1);
           player.ammo--;
+          // P331/P332: fire FIRST, then record the round. Incrementing before
+          // `fire()` charged the first round of every burst for a shot it had
+          // not fired, so the authority's cone was one shot wider than the
+          // circle the player aimed with.
           fire(player);
+          noteShot(player.spread, player.weapon, simTime);
+          player.burst = player.spread.shots;
           sendAmmo(entry);
         }
       }
@@ -858,9 +869,17 @@ const handler = async (req, res) => {
           // just redrawing the reticle.
           spreadMoa: Object.fromEntries(WEAPON_ORDER.map((w) => [w, {
             base: +baseMoa(w).toFixed(2),
-            recoil: +recoilMoa(w).toFixed(2),
             max: +maxMoa(w).toFixed(2),
+            n95: +n95Of(w).toFixed(2),
+            delay: +recoveryDelayOf(w).toFixed(3),
+            rate: +recoveryRateOf(w).toFixed(1),
+            reset: +resetWindowOf(w).toFixed(3),
             cone: +coneMoa(w).toFixed(2),
+            // The curve at a few burst lengths, so a probe can reconcile the two
+            // ends without re-implementing the formula.
+            s1: +curveMoa(w, 1).toFixed(2),
+            s5: +curveMoa(w, 5).toFixed(2),
+            s8: +curveMoa(w, 8).toFixed(2),
           }])),
           roster: [...players.values()].map(({ player, input }) => ({
             id: player.id,
@@ -1087,9 +1106,13 @@ function handlePacket(entry, id, raw) {
       if (msg.reset) {
         resetSpreadMoa(msg.w);
       } else {
+        // P332 payload: b=base m=max n=n95 d=delay r=rate s=reset c=cone.
         setBaseMoa(msg.w, Number(msg.b));
-        setRecoilMoa(msg.w, Number(msg.r));
         setMaxMoa(msg.w, Number(msg.m));
+        setN95(msg.w, Number(msg.n));
+        setRecoveryDelay(msg.w, Number(msg.d));
+        setRecoveryRate(msg.w, Number(msg.r));
+        setResetWindow(msg.w, Number(msg.s));
         setConeMoa(msg.w, Number(msg.c));
       }
     }

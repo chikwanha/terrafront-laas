@@ -102,18 +102,25 @@ export const WEAPONS = {
     reload: 2.1, spread: 0.00073, hold: 0.0014544, adsSpread: 0.42, recoil: 1.0, recovery: 0.36,
     speed: 880, drag: 0.00104, effective: 500, pellets: 1, tracer: 0xffe29a,
     zero: 600,
+    // P332: exponential saturation curve (weapon-spread-moa-spec v1.1 §4).
+    curve: { max: 120, n95: 8, delay: 0.15, rate: 180, reset: 0.2 },
   },
   rifle: {
     name: 'MARKSMAN', damage: 42, cooldown: 0.2, mag: 20, reserve: 160,
     reload: 2.6, spread: 0.00044, hold: 0.0017453, adsSpread: 0.36, recoil: 1.45, recovery: 0.78,
     speed: 853, drag: 0.00062, effective: 800, pellets: 1, tracer: 0xffd28a,
     zero: 800,
+    // MK14 EBR: ≤1.5 MOA first shot, but 220 MOA once it runs away. The reset
+    // window must exceed the 0.2 s trigger interval or a rapid semi-auto tap
+    // restarts the burst on every round and the gun never blooms.
+    curve: { max: 220, n95: 5, delay: 0.15, rate: 180, reset: 0.35 },
   },
   smg: {
     name: 'VULTURE SMG', damage: 17, cooldown: 0.075, mag: 30, reserve: 300,
     reload: 1.7, spread: 0.00087, hold: 0.0020362, adsSpread: 0.55, recoil: 0.60, recovery: 0.18,
     speed: 400, drag: 0.0028, effective: 200, pellets: 1, tracer: 0x9ad8ff,
     zero: 200,
+    curve: { max: 25, n95: 12, delay: 0.15, rate: 180, reset: 0.2 },
   },
   shotgun: {
     name: 'BREACH', damage: 9, cooldown: 0.25, mag: 8, reserve: 64,
@@ -121,6 +128,7 @@ export const WEAPONS = {
     recoil: 1.70, recovery: 0.6,
     speed: 280, drag: 0.0060, effective: 70, pellets: 9, tracer: 0xffc878,
     zero: 100,
+    curve: { max: 80, n95: 6, delay: 0.15, rate: 180, reset: 0.4 },
   },
 };
 
@@ -355,22 +363,25 @@ export function breathFactor(seed = 0, time = Date.now() / 1000) {
 export const MOA = 0.0002908882;
 
 /**
- * P330 (owner: "各武器的基准 MOA、后坐力 MOA、最大 MOA 参数也加入到 F1 面板里")
- * — the three numbers a shooter would actually name, per gun, each an ANGULAR
+ * P330/P332 (owner: "各武器的基准 MOA、后坐力 MOA、最大 MOA 参数也加入到 F1
+ * 面板里") — the numbers a shooter would actually name, per gun, each an ANGULAR
  * RADIUS in MOA (the same unit the panel budget prints, so the slider value and
  * the printed line are the same number):
  *
  *   base    the BARREL alone — bench/prone mechanical precision. This is
  *           `w.spread` for single-projectile guns and `w.aimError` for the
  *           shotgun (whose `spread` is the pellet cone, see `cone`).
- *   recoil  MOA the cone gains PER FOLLOW-UP SHOT. Default stays derived from
- *           the impulse ladder (`bloomPerRecoil × w.recoil`) so a new weapon
- *           inherits one — but dragging the row detaches THAT gun from the
- *           global `wp.bloom` slider, which is the whole point of a per-gun row.
- *   max     a HARD CEILING on the whole cone (aim error + pellet cone). 0 =
- *           不限. `sustainedMoa()` below is what the model reaches on its own at
- *           the 8-shot cap, so the panel prints it as the reference number:
- *           a ceiling at/above it changes nothing, below it clamps.
+ *   max     the cone a sustained burst saturates at, and a hard ceiling on the
+ *           whole aim disc. Finite per gun since P332 (the curve needs an
+ *           asymptote); the panel can drag it, the reset button restores it.
+ *   n95     rounds to reach ~95 % of `max` — the SHAPE of the curve. This
+ *           replaced the old "MOA per shot" row: the doc's model derives the
+ *           per-shot increment from base/max/n95, so there is no fixed step to
+ *           tune any more.
+ *   delay   seconds of silence before the cone starts relaxing.
+ *   rate    MOA/s the cone relaxes at after `delay`.
+ *   reset   seconds of silence after which the round count is forgotten (must
+ *           exceed the weapon's cooldown, see the P332 note below).
  *   cone    the fixed barrel cone of a multi-pellet shell (shotgun only): immune
  *           to stance, breath, recoil and ADS — a barrel property (P148/P162).
  *
@@ -379,10 +390,38 @@ export const MOA = 0.0002908882;
  * Overrides live in memory; the panel persists them to debug-settings.json the
  * same way it does `wp.bloom` / `wp.zero.*`.
  */
+/**
+ * P332 (owner handed over `weapon-spread-moa-spec-realistic.md` v1.1, "按这个
+ * 文档的方法改进当前后坐力 MOA 因素") — the per-shot bloom is no longer a fixed
+ * increment. A burst follows the doc's exponential saturation:
+ *
+ *   S(n) = Base + (Max − Base) · (1 − e^(−3n/N95)),  clamped to Max
+ *
+ * n counts the rounds ALREADY fired in this burst (the shot about to leave uses
+ * the value for the rounds before it, so a cold first round is pure Base), Base
+ * is `baseMoa()` (the barrel), Max is `maxMoa()` (the ceiling the curve
+ * asymptotes to), and N95 is "rounds to reach ~95 % of Max" (1 − e^−3 = 0.9502).
+ *
+ * Recovery is the doc's §3: nothing for `delay` seconds after the last round,
+ * then the cone shrinks linearly at `rate` MOA/s; once `reset` seconds of
+ * silence have passed the ROUND COUNT is forgotten too, so the next tap
+ * restarts the curve from n = 1 instead of resuming a 30-round asymptote. The
+ * cone itself is never snapped back to Base — it keeps relaxing at `rate`,
+ * which is the only difference from the doc's pseudocode (`S = Base`) and it
+ * is deliberate: an instant snap after a 0.2 s pause reads as a glitch on the
+ * reticle, and the numeric difference is gone within a few hundred ms.
+ *
+ * `reset` MUST be longer than the weapon's cooldown, or every round of a rapid
+ * semi-auto restarts the burst and the gun never blooms (rifle 0.35 s vs 0.2 s
+ * trigger interval, shotgun 0.4 s vs 0.25 s).
+ *
+ * `recovery` on the weapon (P160) is now only used by the camera kick.
+ */
 const SPREAD_MOA_LIMITS = {
-  base: [0, 100], recoil: [0, 300], max: [0, 300], cone: [0, 300],
+  base: [0, 100], max: [1, 300], n95: [1, 40], delay: [0, 1], rate: [0, 1200], reset: [0.02, 2], cone: [0, 300],
 };
-/** type -> { base?, recoil?, max?, cone? }; a missing key means "code default". */
+/** type -> { base?, max?, n95?, delay?, rate?, reset?, cone? }; a missing key
+ *  means "code default" (the `curve` block authored on the weapon). */
 const spreadMoaOverride = new Map();
 const moaSlot = (type) => {
   let s = spreadMoaOverride.get(type);
@@ -390,7 +429,8 @@ const moaSlot = (type) => {
   return s;
 };
 
-/** Shots in a burst the model counts before the recoil term stops growing. */
+/** Rounds in a burst the panel prints as the reference figure. No longer a
+ *  clamp — the exponential curve saturates on its own. */
 export const BURST_CLAMP = 8;
 
 /** Code default of a gun's mechanical radius, in MOA. */
@@ -398,48 +438,115 @@ export function naturalBaseMoa(type) {
   const w = weaponOf(type);
   return (w.aimError ?? w.spread) / MOA;
 }
-/** Code default per-shot bloom: global k × the gun's own recoil impulse. */
-export function naturalRecoilMoa(type) {
-  return weaponTuning.bloomPerRecoil * weaponOf(type).recoil;
-}
 /** Code default fixed pellet cone (0 for single-projectile guns). */
 export function naturalConeMoa(type) {
   const w = weaponOf(type);
   return (w.pellets || 1) > 1 ? w.spread / MOA : 0;
+}
+/** The authored curve block, with the live overrides on top. */
+function curveOf(type) {
+  const w = weaponOf(type);
+  const c = w.curve || {};
+  const o = spreadMoaOverride.get(type) || {};
+  const pick = (k, d) => (Number.isFinite(o[k]) ? o[k] : (Number.isFinite(c[k]) ? c[k] : d));
+  return {
+    max: pick('max', 120),
+    n95: pick('n95', 8),
+    delay: pick('delay', 0.15),
+    rate: pick('rate', 180),
+    reset: pick('reset', 0.2),
+  };
 }
 
 export function baseMoa(type) {
   const o = spreadMoaOverride.get(type)?.base;
   return Number.isFinite(o) ? o : naturalBaseMoa(type);
 }
-export function recoilMoa(type) {
-  const o = spreadMoaOverride.get(type)?.recoil;
-  return Number.isFinite(o) ? o : naturalRecoilMoa(type);
-}
 export function coneMoa(type) {
   const o = spreadMoaOverride.get(type)?.cone;
   return Number.isFinite(o) ? o : naturalConeMoa(type);
 }
-/** Hard ceiling in MOA; 0 (default) = no ceiling. */
-export function maxMoa(type) {
-  return spreadMoaOverride.get(type)?.max ?? 0;
-}
+/** Ceiling (and the asymptote of the curve) in MOA — always finite now. */
+export function maxMoa(type) { return curveOf(type).max; }
+export function n95Of(type) { return curveOf(type).n95; }
+export function recoveryDelayOf(type) { return curveOf(type).delay; }
+export function recoveryRateOf(type) { return curveOf(type).rate; }
+export function resetWindowOf(type) { return curveOf(type).reset; }
+
 /**
- * The cone the model reaches on its own: standing, still, burst at the clamp,
- * breathing at its widest. Printed by the F1 panel next to the `max` row so the
- * ceiling has a reference — anything at or above this cannot bite.
+ * The doc's §2 formula: cone radius in MOA after `n` rounds of the burst.
+ * A cold gun (n <= 0) returns Base, so the first round of a magazine is exactly
+ * the mechanical precision — the P331 fix ("首发不该吃掉一发后坐").
+ */
+export function curveMoa(type, n) {
+  const base = baseMoa(type);
+  const max = Math.max(base, maxMoa(type));
+  const shots = Number.isFinite(n) ? Math.max(0, n) : 0;
+  if (shots <= 0) return base;
+  const s = base + (max - base) * (1 - Math.exp(-3 * shots / Math.max(0.5, n95Of(type))));
+  return Math.min(s, max);
+}
+
+/** A fresh burst clock — one per player per life (both ends own one). */
+export function newSpreadState() {
+  return { shots: 0, moa: 0, last: -1e9 };
+}
+
+/**
+ * Cone in MOA RIGHT NOW, given the burst clock: the value at the last round,
+ * minus whatever the recovery clock has given back. Pure — safe to call from
+ * the render loop, the reticle HUD and the fire solver alike.
+ */
+export function spreadMoaAt(state, type, now) {
+  const base = baseMoa(type);
+  if (!state || !(state.moa > 0)) return base;
+  const idle = Math.max(0, now - state.last);
+  const delay = recoveryDelayOf(type);
+  if (idle <= delay) return Math.max(base, Math.min(state.moa, maxMoa(type)));
+  const relaxed = state.moa - recoveryRateOf(type) * (idle - delay);
+  return Math.max(base, Math.min(relaxed, maxMoa(type)));
+}
+
+/**
+ * Forget the round count once the burst is over (doc §3: ShortBurstResetWindow).
+ * Called every tick/frame; cheap and idempotent. Returns the cone right now.
+ */
+export function stepSpread(state, type, now) {
+  if (!state) return baseMoa(type);
+  if (state.shots > 0 && now - state.last > resetWindowOf(type)) state.shots = 0;
+  return spreadMoaAt(state, type, now);
+}
+
+/**
+ * Register a round that was just fired: advance n, move the cone to the curve's
+ * new value (never BELOW what the recovery clock already left) and stamp the
+ * clock. Both ends call this AFTER solving the round, so the round itself is
+ * laid out with the cone the player was shown.
+ */
+export function noteShot(state, type, now) {
+  if (!state) return baseMoa(type);
+  const idle = now - state.last;
+  if (!(state.shots > 0) || idle > resetWindowOf(type)) state.shots = 0;
+  state.shots += 1;
+  const current = spreadMoaAt(state, type, now);
+  state.moa = Math.max(current, curveMoa(type, state.shots));
+  state.last = now;
+  return state.moa;
+}
+
+/**
+ * Cone the curve reaches after BURST_CLAMP rounds — the number the F1 panel
+ * prints next to `max` so the ceiling has a reference.
  */
 export function sustainedMoa(type) {
-  const w = weaponOf(type);
-  const hold = (w.hold ?? 0) * weaponTuning.holdScale * (1 + weaponTuning.breathGain);
-  return Math.hypot(baseMoa(type), hold, recoilMoa(type) * BURST_CLAMP) + coneMoa(type);
+  return curveMoa(type, BURST_CLAMP);
 }
 
 function writeMoa(type, key, v) {
   if (!weaponChecksOut(type)) return; // unknown type: ignore, never throw
   const n = Number(v);
   const [lo, hi] = SPREAD_MOA_LIMITS[key];
-  const c = Math.min(hi, Math.max(lo, Number.isFinite(n) ? n : 0));
+  const c = Math.min(hi, Math.max(lo, Number.isFinite(n) ? n : lo));
   moaSlot(type)[key] = c;
   return c;
 }
@@ -447,9 +554,12 @@ function weaponChecksOut(type) {
   return Object.prototype.hasOwnProperty.call(WEAPONS, type);
 }
 export function setBaseMoa(type, v) { return writeMoa(type, 'base', v); }
-export function setRecoilMoa(type, v) { return writeMoa(type, 'recoil', v); }
 export function setConeMoa(type, v) { return writeMoa(type, 'cone', v); }
 export function setMaxMoa(type, v) { return writeMoa(type, 'max', v); }
+export function setN95(type, v) { return writeMoa(type, 'n95', v); }
+export function setRecoveryDelay(type, v) { return writeMoa(type, 'delay', v); }
+export function setRecoveryRate(type, v) { return writeMoa(type, 'rate', v); }
+export function setResetWindow(type, v) { return writeMoa(type, 'reset', v); }
 /** Drop every override for one gun (or all of them) — back to code defaults. */
 export function resetSpreadMoa(type) {
   if (type) spreadMoaOverride.delete(type);
@@ -482,8 +592,10 @@ export function aimRadius(type, ctx = {}) {
  *   move    ground speed × `movePerMs` — walking 1.8 m/s adds 18 MOA, so a walk
  *           costs ~3.4x the standing cone (FM 3-22.9: walking fire is a
  *           desperation skill, not a technique).
- *   recoil  MOA added per follow-up shot, derived from the impulse ladder:
- *           `bloomPerRecoil × w.recoil × shotsInBurst`.
+ *   bloom   what the burst adds ON TOP of the barrel: `curve − base`, where
+ *           `curve` is the P332 saturation curve S(n) of the doc (see
+ *           `curveMoa`). Zero on a cold first round; approaches `max − base`
+ *           once the burst saturates. `recoil` is kept as an alias.
  *
  * The total is the QUADRATURE sum: independent angular errors add as variances,
  * which is why a 2.5 MOA barrel in 5 MOA hands is a 5.6 MOA cone and not 7.5.
@@ -494,33 +606,41 @@ export function dispersion(type, ctx = {}) {
   const w = weaponOf(type);
   if (typeof ctx === 'boolean') ctx = { aiming: ctx }; // old (type, seed, bool) callers
   const ads = ADS_GAINS && ctx.aiming;
-  const mech = baseMoa(type) * MOA * (ads ? w.adsSpread : 1);
+  const base = baseMoa(type);
+  const mech = base * MOA * (ads ? w.adsSpread : 1);
   const hold = (w.hold ?? 0) * weaponTuning.holdScale;
   const breath = hold * ((ctx.breath ?? 1) - 1);
   const speed = Math.min(Math.max(ctx.speed || 0, 0), PLAYER_SPEED * 2.5);
   const move = speed * weaponTuning.movePerMs * MOA;
-  const shots = Math.min(Math.max(ctx.burst || 0, 0), BURST_CLAMP);
-  const recoil = recoilMoa(type) * MOA * shots * (ads ? 0.5 : 1);
+  // P332: the burst term is the doc's saturation curve, not `perShot × shots`.
+  // `ctx.spreadMoa` is the live clock value (both ends own one); without it we
+  // fall back to the closed form so probes and unit maths keep working.
+  const curve = Number.isFinite(ctx.spreadMoa)
+    ? Math.max(base, Math.min(ctx.spreadMoa, maxMoa(type)))
+    : curveMoa(type, ctx.burst || 0);
+  // What the burst ADDS on top of the barrel. base + bloom = curve, so the
+  // standing still n = 0 cone is exactly the old mechanical one (P323/P314c).
+  const bloom = Math.max(0, curve - base) * MOA * (ads ? 0.5 : 1);
   // Buckshot adds its own fixed barrel cone, and a pellet can land anywhere in
   // aim ⊕ cone, so the worst case is the LINEAR sum (P148/P162 behaviour kept).
-  let pellet = coneMoa(type) * MOA;
-  let aim = Math.hypot(mech, hold + breath, move, recoil);
-  let total = aim + pellet;
-  // P330: the panel's `max` row is an absolute ceiling. It shrinks the AIM
-  // disc, never the barrel cone (the cone is not a stance effect), so a pellet
-  // always lands inside `max` as drawn.
+  const pellet = coneMoa(type) * MOA;
+  let aim = Math.hypot(mech, hold + breath, move, bloom);
+  // P332: `max` is the aim disc's hard ceiling. The curve already saturates
+  // there; this clamp only bites when stance layers (hold/breath/move) push the
+  // total past it, so `max` always means what it says on screen.
   const cap = maxMoa(type);
   let capped = false;
-  if (cap > 0) {
-    const capR = cap * MOA;
-    if (total > capR) {
-      pellet = Math.min(pellet, capR);
-      aim = Math.max(0, capR - pellet);
-      total = aim + pellet;
-      capped = true;
-    }
+  if (cap > 0 && aim > cap * MOA) {
+    aim = cap * MOA;
+    capped = true;
   }
-  return { mech, hold, breath, move, recoil, pellet, aim, total, cap, capped };
+  return {
+    mech, hold, breath, move, bloom, curve, pellet,
+    // P332: `recoil` is the pre-P332 name of the burst term. Kept as an alias so
+    // older debug readers keep printing a number instead of `undefined`.
+    recoil: bloom,
+    aim, total: aim + pellet, cap, capped,
+  };
 }
 
 /** Fixed barrel-cone radius of a multi-pellet shell (P162), in radians —

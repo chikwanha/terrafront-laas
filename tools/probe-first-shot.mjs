@@ -3,11 +3,11 @@
  *
  *   node tools/probe-first-shot.mjs
  *
- * 为什么需要它：静止时画的圈取的是 `burst = 0`，而开火那一帧
- * `me.burst += 1` 先跑（客户端 fire 分支、服务端 tick 的 shotQueue 分支都是
- * 先自增后解算），于是**首发就已经吃掉 1 发后坐**。后坐阶梯小的时候（默认 10
- * MOA/发）只差 2.7 MOA，屏幕上看不出来；一旦把 F1 的「后坐 每发 MOA」拉大，
- * 首发就明显不在你静止看到的那个圈里。
+ * 历史：P331 之前开火那一帧先 `me.burst += 1` 再解算（客户端 fire 分支、
+ * 服务端 tick 的 shotQueue 分支都是先自增后解算），于是**首发就吃掉 1 发后坐**。
+ * P332 已改为「先解算、后记账」（`noteShot` 在 `launchLocalRound` 之后），
+ * 所以本工具现在是一次回归体检：每发记的 `spreadMoa` 应等于该发的 S(n)，
+ * 首发应等于 Base。
  *
  * 数据来源是 `__tf.xhair`：
  *   gap        本帧画的圈的半径（px）          → /pxPerRad 得 MOA
@@ -47,7 +47,7 @@ try {
     total: window.__tf.xhair.disp.total,
     burst: window.__tf.me.burst,
     log: window.__tf.xhair.fireLog.map((f) => ({
-      burst: f.burst, ringMoa: f.ringMoa, speed: f.speed,
+      burst: f.burst, ringMoa: f.ringMoa, spreadMoa: f.spreadMoa, speed: f.speed,
     })),
   }));
 
@@ -70,17 +70,17 @@ try {
   if (!after.log.length) {
     console.log('没记录到开火（检查 #play 是否点了、canvas 是否拿到 pointer lock）');
   } else {
-    console.log('\n #  burst  该发用的锥(MOA)  ×静止圈  备注');
+    console.log('\n #  burst  曲线S(n)  该发用的锥(MOA)  ×静止圈  备注');
     after.log.forEach((f, i) => {
-      console.log(` ${i + 1}  ${f.burst.toFixed(2).padStart(6)}  ${f.ringMoa.toFixed(1).padStart(14)}`
+      console.log(` ${i + 1}  ${String(f.burst).padStart(6)}  ${(f.spreadMoa ?? 0).toFixed(1).padStart(9)}  ${f.ringMoa.toFixed(1).padStart(14)}`
         + `  ${(f.ringMoa / idleMoa).toFixed(2).padStart(7)}x  ${i === 0 ? '← 首发' : ''}`);
     });
     const first = after.log[0];
     console.log(`\n首发 burst=${first.burst.toFixed(2)}，锥 ${first.ringMoa.toFixed(1)} MOA；`
       + `静止圈 ${idleMoa.toFixed(1)} MOA → 相差 ${(first.ringMoa / idleMoa).toFixed(2)}x`);
-    console.log(first.burst >= 0.99
-      ? '  首发吃掉了 1 发后坐（自增在解算之前，见 P331 说明）。'
-      : '  首发没有额外后坐，锥与静止圈一致。');
+    console.log(first.burst === 0
+      ? '  首发 burst=0：锥就是静止圈（P331 已修）。'
+      : '  首发仍带着上一发的账（burst≠0），检查 noteShot 是否在解算之后。');
   }
 } finally {
   await browser.close();
