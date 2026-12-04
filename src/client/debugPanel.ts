@@ -17,7 +17,7 @@ import {
   baseMoa, coneMoa, maxMoa, n95Of, recoveryDelayOf, recoveryRateOf, resetSpreadMoa,
   resetWindowOf, setBaseMoa, setConeMoa, setMaxMoa, setN95, setRecoveryDelay,
   setRecoveryRate, setResetWindow, setBreathGain, setBreathPeriod,
-  setHoldScale, setMovePerMs, setZeroRange, sustainedMoa, weaponTuning, zeroRange,
+  setHoldScale, setMovePerMs, setMoveExponent, setMoveVertical, setZeroRange, sustainedMoa, weaponTuning, zeroRange,
 } from '../shared/weapons.js';
 import { resetReticleTuning, reticleTuning } from '../game/reticle';
 import { cameraSettings, DEFAULT_CAMERA, resetCameraSettings } from '../shared/camera.js';
@@ -87,7 +87,7 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     sendShoulder(r: number, u: number): void;
     sendBloom(v: number): void;
     sendZero(weapon: string, v: number): void;
-    sendBreath(gain: number, period: number, holdScale: number, movePerMs: number): void;
+    sendBreath(gain: number, period: number, holdScale: number, movePerMs: number, moveExponent?: number, moveVertical?: number): void;
     sendMoa(weapon: string, v: {
       base: number; max: number; n95: number;
       delay: number; rate: number; reset: number; cone: number;
@@ -142,18 +142,32 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
   // promise the panel could not keep.
   // P322/P323 (owner: "把影响散布的因素都量化成 MOA，参数放 F1") — the rest of
   // the shooter-side budget, all in MOA so the numbers add up on screen.
+  // P333: seven stance knobs now, and every one of them has to reach the
+  // authority (`dispersion()` runs on both ends). One `pushStance()` instead of
+  // seven copies of the same six-argument call — the previous style silently
+  // dropped the new field at the four call sites it did not know about.
+  const pushStance = (): void => {
+    const t = weaponTuning;
+    net.sendBreath(t.breathGain, t.breathPeriod, t.holdScale, t.movePerMs, t.moveExponent, t.moveVertical);
+  };
   add({ key: 'wp.hold', label: '持枪晃动 ×', min: 0, max: 3, step: 0.05,
     get: () => weaponTuning.holdScale,
-    set: (v) => { setHoldScale(v); net.sendBreath(weaponTuning.breathGain, weaponTuning.breathPeriod, weaponTuning.holdScale, weaponTuning.movePerMs); } });
-  add({ key: 'wp.move', label: '移动 每 m/s MOA', min: 0, max: 30, step: 0.5,
+    set: (v) => { setHoldScale(v); pushStance(); } });
+  add({ key: 'wp.move', label: '移动 走速每m/s MOA', min: 0, max: 60, step: 0.5,
     get: () => weaponTuning.movePerMs,
-    set: (v) => { setMovePerMs(v); net.sendBreath(weaponTuning.breathGain, weaponTuning.breathPeriod, weaponTuning.holdScale, weaponTuning.movePerMs); } });
+    set: (v) => { setMovePerMs(v); pushStance(); } });
+  add({ key: 'wp.moveExp', label: '移动 加速指数 (1=线性)', min: 1, max: 2.5, step: 0.05,
+    get: () => weaponTuning.moveExponent,
+    set: (v) => { setMoveExponent(v); pushStance(); } });
+  add({ key: 'wp.moveVert', label: '移动 竖向倍数', min: 1, max: 2, step: 0.05,
+    get: () => weaponTuning.moveVertical,
+    set: (v) => { setMoveVertical(v); pushStance(); } });
   add({ key: 'wp.breath', label: '呼吸幅度 ±x', min: 0, max: 1, step: 0.01,
     get: () => weaponTuning.breathGain,
-    set: (v) => { setBreathGain(v); net.sendBreath(weaponTuning.breathGain, weaponTuning.breathPeriod, weaponTuning.holdScale, weaponTuning.movePerMs); } });
+    set: (v) => { setBreathGain(v); pushStance(); } });
   add({ key: 'wp.breathT', label: '呼吸周期 (s)', min: 1, max: 12, step: 0.1,
     get: () => weaponTuning.breathPeriod,
-    set: (v) => { setBreathPeriod(v); net.sendBreath(weaponTuning.breathGain, weaponTuning.breathPeriod, weaponTuning.holdScale, weaponTuning.movePerMs); } });
+    set: (v) => { setBreathPeriod(v); pushStance(); } });
   // P324: per-weapon ZERO range — the barrel is only elevated for this distance,
   // past it the rounds fall below the reticle (holdover is the player's job).
   (['carbine', 'rifle', 'smg', 'shotgun'] as const).forEach((w) => {

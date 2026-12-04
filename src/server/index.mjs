@@ -47,7 +47,7 @@ import {
   viewPoint,
   zeroedAimPoint,
 } from '../shared/combat.js';
-import { WEAPONS, WEAPON_ORDER, weaponOf, spreadOffset, spreadRadius, breathFactor, setBreathGain, setBreathPeriod, setHoldScale, setMovePerMs, setZeroRange, zeroRange, PELLET_SEED_STEP, SWITCH_SECONDS, setBloomPerRecoil, setBaseMoa, setMaxMoa, setConeMoa, setN95, setRecoveryDelay, setRecoveryRate, setResetWindow, resetSpreadMoa, baseMoa, maxMoa, coneMoa, n95Of, recoveryDelayOf, recoveryRateOf, resetWindowOf, curveMoa, newSpreadState, noteShot, spreadMoaAt, stepSpread } from '../shared/weapons.js';
+import { WEAPONS, WEAPON_ORDER, weaponOf, spreadOffset, spreadRadius, breathFactor, setBreathGain, setBreathPeriod, setHoldScale, setMovePerMs, setMoveExponent, setMoveVertical, setZeroRange, zeroRange, PELLET_SEED_STEP, SWITCH_SECONDS, setBloomPerRecoil, setBaseMoa, setMaxMoa, setConeMoa, setN95, setRecoveryDelay, setRecoveryRate, setResetWindow, resetSpreadMoa, baseMoa, maxMoa, coneMoa, n95Of, recoveryDelayOf, recoveryRateOf, resetWindowOf, curveMoa, newSpreadState, noteShot, spreadMoaAt, stepSpread } from '../shared/weapons.js';
 import { advanceHours, sanitizeTimePatch, timeMessage, timeStateFromSaved } from '../shared/time.js';
 import {
   ENEMY_ATTACK_COOLDOWN,
@@ -1097,6 +1097,8 @@ function handlePacket(entry, id, raw) {
     setBreathPeriod(Number(msg.p));
     setHoldScale(Number(msg.h));
     setMovePerMs(Number(msg.m));
+    setMoveExponent(Number(msg.e ?? 1));   // P333: older clients omit it
+    setMoveVertical(Number(msg.vg ?? 1));
   } else if (msg.t === 'moa') {
     // P330: per-weapon spread MOA from the F1 panel (base / per-shot recoil /
     // ceiling / pellet cone). `dispersion()` is the same function on both ends,

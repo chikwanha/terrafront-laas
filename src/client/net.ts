@@ -285,8 +285,17 @@ export class Net {
    * runs on BOTH ends, so the slider has to reach the authority or the circle
    * stops describing the real spread.
    */
-  sendBreath(gain: number, period: number, holdScale: number, movePerMs: number) {
-    this.breathPayload = JSON.stringify({ t: 'breath', g: gain, p: period, h: holdScale, m: movePerMs });
+  /**
+   * P333: the stance knobs, all in one packet because `dispersion()` runs on
+   * BOTH ends and a half-synced set would make the drawn circle and the
+   * authoritative hits disagree. `e` = speed exponent, `vg` = vertical gain of
+   * the movement term.
+   */
+  sendBreath(gain: number, period: number, holdScale: number, movePerMs: number,
+    moveExponent = 1, moveVertical = 1) {
+    this.breathPayload = JSON.stringify({
+      t: 'breath', g: gain, p: period, h: holdScale, m: movePerMs, e: moveExponent, vg: moveVertical,
+    });
     if (this.ws?.readyState === 1) this.ws.send(this.breathPayload);
   }
 

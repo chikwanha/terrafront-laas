@@ -240,6 +240,15 @@ export const weaponTuning = {
   breathPeriod: 4,
   holdScale: 1,
   movePerMs: 10,
+  /** P333: cone ∝ v^moveExponent instead of ∝ v — a walk's bob amplitude, its
+   *  step rate AND the shooter's failing upper-body isolation all grow with
+   *  speed, so 3× the speed is ~5.8× the cone, not 3×. Anchored at the walk
+   *  speed, so `movePerMs` keeps meaning "MOA per m/s at 1.8 m/s". */
+  moveExponent: 1.6,
+  /** P333: the vertical axis degrades more than the lateral one. Real running
+   *  shooters' hit patterns stretch in y far more than in x (Kerkhoff et al.,
+   *  J Forensic Sci 2016) because the gait bobs vertically and roll is smaller. */
+  moveVertical: 1.4,
 };
 
 /** Clamp to a range where bloom stays a cone, not a firehose. */
@@ -285,6 +294,19 @@ export function setMovePerMs(v) {
   const n = Number(v);
   weaponTuning.movePerMs = Math.min(30, Math.max(0, Number.isFinite(n) ? n : 10));
   return weaponTuning.movePerMs;
+}
+
+/** P333: how fast the cone grows with speed (1 = straight line). */
+export function setMoveExponent(v) {
+  const n = Number(v);
+  weaponTuning.moveExponent = Math.min(2.5, Math.max(1, Number.isFinite(n) ? n : 1.6));
+  return weaponTuning.moveExponent;
+}
+/** P333: how much wider the vertical axis is than the lateral one. */
+export function setMoveVertical(v) {
+  const n = Number(v);
+  weaponTuning.moveVertical = Math.min(2, Math.max(1, Number.isFinite(n) ? n : 1.4));
+  return weaponTuning.moveVertical;
 }
 
 /**
@@ -610,8 +632,13 @@ export function dispersion(type, ctx = {}) {
   const mech = base * MOA * (ads ? w.adsSpread : 1);
   const hold = (w.hold ?? 0) * weaponTuning.holdScale;
   const breath = hold * ((ctx.breath ?? 1) - 1);
-  const speed = Math.min(Math.max(ctx.speed || 0, 0), PLAYER_SPEED * 2.5);
-  const move = speed * weaponTuning.movePerMs * MOA;
+  // P333: 3.5× the walk speed instead of 2.5× — a sprint is 3× (5.4 m/s) and the
+  // old clamp quietly charged it as 4.5, so the fastest gait was the one the
+  // model under-priced most.
+  const speed = Math.min(Math.max(ctx.speed || 0, 0), PLAYER_SPEED * 3.5);
+  const over = speed / PLAYER_SPEED;
+  const move = speed * weaponTuning.movePerMs * MOA
+    * Math.pow(over, weaponTuning.moveExponent - 1);
   // P332: the burst term is the doc's saturation curve, not `perShot × shots`.
   // `ctx.spreadMoa` is the live clock value (both ends own one); without it we
   // fall back to the closed form so probes and unit maths keep working.
@@ -624,22 +651,33 @@ export function dispersion(type, ctx = {}) {
   // Buckshot adds its own fixed barrel cone, and a pellet can land anywhere in
   // aim ⊕ cone, so the worst case is the LINEAR sum (P148/P162 behaviour kept).
   const pellet = coneMoa(type) * MOA;
-  let aim = Math.hypot(mech, hold + breath, move, bloom);
-  // P332: `max` is the aim disc's hard ceiling. The curve already saturates
-  // there; this clamp only bites when stance layers (hold/breath/move) push the
-  // total past it, so `max` always means what it says on screen.
+  // P333: the cone is an ELLIPSE, not a disc. Everything the body adds is
+  // isotropic, but the movement term is not: a walk bobs vertically far more
+  // than it rolls, so its vertical share is `moveVertical` times its lateral
+  // one. `aim` stays the WORST axis (so the drawn circle still contains every
+  // round) and `aimX`/`aimY` are what `spreadAngles` samples.
+  let body = Math.hypot(mech, hold + breath, bloom);
+  // P333: `max` governs the SHOOTER (hold + breath + recoil), never the gait.
+  // Capping movement too made a low-ceiling gun blind to running — the SMG's
+  // 25 MOA ceiling swallowed a whole walk, so sprinting with it was literally
+  // as accurate as a slow shuffle. Movement is a separate physical channel, so
+  // it adds on top of the capped body term.
   const cap = maxMoa(type);
   let capped = false;
-  if (cap > 0 && aim > cap * MOA) {
-    aim = cap * MOA;
+  if (cap > 0 && body > cap * MOA) {
+    body = cap * MOA;
     capped = true;
   }
+  const aimX = Math.hypot(body, move);
+  const aimY = Math.hypot(body, move * weaponTuning.moveVertical);
+  const aim = Math.max(aimX, aimY);
   return {
     mech, hold, breath, move, bloom, curve, pellet,
+    moveY: move * weaponTuning.moveVertical,
     // P332: `recoil` is the pre-P332 name of the burst term. Kept as an alias so
     // older debug readers keep printing a number instead of `undefined`.
     recoil: bloom,
-    aim, total: aim + pellet, cap, capped,
+    aimX, aimY, aim, total: aim + pellet, cap, capped,
   };
 }
 
@@ -718,30 +756,35 @@ export function spreadBasis(dx, dy, dz, out = [0, 0, 0, 0, 0, 0]) {
 export function spreadAngles(type, seed, ctx = {}) {
   const w = weaponOf(type);
   const coneR = pelletConeRadius(type);
+  // P333: sample the aim error on the ELLIPSE the budget describes (`aimX`
+  // lateral, `aimY` vertical) rather than on a disc of the worst axis. The
+  // drawn circle is still `spreadRadius`, so every round stays inside it; what
+  // changed is that a moving shot is now more likely to miss HIGH or LOW.
+  const disp = dispersion(type, ctx);
+  const aimX = disp.aimX;
+  const aimY = disp.aimY;
   if (coneR > 0) {
     // Shotgun: aim centre from the shared shot seed, fixed cone per pellet.
     const aimSeed = (seed - (ctx.pellet || 0) * PELLET_SEED_STEP) | 0;
-    const aimR = aimRadius(type, ctx);
     const [au, av] = hash2(aimSeed);
     const [cu, cv] = hash2((aimSeed ^ (ctx.pellet || 0)) * 31 + 0x5bf03635);
     const aa = au * Math.PI * 2;
     const ca = cu * Math.PI * 2;
-    const ar = aimR * Math.sqrt(av);
+    const ar = Math.sqrt(av);
     const cr = coneR * Math.sqrt(cv);
     // Vector sum of the two discs; worst case |ar + cr| = spreadRadius.
     return [
-      Math.cos(aa) * ar + Math.cos(ca) * cr,
-      Math.sin(aa) * ar + Math.sin(ca) * cr,
+      Math.cos(aa) * ar * aimX + Math.cos(ca) * cr,
+      Math.sin(aa) * ar * aimY + Math.sin(ca) * cr,
     ];
   }
-  const s = spreadRadius(type, ctx);
-  if (!s) return [0, 0];
+  if (!aimX && !aimY) return [0, 0];
   const [u, v] = hash2(seed);
   const a = u * Math.PI * 2;
   // sqrt keeps the area uniform; without it shots crowd the centre.
-  const r = s * Math.sqrt(v);
-  const rndX = Math.cos(a) * r;
-  const rndY = Math.sin(a) * r;
+  const r = Math.sqrt(v);
+  const rndX = Math.cos(a) * r * aimX;
+  const rndY = Math.sin(a) * r * aimY;
   // P319 (owner: "连发走'之'字可以考虑加入") — sustained fire walks a SERPENTINE
   // inside the same disc instead of re-rolling an independent random point per
   // shot: rows alternate left→right / right→left while climbing, which is what
@@ -752,8 +795,12 @@ export function spreadAngles(type, seed, ctx = {}) {
   const burst = Math.min(Math.max(ctx.burst || 0, 0), 8);
   const blend = Math.min(1, burst / 2) * 0.85;
   if (blend > 0 && ctx.shot) {
-    const path = serpentineOffset(s, ctx.shot);
-    return [rndX + (path[0] - rndX) * blend, rndY + (path[1] - rndY) * blend];
+    // The "之" path lives on a UNIT disc now and is stretched onto the ellipse,
+    // so its rows still climb the full height of a moving cone.
+    const path = serpentineOffset(1, ctx.shot);
+    const px = path[0] * aimX;
+    const py = path[1] * aimY;
+    return [rndX + (px - rndX) * blend, rndY + (py - rndY) * blend];
   }
   return [rndX, rndY];
 }

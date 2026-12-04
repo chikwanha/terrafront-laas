@@ -124,6 +124,13 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P333 — 移动散布按现实重标（user: "移动影响的MOA因素有按照现实吗？现在感觉好像有点小" → 选方案 1）** DONE.
+- 现实侧能查到的只有"倍数与方向"，没有一个"移动射击 = XX MOA"的实测值：美陆军 24 人实验（Applied Ergonomics 2023）静态 MRE 每 +1 cm 动态 +0.66 cm，且慢/中/快三档速度对精度无显著影响；Kerkhoff 2016（J Forensic Sci）跑步 vs 站立散布显著变大、**竖向劣化大于横向**；实战射手经验法则"移动时按远 1.5 倍距离的瞄准图"。把上述换成 MOA 是建模选择（我们的推导，非实测）。
+- 落地：`move = v·movePerMs·(v/1.8)^(moveExponent−1)`，走 1.8 m/s 仍是 18 MOA，冲刺 5.4 → 104 MOA；速度钳位从 2.5× 放宽到 3.5×（冲刺不再被当 4.5）；竖向 ×`moveVertical`(1.4)，`aimX/aimY` 椭圆采样（圈仍画最差轴，弹着不越界）。
+- 修一处耦合：`max` 上限**只压姿态（持枪/呼吸/连发），不再压移动**——SMG 的上限 25 MOA 会把整个走路吃掉，冲刺与慢走一样准。
+- 结果（卡宾）：站 5.6 / 走 25.8 / 快走 3.6 m/s 76.6 / 冲刺 146.3 MOA；霰弹冲刺 191（含 45 弹丸锥）。
+- F1 新增 `wp.moveExp`（加速指数 1–2.5）、`wp.moveVert`（竖向倍数 1–2），`sendBreath` 扩成六参数并改成单一 `pushStance()` 免得漏同步；两端同源。
+
 **P331 — 首发为什么不在静止圈里（user: "为什么首发不是按散布圈？"）** 已查清并在 P332 修掉（选了方案 ⒜）。
 - 现象（当时用户 F1 调参：后坐 100 MOA/发、上限 150）：静止圈 **1.27 px = 6.4 MOA**，首发实际用的锥 **100.2 MOA（15.6 倍）**。
 - 根因：`me.burst += 1` 在 `launchLocalRound()` **之前**（`TerrafrontGame` 开火分支），服务端 `player.burst = min(8,+1)` 也在 `fire(player)` 之前 —— 两侧同序，所以不是同步问题，是**首发天生吃掉 1 发后坐**；而准星圈按 `burst = 0` 画。
