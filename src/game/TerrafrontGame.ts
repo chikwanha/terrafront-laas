@@ -19,6 +19,7 @@ import {
   shoulderPoint,
   resetHolsterGate,
   stepHolsterGate,
+  solveLaunchDir,
   viewPoint,
   weaponClipDistance,
 } from '../shared/combat.js';
@@ -133,6 +134,33 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   const crosshairEl = el('crosshair');
   const statsEl = el('stats');
 
+  // ---------------------------------------------------------------- debug drawer
+  /** F2 debug drawer. One switch so far: force every round (and every pellet) to
+   *  draw a tracer streak, so a burst can be read end to end while tuning
+   *  ballistics/spread. Persisted so a reload keeps the state. */
+  const dbgPanel = el('dbgpanel');
+  const dbgTracersEl = el('dbg-tracers') as HTMLInputElement;
+  const DBG_KEY = 'tf.debug.allTracers';
+  let debugAllTracers = false;
+  try {
+    debugAllTracers = localStorage.getItem(DBG_KEY) === '1';
+  } catch {
+    debugAllTracers = false;
+  }
+  dbgTracersEl.checked = debugAllTracers;
+  dbgTracersEl.addEventListener('change', () => {
+    debugAllTracers = dbgTracersEl.checked;
+    try {
+      localStorage.setItem(DBG_KEY, debugAllTracers ? '1' : '0');
+    } catch {
+      // private mode / storage disabled: the switch still works for this session
+    }
+  });
+  const toggleDebugPanel = (): boolean => {
+    dbgPanel.classList.toggle('hidden');
+    return !dbgPanel.classList.contains('hidden');
+  };
+
   let toastTimer = 0;
   /** P314: traced crosshair range, mirrored for the reticle (see hudTick). */
   let crosshairDist = 0;
@@ -236,6 +264,8 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   const muzzleWorld = new Vector3();
   const muzzleUplink = new Vector3();
   const shotDir = new Vector3();
+  /** P314g: solved launch direction (see launchLocalRound). */
+  const shotDirOut = [0, 0, 0];
   const shotEnd = new Vector3();
   const camAnchor = [0, 0, 0];
   const camGoal = new Vector3();
@@ -491,15 +521,23 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       controls.yaw, controls.pitch, boom, refreshTargets());
     aimPoint(view, aimWorld);
     meAvatar.getMuzzleWorld(muzzleWorld);
-    shotDir.set(aimWorld[0] - muzzleWorld.x, aimWorld[1] - muzzleWorld.y, aimWorld[2] - muzzleWorld.z).normalize();
     const w = weaponOf(weaponType);
     const n = w.mag - mag + 1;
-    const baseX = shotDir.x;
-    const baseY = shotDir.y;
-    const baseZ = shotDir.z;
+    // P314g: spread is laid out in the TARGET PLANE and solved through gravity
+    // + drag, exactly like the authority (see server fire()). The old code
+    // jittered the BARREL and let the arc fall where it wanted, which put the
+    // whole pattern below the circle at range.
+    const aimDist = Math.hypot(
+      aimWorld[0] - muzzleWorld.x,
+      aimWorld[1] - muzzleWorld.y,
+      aimWorld[2] - muzzleWorld.z,
+    );
+    const baseX = (aimWorld[0] - muzzleWorld.x) / Math.max(1e-3, aimDist);
+    const baseY = (aimWorld[1] - muzzleWorld.y) / Math.max(1e-3, aimDist);
+    const baseZ = (aimWorld[2] - muzzleWorld.z) / Math.max(1e-3, aimDist);
     const pellets = w.pellets || 1;
     const seed = Math.floor(performance.now() * 1000);
-    const tracerRule = pellets > 1 ? n % 3 === 0 : n % 4 === 0 || n > w.mag - 3;
+    const tracerRule = debugAllTracers ? true : pellets > 1 ? n % 3 === 0 : n % 4 === 0 || n > w.mag - 3;
     for (let p = 0; p < pellets; p++) {
       const [sx, sy, sz] = spreadOffset(weaponType, seed + p * PELLET_SEED_STEP, {
         aiming: controls.aiming,
@@ -509,7 +547,14 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
         breath: breathFactor(me.id),
         pellet: p,
       }, [baseX, baseY, baseZ]);
-      shotDir.set(baseX + sx, baseY + sy, baseZ + sz).normalize();
+      solveLaunchDir(
+        muzzleWorld.x, muzzleWorld.y, muzzleWorld.z,
+        aimWorld[0] + sx * aimDist,
+        aimWorld[1] + sy * aimDist,
+        aimWorld[2] + sz * aimDist,
+        w.speed, w.drag, shotDirOut,
+      );
+      shotDir.set(shotDirOut[0], shotDirOut[1], shotDirOut[2]);
       tracers.launch(muzzleWorld, shotDir, w.speed, 0, tracerRule, w.drag);
     }
   };
@@ -535,6 +580,23 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   // before it. `__tf` survives for the whole session.
   (window as unknown as { __tf?: Record<string, unknown> }).__tf = {
     me, netDebug, net, xhair: xhairDbg, holes: bulletHoles, camera, shotLog,
+    // F2 debug drawer, scriptable for probes: `__tf.debug.allTracers(true)`.
+    debug: {
+      allTracers: (v?: boolean) => {
+        if (typeof v === 'boolean') {
+          debugAllTracers = v;
+          dbgTracersEl.checked = v;
+          try { localStorage.setItem(DBG_KEY, v ? '1' : '0'); } catch { /* ignore */ }
+        }
+        return debugAllTracers;
+      },
+      panel: (v?: boolean) => {
+        // `true` = open. With no argument, flip whatever is on screen.
+        const hidden = dbgPanel.classList.contains('hidden');
+        if ((typeof v === 'boolean' ? v : hidden) === hidden) toggleDebugPanel();
+        return !dbgPanel.classList.contains('hidden');
+      },
+    },
   };
   let wasAlive = true;
   let netAccum = 0;
@@ -548,6 +610,11 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     else if (e.code === 'Digit4') requestWeapon('shotgun');
     else if (e.code === 'KeyR') {
       if (controls.reload) startLocalReload();
+    }
+    else if (e.code === 'F2') {
+      // Browser eats F2 for rename in some contexts; nothing else here uses it.
+      e.preventDefault();
+      toast(toggleDebugPanel() ? '调试面板：开' : '调试面板：关');
     }
   };
   window.addEventListener('keydown', onKey);

@@ -672,6 +672,95 @@ export function stepBallistics(p, dt) {
   p.vy -= halfGravity;
 }
 
+/**
+ * Time for a round to travel `dist` metres at muzzle speed `v0` with quadratic
+ * drag `k`. Closed form of the drag-only ODE (speed v0/(1+k·v0·t),
+ * displacement ln(1+k·v0·t)/k) inverted for t.
+ */
+export function flightTimeFor(dist, v0, k = DRAG_K) {
+  if (!(v0 > 0)) return 0;
+  if (!(k > 0)) return dist / v0;
+  return Math.expm1(k * dist) / (k * v0);
+}
+
+/**
+ * P314g (owner: "子弹要按准星圈的范围命中，算好抛物线和空气阻力") — the launch
+ * direction that puts the round ON the aim point, gravity and drag included.
+ *
+ * Before this the barrel was pointed straight at the crosshair, so the arc
+ * always fell short of it: at 500 m a carbine's round drops ~2.7 m (≈8× the
+ * whole reticle circle), and every impact sat below the circle the player was
+ * told to trust. Now the barrel is elevated by the ballistic solution, so the
+ * centre of the pattern lands exactly where the crosshair points.
+ *
+ * Solved by fixed-point iteration on the launch direction: start from the
+ * analytic drop guess (½·g·t² over the slant range), integrate with the SAME
+ * `stepBallistics` the server and clients replay, measure the miss, and add the
+ * miss/distance angle back. Two refinements are enough to converge below a
+ * centimetre at 500 m (the map's whole range).
+ *
+ * `out` receives the unit direction. Returns `out`.
+ */
+export function solveLaunchDir(ox, oy, oz, tx, ty, tz, speed, drag, out, iters = 3) {
+  let dx = tx - ox;
+  let dy = ty - oy;
+  let dz = tz - oz;
+  const dist = Math.hypot(dx, dy, dz);
+  if (!(dist > 1e-3) || !(speed > 0)) {
+    out[0] = 0; out[1] = 0; out[2] = -1;
+    return out;
+  }
+  dx /= dist; dy /= dist; dz /= dist;
+  // The crossing plane must contain the TARGET, so it is measured along the
+  // straight origin→target line (fixed), not along the current barrel
+  // direction — otherwise the plane tilts with every correction and the
+  // residual never fully closes.
+  const ax = dx, ay = dy, az = dz;
+  // analytic first guess: raise the barrel by the drop the arc will accumulate
+  const t0 = flightTimeFor(dist, speed, drag);
+  dy += (0.5 * GRAVITY * t0 * t0) / dist;
+  let l = Math.hypot(dx, dy, dz) || 1;
+  dx /= l; dy /= l; dz /= l;
+
+  const p = { x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, drag };
+  for (let it = 0; it < iters; it++) {
+    p.x = ox; p.y = oy; p.z = oz;
+    p.vx = dx * speed; p.vy = dy * speed; p.vz = dz * speed;
+    const t = flightTimeFor(dist, speed, drag);
+    const steps = 48;
+    const dt = Math.max(1e-3, (t * 1.15) / steps);
+    let px = p.x, py = p.y, pz = p.z;
+    let prevAlong = 0;
+    for (let i = 0; i < steps * 4; i++) {
+      px = p.x; py = p.y; pz = p.z;
+      stepBallistics(p, dt);
+      // arc length along the current aim is what "reaching the target" means
+      const along = (p.x - ox) * ax + (p.y - oy) * ay + (p.z - oz) * az;
+      if (along >= dist) {
+        // Interpolate back to the plane crossing. Without this the measured
+        // "miss" is the position one whole step PAST the target (31 m at 500 m
+        // with the coarse solve step), and the corrector chases its own
+        // overshoot — the solved barrel ended up metres off at long range.
+        const span = along - prevAlong;
+        const f = span > 1e-9 ? (dist - prevAlong) / span : 1;
+        p.x = px + (p.x - px) * f;
+        p.y = py + (p.y - py) * f;
+        p.z = pz + (p.z - pz) * f;
+        break;
+      }
+      prevAlong = along;
+    }
+    const mx = (tx - p.x) / dist;
+    const my = (ty - p.y) / dist;
+    const mz = (tz - p.z) / dist;
+    dx += mx; dy += my; dz += mz;
+    l = Math.hypot(dx, dy, dz) || 1;
+    dx /= l; dy /= l; dz /= l;
+  }
+  out[0] = dx; out[1] = dy; out[2] = dz;
+  return out;
+}
+
 export function stepRound(r, dt, targets, out = shotOut) {
   const ox = r.x;
   const oy = r.y;

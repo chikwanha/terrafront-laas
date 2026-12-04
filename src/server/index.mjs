@@ -40,6 +40,7 @@ import {
   setMuzzleOffset,
   setShoulderOffset,
   shotOut,
+  solveLaunchDir,
   stepRound,
   viewPoint,
 } from '../shared/combat.js';
@@ -482,6 +483,18 @@ function fire(player) {
   // inside the tick loop — an uncaught exception with the whole room attached.
   let headRound = null;
   let headX = dx, headY = dy, headZ = dz;
+  // P314g: the reticle circle is a promise about WHERE THE ROUNDS LAND, so the
+  // spread is laid out in the TARGET PLANE at the traced range (metres), and
+  // each pellet's barrel direction is solved through gravity + drag back to
+  // that point. Pointing the barrel with an angular jitter, as before, let the
+  // arc fall below the circle: at 500 m the drop is ~2.7 m, eight times the
+  // whole circle. Now the pattern is centred on the crosshair by construction.
+  const aimDist = Math.hypot(
+    aimScratch[0] - muzzleOut[0],
+    aimScratch[1] - muzzleOut[1],
+    aimScratch[2] - muzzleOut[2],
+  );
+  const dirOut = [0, 0, 0];
   // P150m: every pellet's launched direction goes on the wire so remote
   // clients can fan the tracer volley out exactly where the authority flies.
   const pelletDirs = [];
@@ -494,19 +507,28 @@ function fire(player) {
     scope.pellet = p;
     const [sx, sy, sz] = spreadOffset(player.weapon,
       player.lastFire * 1000 + p * PELLET_SEED_STEP + roundId, scope, [dx, dy, dz]);
-    const pdx = dx + sx, pdy = dy + sy, pdz = dz + sz;
-    const pl = Math.hypot(pdx, pdy, pdz) || 1;
-    if (p === 0) { headX = pdx / pl; headY = pdy / pl; headZ = pdz / pl; }
-    pelletDirs.push([+ (pdx / pl).toFixed(5), + (pdy / pl).toFixed(5), + (pdz / pl).toFixed(5)]);
+    // angular jitter × range = lateral offset in the target plane (metres)
+    solveLaunchDir(
+      muzzleOut[0], muzzleOut[1], muzzleOut[2],
+      aimScratch[0] + sx * aimDist,
+      aimScratch[1] + sy * aimDist,
+      aimScratch[2] + sz * aimDist,
+      w.speed, w.drag, dirOut,
+    );
+    const pdx = dirOut[0];
+    const pdy = dirOut[1];
+    const pdz = dirOut[2];
+    if (p === 0) { headX = pdx; headY = pdy; headZ = pdz; }
+    pelletDirs.push([+pdx.toFixed(5), +pdy.toFixed(5), +pdz.toFixed(5)]);
     const round = {
       id: roundId++,
       owner: player.id,
       x: muzzleOut[0],
       y: muzzleOut[1],
       z: muzzleOut[2],
-      vx: pdx / pl * w.speed,
-      vy: pdy / pl * w.speed,
-      vz: pdz / pl * w.speed,
+      vx: pdx * w.speed,
+      vy: pdy * w.speed,
+      vz: pdz * w.speed,
       drag: w.drag,
       damage: w.damage,
       weapon: player.weapon,

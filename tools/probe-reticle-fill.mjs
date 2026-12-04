@@ -61,9 +61,12 @@ const res = await page.evaluate(() => {
 const ratios = res.map((x) => x.d / Math.max(1e-3, x.r)).sort((a, b) => a - b);
 const mean = ratios.reduce((s, x) => s + x, 0) / Math.max(1, ratios.length);
 const ringMax = Math.max(...rings);
+const cx = res.reduce((s, x) => s + x.dx, 0) / Math.max(1, res.length);
+const cy = res.reduce((s, x) => s + x.dy, 0) / Math.max(1, res.length);
 console.log(JSON.stringify({
   shots: res.length,
   ringDuringBurst: [+rings[0].toFixed(2), +ringMax.toFixed(2)],
+  centroidPx: [+cx.toFixed(2), +cy.toFixed(2)],
   offsetPx: res.map((x) => +x.d.toFixed(2)),
   ringPxAtImpact: res.map((x) => +x.r.toFixed(2)),
   offsetOverRingMean: +mean.toFixed(2),

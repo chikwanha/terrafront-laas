@@ -83,6 +83,26 @@
       }
       #errlog b { display: block; margin-bottom: 4px; color: #ff7a45; font: 600 11px/1.4 system-ui, sans-serif; letter-spacing: 0.06em; }
 
+      /* Debug drawer (F2). Lives outside #hud so it is still clickable while the
+       * menu is up and is not clipped by the 16:9 HUD frame. */
+      #dbgpanel {
+        position: fixed; left: 18px; top: 50%; transform: translateY(-50%); z-index: 35;
+        padding: 10px 12px 11px; border-radius: 10px; pointer-events: auto;
+        background: rgba(10, 16, 22, 0.86); border: 1px solid rgba(255, 255, 255, 0.16);
+        color: #cfdbe4; font: 12px/1.7 ui-monospace, SFMono-Regular, Menlo, monospace;
+        box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45); user-select: none;
+      }
+      #dbgpanel .dbg-title {
+        margin-bottom: 6px; color: #ffcf6b; font: 600 10px/1 system-ui, sans-serif;
+        letter-spacing: 0.16em; text-transform: uppercase;
+      }
+      #dbgpanel label {
+        display: flex; align-items: center; gap: 7px; cursor: pointer;
+        padding: 2px 0; white-space: nowrap;
+      }
+      #dbgpanel input { accent-color: #ffcf6b; margin: 0; cursor: pointer; }
+      #dbgpanel .dbg-hint { margin-top: 6px; color: #7f8d99; font-size: 10px; }
+
       /* F9 in-game recorder badge. Lives outside #hud so it survives the menu. */
       #rec-indicator {
         position: fixed; left: 50%; top: 18px; transform: translateX(-50%); z-index: 40;
@@ -241,7 +261,7 @@
         <ul>
           <li><b>左摇杆 / WASD</b> — 移动（相对镜头）</li>
           <li><b>右摇杆 / 鼠标</b> — 瞄准并转向（点画面锁定鼠标）</li>
-          <li><b>左键 / RT</b> — 射击　<b>R / X</b> — 换弹　<b>Shift</b> — 冲刺　<b>F</b> — 手电筒　<b>F9</b> — 录制 / 停止（自动下载 MP4）</li>
+          <li><b>左键 / RT</b> — 射击　<b>R / X</b> — 换弹　<b>Shift</b> — 冲刺　<b>F</b> — 手电筒　<b>F9</b> — 录制 / 停止（自动下载 MP4）　<b>F2</b> — 调试面板</li>
           <li><b>手柄</b> — 左摇杆走、右摇杆瞄、RT 开火、X 换弹</li>
           <li><b>触屏</b> — 左虚拟摇杆移动、右虚拟摇杆瞄准、按钮开火/机瞄/换弹/换枪/手电/冲刺</li>
         </ul>
@@ -250,6 +270,12 @@
     </div>
 
     <div id="errlog"></div>
+
+    <div id="dbgpanel" class="hidden">
+      <div class="dbg-title">Debug</div>
+      <label><input type="checkbox" id="dbg-tracers" /><span>全部曳光弹</span></label>
+      <div class="dbg-hint">F2 开合</div>
+    </div>
 
     <div id="hud" class="hidden">
       <div id="stats"></div>
