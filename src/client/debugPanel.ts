@@ -119,7 +119,7 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     });
 
   // --- ballistics / mount ----------------------------------------------------
-  add({ key: 'wp.bloom', label: 'bloom 常数', min: 0, max: 1, step: 0.005,
+  add({ key: 'wp.bloom', label: 'bloom 常数', min: 0, max: 3, step: 0.005,
     get: () => weaponTuning.bloomPerRecoil,
     set: (v) => { setBloomPerRecoil(v); net.sendBloom(v); } });
   add({ key: 'muzzle.right', label: '枪口 右向 (m)', min: -1.2, max: 1.2, step: 0.01,

@@ -124,6 +124,15 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P316 — 恢复"底部顶点为轴心向上生长" + 让最大散布重新看得见（user: "散布圈没有了之前我要求的从底部顶点为轴心外扩放大的设定了？另外最大散布好像也没按照之前？"）。** DONE.
+- **为什么"没了"**：P314f 把圈做成"= 真实锥 1:1、无放大、无下限"，而卡宾 2.5 MOA 在 56° FOV/720p 下只有 **0.23px**；同时 `--base` 被写成半径本身，P314e 的底部锚点被退化成了居中。两条旧设定一起消失，圈实质不可见。
+- **owner 的两个选择**（已问过，非我代选）：① 可见度 = "连射时才张开"；② 锚点 = "锚点 + 弹着居中"（明确接受扫射时圈的下半部分罩不住弹着）。
+- **锚点**：`--base` 固定 **0px** → 圆的**最低顶点钉在准星点**，半径变大时整圆向上生长（`::before` 的 top = `-2r`，实测 firing 时 ring box `4.95×4.95 @ y=-4.96`，底边正好 0）。站姿/走路圈仍亚像素且淡出，所以锚点只在张开时可见。
+- **最大散布**：这是**玩法数值改动**，不是准星放大——`BLOOM_PER_RECOIL` 0.75 → **2.0**（`setBloomPerRecoil` 上限 1→3，F1 面板滑块同步 0–3）。首发仍是机械精度（卡宾 0.25px），满 8 发 bloom ×17 时实测 **4.7–5.7px**（旧 1.3–2.0px）。弹着是真的散开，圈仍是 `spread × pxPerRad`。
+- 四枪站姿（720p）：卡宾 0.25 / MARKSMAN 0.14 / SMG 0.22 / **BREACH 9.04**（霰弹是弹丸锥 0.013 rad，与 bloom 无关）。
+- **坑**：`debug-settings.json`（gitignore）里存着旧的 `"wp.bloom": 0.8`，会覆盖 ship 默认值——不改它新数值永远不生效。已改成 2。
+- 截图 `shots/p316-spray-anchor.png`、`shots/p316-spray.png`、`shots/p316-idle/walk/ads.png`；探针 `tools/probe-crosshair.mjs`（环形盒几何）、`tools/probe-reticle-shots.mjs`、`tools/probe-reticle-weapons.mjs`。
+
 **P315 — F2 调试抽屉 + "全部曳光弹"开关（user: "增加一个调试勾选项，勾上后所有子弹都是曳光弹"）。** DONE.
 - `index.html` 新增固定面板 `#dbgpanel`（默认隐藏，`F2` 开合，`左中`位置、`z-index 35` 在菜单之上，所以不进游戏也能点）。目前一个勾选项：**全部曳光弹**，状态写 `localStorage['tf.debug.allTracers']`，刷新后保留。
 - 作用点只有一处：`launchLocalRound()` 的 `tracerRule`。默认规则仍是"霰弹每 3 发 / 其它每 4 发 + 弹匣最后 2 发"，勾上后**每一发（霰弹的 9 颗弹丸各自）都强制 tracer**。服务器弹道/判定完全不受影响——这是纯视觉开关。

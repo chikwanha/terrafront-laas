@@ -154,8 +154,16 @@ export const WEAPON_ORDER = ['carbine', 'rifle', 'smg', 'shotgun'];
  * sustained plateaus ×1.3-2.4. Spray visibly opens up, and burst discipline
  * (short bursts + pauses) is the compensation skill, as designed.
  * P209 rebake (20261130_015105 export): 0.25 → 0.75, the user-tuned live value.
+ *
+ * P316 (owner: "最大散布好像也没按照之前" — the honest 1:1 ring made a carbine's
+ * full dump only 1.3-2.0 px at 720p, i.e. the circle was effectively gone):
+ * 0.75 → 2.0. The owner's call was "连射时才张开": the FIRST shot stays at the
+ * mechanical cone (sub-pixel, laser), sustained fire now opens the real cone to
+ * ~5 px on the carbine (~×17 at burst 8) so the reticle has something to draw
+ * and the rounds genuinely spread. This is a GAMEPLAY spread change, not a
+ * reticle gain — the circle is still exactly `spread * pxPerRad`.
  */
-export const BLOOM_PER_RECOIL = 0.75;
+export const BLOOM_PER_RECOIL = 2.0;
 
 /**
  * P213g: live copy of the bloom constant for the F1 debug panel. The panel
@@ -169,7 +177,7 @@ export const weaponTuning = { bloomPerRecoil: BLOOM_PER_RECOIL };
 /** Clamp to a range where bloom stays a multiplier, not a firehose. */
 export function setBloomPerRecoil(v) {
   const n = Number(v);
-  weaponTuning.bloomPerRecoil = Math.min(1, Math.max(0, Number.isFinite(n) ? n : BLOOM_PER_RECOIL));
+  weaponTuning.bloomPerRecoil = Math.min(3, Math.max(0, Number.isFinite(n) ? n : BLOOM_PER_RECOIL));
   return weaponTuning.bloomPerRecoil;
 }
 

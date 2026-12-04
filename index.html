@@ -128,13 +128,15 @@
        * instead of pinning to a 2 px floor. Border alpha 0.26 → 0.35: at the
        * new floor radius the ring was being swallowed by the tick roots. */
       /* P314f (owner: "子弹散布没有按照散布圈分布"): the ring's radius is now the
-       * cone's exact projection — no legibility gain, no px floor — and
-       * TerrafrontGame pins --base to that same radius, which collapses the
-       * P314e bottom-anchored layout back onto the CENTRED one: a cone is
-       * centred on the aim ray, so the holes fill the circle. Below 1.2 px the
-       * ring is faded out (--ring-a: 0): a 2 px blob would claim spread the
+       * cone's exact projection — no legibility gain, no px floor — and below
+       * 1.2 px it is faded out (--ring-a: 0): a 2 px blob would claim spread the
        * gun does not have. Legibility lives in the ticks, which keep a 2.5 px
-       * minimum and grow with the radius. */
+       * minimum and grow with the radius.
+       * P316 (owner: "散布圈没有了…底部顶点为轴心外扩"): --base is pinned to 0, so the
+       * ring's LOWEST VERTEX sits on the aim point and the circle grows UPWARD
+       * out of it — the muzzle-climb read the owner asked for. The cone is
+       * centred on the aim ray, so during bloom the lower half of the group is
+       * outside the ring's bottom edge; that trade is the owner's call. */
       #crosshair { position: absolute; left: 50%; top: 50%; width: 0; height: 0; --gap: 11px; --tick: 7px; --base: 2px; --ring-a: 0.38; }
       #crosshair i { position: absolute; display: block; background: rgba(255, 255, 255, 0.88); box-shadow: 0 0 2px rgba(0, 0, 0, 0.85); }
       /* top tick rides the top vertex */

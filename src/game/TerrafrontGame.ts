@@ -678,10 +678,11 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
    * does not have. Honest and, at these MOA values, correct: a carbine at 8 m
    * really does put every round through one hole.
    *
-   * The P314e bottom-vertex anchor is dropped with it: a cone is centred on the
-   * aim ray, so a circle pinned 2 px below the crosshair could never match the
-   * holes. --base is still written, but as the radius itself, which makes the
-   * pinned-bottom layout degenerate into the centred one (see index.html). */
+   * The bottom-vertex anchor (P314e) briefly degenerated into a centred circle
+   * under P314f, and P316 restores it for real: `--base` is pinned to 0 (the aim
+   * point) and the ring grows upward out of it. In exchange the lowest half of
+   * the cone falls outside the ring during bloom — the owner's explicit call
+   * ("锚点+弹着居中") after being shown that the two cannot both hold. */
   /** below this the ring is not drawn at all: a sub-2 px "circle" is a blob
    *  that claims dispersion the weapon does not have. Ticks carry legibility. */
   const RETICLE_MIN_RING_PX = 1.2;
@@ -746,9 +747,13 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     const tickPx = Math.min(7, Math.max(2.5, 1.6 + radiusPx * 0.38));
     crosshairEl.style.setProperty('--gap', `${radiusPx.toFixed(2)}px`);
     crosshairEl.style.setProperty('--tick', `${tickPx.toFixed(2)}px`);
-    // --base == radius makes the bottom-pinned layout degenerate into a
-    // CENTRED circle, which is where the cone actually is (index.html).
-    crosshairEl.style.setProperty('--base', `${radiusPx.toFixed(2)}px`);
+    // P316 (owner: "散布圈没有了…底部顶点为轴心外扩"): the ring's BOTTOM VERTEX is
+    // pinned to the aim point and the circle grows UPWARD out of it, which reads
+    // as muzzle climb. Consequences, accepted by the owner: the cone is centred
+    // on the aim ray, so during bloom the lower half of the group sits outside
+    // the circle's bottom edge. Idle/walk rings stay sub-pixel and are faded,
+    // so the anchor is only ever seen on a grown circle.
+    crosshairEl.style.setProperty('--base', '0px');
     crosshairEl.style.setProperty(
       '--ring-a',
       radiusPx >= RETICLE_MIN_RING_PX ? '0.38' : '0',
