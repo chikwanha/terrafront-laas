@@ -463,6 +463,17 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
   add({ key: 'fire.raiseMs', label: '抬枪到可开火 (ms)', min: 20, max: 400, step: 5, persist: false,
     get: () => game.raiseReadyMs(),
     set: (v) => { game.setRaiseReady(v / 1000); } });
+  // P335 (owner: "开火门控有按角色武器指向到准星吗？灵敏度阈值放 F1") — the
+  // SECOND gate: how far the body may lag the crosshair and still fire. It
+  // compares the BODY yaw (where the rifle is carried) with the VIEW yaw (where
+  // the crosshair points), not the muzzle: inside the window the upper-body IK
+  // keeps the gun on the crosshair, past it the shot would leave the shoulder
+  // pointing somewhere else. Upstream hard-coded 0.85 rad (~48.7 deg); 180
+  // disables the gate entirely (any turn rate is "aimed"), 5 forces you to face
+  // the target before the trigger works.
+  add({ key: 'fire.faceGate', label: '开火 朝向容差 (°)', min: 5, max: 180, step: 1, persist: false,
+    get: () => game.faceGateDeg(),
+    set: (v) => { game.setFaceGateDeg(v); } });
   // Vegetation shadow budget — the single biggest frame-time knob in the build
   // (each cascade crop is one draw call per pool/ring, and shadows were ~2/3 of
   // the 1100 draws/frame). 1 = nearest cascade only, 4 = upstream look.

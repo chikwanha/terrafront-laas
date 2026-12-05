@@ -121,6 +121,10 @@ export interface TerrafrontGame {
   /** Trigger-to-first-round posture gate, seconds. 0.07 = responsive, 0.22 = upstream. */
   raiseReadyMs(): number;
   setRaiseReady(seconds: number): void;
+  /** P335: how far the BODY may lag the crosshair and still pull the trigger,
+   *  in degrees. Upstream hard-coded 0.85 rad (~48.7 deg); 180 = gate off. */
+  faceGateDeg(): number;
+  setFaceGateDeg(deg: number): void;
   refs: Record<string, unknown>;
 }
 
@@ -174,6 +178,9 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
    *  the MOA budget so the F1 panel can print where the cone comes from. */
   const xhairDbg = {
     gap: 0, spread: 0, pxPerRad: 0, tick: 0, ring: false, burst: 0, dist: 0,
+    /** P335: body-vs-crosshair lag in degrees and whether the trigger gate is
+     *  open — read by the face-gate probe and by the panel row's live label. */
+    faceDeg: 0, faceOk: false,
     /** P324: zero range of the held weapon and how far the last round was
      *  allowed to compensate for (min(aimDist, zero)), plus the barrel tilt
      *  above the sight line in MOA. */
@@ -252,6 +259,14 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
    * shouldered. `setRaiseReady` writes both.
    */
   let raiseReady = 0.1;
+  /**
+   * P335: the second half of the trigger gate — how far the body (and the gun
+   * it carries) may lag the crosshair and still fire, in radians. This is the
+   * upstream constant 0.85 rad (~48.7 deg) made live: it is the "turn without
+   * the rifle" window, not a muzzle-to-reticle check (the upper-body IK keeps
+   * the gun on the crosshair inside it; see P213).
+   */
+  let faceGateRad = 0.85;
   /** Sling time. Kept exactly where upstream had it (0.22 s / 2) so a quick
    *  re-press still starts from a low gun instead of a stale shoulder. */
   const RAISE_DROP = 0.11;
@@ -949,7 +964,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     const mx = rx * controls.move.x + fx * controls.move.y;
     const mz = rz * controls.move.x + fz * controls.move.y;
 
-    const fireFaceReady = Math.abs(wrapPi(yaw - poseYaw)) <= 0.85;
+    const faceErr = Math.abs(wrapPi(yaw - poseYaw));
+    const fireFaceReady = faceErr <= faceGateRad;
+    xhairDbg.faceDeg = (faceErr * 180) / Math.PI;
+    xhairDbg.faceOk = fireFaceReady;
     const wantStance = (aimHeld || controls.fire || faceAimHold > 0)
       && meAlive && !controls.sprint && !switching && !wallHolstered;
     raiseT = Math.max(0, Math.min(1,
@@ -1478,7 +1496,13 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       // crossfade. Keep them locked or the rifle fires before it looks ready.
       setStandAimFade(raiseReady);
     },
-    refs: { engine, controls, net, me, meAvatar, tracers, bulletHoles, remotes, mobs, debug: debugApi, reticle: reticleTuning },
+    faceGateDeg: () => Math.round((faceGateRad * 180) / Math.PI),
+    setFaceGateDeg: (deg) => {
+      const d = Number.isFinite(deg) ? deg : 48.7;
+      faceGateRad = (Math.max(1, Math.min(180, d)) * Math.PI) / 180;
+    },
+    refs: { engine, controls, net, me, meAvatar, tracers, bulletHoles, remotes, mobs, debug: debugApi, reticle: reticleTuning,
+      xhair: xhairDbg },
   };
 
   engine.onUpdate((dt) => game.update(dt));
@@ -1490,6 +1514,8 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       ...game.refs,
       audio,
       lowCarry: game.lowCarry,
+      faceGateDeg: game.faceGateDeg,
+      setFaceGateDeg: game.setFaceGateDeg,
       wallHolster: (v?: boolean) => (v === undefined ? wallHolstered : (wallHolstered = v)),
       teleport: (x: number, z: number) => game.setPose([x, terrainHeight(x, z), z]),
       // P285 QA: inject a footfall at an arbitrary world position, and read
