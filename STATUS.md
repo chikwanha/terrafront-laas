@@ -124,6 +124,13 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P340 — 沿光柱看过去的"圆形轮廓"（user: "@截图 与光柱同轴时出现的这个圆形轮廓可以消除吗"）** DONE.
+- 现象：夜里手电对天空，与光柱同轴看，天上一个带清晰圆边的亮盘（提亮 6 档可见）。半径 ≈ 252 px = **20.4°**，正好等于 `debug-settings.json` 里 `torch.angle: 20.4` —— 是网格锥自己的轮廓，不是月亮/炫光。
+- 根因：锥体是**壳**。视线越接近轮廓（θ→α），命中的面越远（∝1/(α−θ)），`axial` 在最后 ~1.3° 内从 0.10 掉到 0，十几像素的台阶被眼睛读成"一圈"；盘内还亮着，所以看着是"实心盘 + 圆边"。轴向淡出的斜率有限，**永远消不掉这条边界**。
+- 修法两项：① `rimFeather` —— 用「相机→片元角度 / `torchAngle`」在 0.80α→α 之间把 alpha 压到 0，零斜率收尾；② `axisCut = smoothstep(0, 0.15, sinAxis)` —— 近轴 8.6° 内整体归零。② 刻意做窄：P171/P176 那种"死区"因为"出现太晚"被否过，8.6° 之外权重完全不变。
+- 顺带修 `applyTorch` 里一句过时注释（还写着"本地光柱来自 composite"，P339 之后是网格锥）。
+- 验证：`tools/probe-torch-rim.mjs`——网格锥可见、有长度、零 console 错误；并打印 sinAxis→近轴权重与羽化曲线。**该探针不做像素断言**：开/关截图差分会被自动测光污染（实测 −6.5 灰阶，光柱一亮整幅被压暗），最终判定交人眼。
+
 **P339 — 光柱接回：屏幕空间方案在 LAAS 不存在，统一走网格锥（user: "好的，接回光柱"）** DONE.
 - 根因不是"接线掉了"，是**整个 SkySystem 没被移植**：`src/client/sky/atmosphere.ts` 只留了 `torchAirDust` 一个 shim（文件头注释写明"SkySystem 与 LAAS PostStack 冲突，故意不移植"）。所以 `TORCH_BEAM_SCREENSPACE = true` 期间，本地锥体被 `visible=false` 关掉，而 `torchBeamWorld` 这份世界空间锥数据**全仓库没有读者** → 本地玩家只剩地面光斑，队友（远端 avatar）才有光柱。
 - 修法：`TORCH_BEAM_SCREENSPACE` → **false**，本地与远端统一走 `TORCH_BEAM_GEO` 网格锥。P181 担心的"网格与光斑漂移"在 P180/P209 已经解决（`syncTorchBeamLength` 用和 SpotLight 阴影同一条射线把锥缩到首次命中）。

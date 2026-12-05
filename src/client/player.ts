@@ -65,7 +65,7 @@ import {
   Material,
 } from 'three/webgpu';
 import { LensflareElement, LensflareMesh } from 'three/addons/objects/LensflareMesh.js';
-import { clamp, dot, float, fract, mix, modelViewMatrix, normalView, positionLocal, positionView, positionWorld, pow, sin, smoothstep, sqrt, uniform, vec3, vec4 } from 'three/tsl';
+import { acos, clamp, dot, float, fract, mix, modelViewMatrix, normalize, normalView, positionLocal, positionView, positionWorld, pow, sin, smoothstep, sqrt, uniform, vec3, vec4 } from 'three/tsl';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { clone as cloneSkeleton } from 'three/addons/utils/SkeletonUtils.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
@@ -1106,11 +1106,31 @@ const torchBeamMat = (() => {
   const beamDirView = modelViewMatrix.mul(vec4(0, 0, -1, 0)).xyz.normalize();
   const alongAxis = beamDirView.z.negate().abs();
   const sinAxis = float(1).sub(alongAxis.mul(alongAxis)).max(0).sqrt();
-  const viewWeight = pow(sinAxis, TORCH_BEAM_SIDE_POWER);
+  // P340: the pure sin(θ) weight leaves a filled DISC with a crisp circular rim
+  // when the sight line runs down the beam. Reason: the shell is hit at a
+  // distance that blows up like 1/(α−θ), so `axial` drops from 0.10 to 0 over
+  // the last ~1.3° before the silhouette — a 17 px step that the eye reads as an
+  // outline, and the interior stays lit. Down the axis there is no shaft to
+  // show (P177 already says "nearly invisible"), so cut the last few degrees
+  // outright. Deliberately narrow: full weight is back by 8.6°, so the P177
+  // "it appears the instant you swing off-axis" behaviour is untouched — this
+  // is not the P171/P176 dead zone that was rejected for being too late.
+  // The residual parallax when aiming at the sky is ~0.5°, i.e. ~30x down.
+  const axisCut = smoothstep(float(0), float(0.15), sinAxis);
+  const viewWeight = pow(sinAxis, TORCH_BEAM_SIDE_POWER).mul(axisCut);
+  // P340: feather the cone's own silhouette, measured from the camera (i.e. in
+  // screen space, which is where the rim is drawn). The axial fade alone cannot
+  // do this: it approaches zero with a finite slope, so the glow ends on a
+  // visible circle. This takes the alpha to zero *before* the geometric edge,
+  // with zero slope, so no boundary can show at any view angle.
+  const fragDir = normalize(positionView.xyz);
+  const fragAngle = acos(clamp(dot(fragDir, beamDirView), float(-1), float(1)));
+  const rimFeather = float(1).sub(smoothstep(float(0.80), float(1.0), fragAngle.div(torchAngle)));
   mat.opacityNode = axial
     .mul(angular)
     .mul(dust)
     .mul(tipFade) // P167: apex softening
+    .mul(rimFeather) // P340: no circular boundary at the cone's silhouette
     .mul(viewWeight) // P169: nearly invisible down the axis, full from the side
     .mul(torchAdapt) // P150j: eye adaptation (one shared curve, see above)
     .mul(dayGate) // P165: no beam at all in daylight
@@ -2110,8 +2130,10 @@ export class Avatar {
     // (per-frame). This method only fires on state transitions, which froze
     // those two at whatever the slider read when the torch last toggled.
     if (this.torchBeam) {
-      // P181: the local avatar's shaft comes from the composite; the mesh stays
-      // for remotes (one light in the composite — see SkySystem.setTorchBeam).
+      // P339: the local avatar uses the same mesh cone as the remotes now —
+      // `TORCH_BEAM_SCREENSPACE` is false because the composite was never
+      // ported (see the constant). Kept as a switch, not a comment, in case the
+      // screen-space path ever comes back.
       const useMesh = !(this.withLight && TORCH_BEAM_SCREENSPACE);
       this.torchBeam.visible = on && torchFxOn('beam') && useMesh;
     }
