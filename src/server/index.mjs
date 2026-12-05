@@ -17,8 +17,10 @@ import { PLAY_RADIUS, terrainHeight, waterLevel } from '../shared/terrain.js';
 import {
   BULLET_DAMAGE,
   CAMERA_DISTANCE,
-  MAX_DEPRESSION_RAD,
-  MAX_ELEVATION_RAD,
+  depressionLimitRad,
+  elevationLimitRad,
+  setDepressionLimitDeg,
+  setElevationLimitDeg,
   passInput,
   MAX_HP,
   REGEN_DELAY,
@@ -863,6 +865,12 @@ const handler = async (req, res) => {
           rounds: rounds.length,
           gpu: lastGpu,
           dayNight: { ...timeState },
+          // P336: the aim window the authority validates `elevBlocked` against.
+          // Probes compare it with the F1 rows to prove a slider reached here.
+          elev: {
+            up: +((elevationLimitRad() * 180) / Math.PI).toFixed(1),
+            down: +((depressionLimitRad() * 180) / Math.PI).toFixed(1),
+          },
           // P330: the spread ladder the AUTHORITY is firing with. `dispersion()`
           // runs on both ends, so a probe can compare this echo with the client's
           // F1 panel and prove a slider actually reached the hit calc instead of
@@ -1038,8 +1046,8 @@ function handlePacket(entry, id, raw) {
     // physically cannot reach the crosshair up there (or down into the boots).
     // Flagged so the queue is DROPPED in the drain below, not held (holding
     // would fire it later, from a legal pose the shooter never aimed).
-    input.elevBlocked = rawPitch < -MAX_ELEVATION_RAD - 1e-6 || rawPitch > MAX_DEPRESSION_RAD + 1e-6;
-    input.pitch = Math.max(-MAX_ELEVATION_RAD, Math.min(MAX_DEPRESSION_RAD, rawPitch));
+    input.elevBlocked = rawPitch < -elevationLimitRad() - 1e-6 || rawPitch > depressionLimitRad() + 1e-6;
+    input.pitch = Math.max(-elevationLimitRad(), Math.min(depressionLimitRad(), rawPitch));
     input.sprint = !!msg.sprint;
     input.fire = !!msg.fire;
     // P256: the client reports each PREDICTED shot as a count (`shot: N`),
@@ -1118,6 +1126,12 @@ function handlePacket(entry, id, raw) {
         setConeMoa(msg.w, Number(msg.c));
       }
     }
+  } else if (msg.t === 'elev') {
+    // P336: the aim window the `elevBlocked` check below uses. It is a global
+    // (a room shares one sky, one cone, one aim window), and the setters clamp
+    // to 1..89 so a hostile packet cannot open the window to the zenith.
+    setElevationLimitDeg(Number(msg.u));
+    setDepressionLimitDeg(Number(msg.d));
   } else if (msg.t === 'timeSet') {
     // F1 时刻/速度/纬度/季节/循环/手动太阳 sliders write the server clock.
     // The sender does NOT get a private reply: the broadcast goes to every
@@ -1150,8 +1164,8 @@ wss.on('connection', (ws, req) => {
   const [sx, sz] = spawnPoint();
   const name = `ranger-${id}`;
   const player = makePlayer(id, name, sx, sz);
-  // `elevBlocked` (P326): the last report aimed above MAX_ELEVATION_RAD, so its
-  // shots must not be banked for a later tick.
+  // `elevBlocked` (P326/P336): the last report aimed outside the live window,
+  // so its shots must not be banked for a later tick.
   const input = { mx: 0, mz: 0, yaw: 0, pitch: 0, sprint: false, fire: false, reload: false, aiming: false, torch: false, muzzle: null, elevBlocked: false };
   const entry = { ws, player, input, alive: true };
   players.set(id, entry);

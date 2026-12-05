@@ -10,7 +10,7 @@
 import { GyroAim } from './gyro.js';
 import { TouchControls } from './touchControls.js';
 import { dead, readStick, stickMag } from '../shared/sticks.js';
-import { MAX_DEPRESSION_RAD, MAX_ELEVATION_RAD } from '../shared/movement.js';
+import { depressionLimitRad, elevationLimitRad } from '../shared/movement.js';
 
 export interface Stick {
   x: number;
@@ -504,6 +504,6 @@ export class Controls {
     // answer must not exist. P327/P328: the downward side is capped where the
     // aim ray would come back onto the player's own boots (60° -> 0.92 m ahead
     // of a 0.6 m footprint), not where the spine runs out of travel.
-    this.pitch = Math.max(-MAX_ELEVATION_RAD, Math.min(MAX_DEPRESSION_RAD, this.pitch));
+    this.pitch = Math.max(-elevationLimitRad(), Math.min(depressionLimitRad(), this.pitch));
   }
 }

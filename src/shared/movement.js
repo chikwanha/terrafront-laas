@@ -63,7 +63,15 @@ export const CAMERA_DISTANCE = 6.4;
  * is compared against `-pitch`.
  */
 export const MAX_ELEVATION_DEG = 38;
-export const MAX_ELEVATION_RAD = (MAX_ELEVATION_DEG * Math.PI) / 180;
+/**
+ * P336: the limit is a LIVE value now (F1 panel), so everything that reads it
+ * must go through `elevationLimitRad()` / `depressionLimitRad()` — importing
+ * the old `MAX_ELEVATION_RAD` snapshot would silently freeze a caller at the
+ * code default while the panel moved the other side. The constants above stay
+ * as the defaults and as the values the panel shows after a reset.
+ */
+let elevLimitDeg = MAX_ELEVATION_DEG;
+let depLimitDeg = 60;
 
 /**
  * P328: how far DOWN the crosshair may go.
@@ -82,7 +90,24 @@ export const MAX_ELEVATION_RAD = (MAX_ELEVATION_DEG * Math.PI) / 180;
  * close-range aiming. Past 69° the crosshair would rest on the boots again.
  */
 export const MAX_DEPRESSION_DEG = 60;
-export const MAX_DEPRESSION_RAD = (MAX_DEPRESSION_DEG * Math.PI) / 180;
+
+/** Live aim window, degrees (positive numbers; see the sign note above). */
+export function elevationLimitDeg() { return elevLimitDeg; }
+export function depressionLimitDeg() { return depLimitDeg; }
+export function elevationLimitRad() { return (elevLimitDeg * Math.PI) / 180; }
+export function depressionLimitRad() { return (depLimitDeg * Math.PI) / 180; }
+/** 1..89 deg. 90 would make the aim ray parallel to the ground (tan blows up),
+ *  so the panel cannot ask for it — and neither can a malformed packet. */
+export function setElevationLimitDeg(v) {
+  const n = Number(v);
+  if (Number.isFinite(n)) elevLimitDeg = Math.min(89, Math.max(1, n));
+  return elevLimitDeg;
+}
+export function setDepressionLimitDeg(v) {
+  const n = Number(v);
+  if (Number.isFinite(n)) depLimitDeg = Math.min(89, Math.max(1, n));
+  return depLimitDeg;
+}
 
 export const MAX_HP = 100;
 export const FIRE_COOLDOWN = 0.16;

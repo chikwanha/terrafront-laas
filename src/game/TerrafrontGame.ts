@@ -27,8 +27,12 @@ import {
 import {
   CAMERA_DISTANCE,
   MAG_SIZE,
-  MAX_DEPRESSION_RAD,
-  MAX_ELEVATION_RAD,
+  depressionLimitDeg,
+  depressionLimitRad,
+  elevationLimitDeg,
+  elevationLimitRad,
+  setDepressionLimitDeg as applyDepressionLimitDeg,
+  setElevationLimitDeg as applyElevationLimitDeg,
   PLAYER_SPEED,
   RESERVE_AMMO,
   SPRINT_MULT,
@@ -125,6 +129,14 @@ export interface TerrafrontGame {
    *  in degrees. Upstream hard-coded 0.85 rad (~48.7 deg); 180 = gate off. */
   faceGateDeg(): number;
   setFaceGateDeg(deg: number): void;
+  /** P336: vertical half of the gate (degrees of spine overhang). */
+  pitchGateDeg(): number;
+  setPitchGateDeg(deg: number): void;
+  /** P336: live aim window, degrees (positive; see the sign note in movement.js). */
+  elevationLimitDeg(): number;
+  setElevationLimitDeg(deg: number): void;
+  depressionLimitDeg(): number;
+  setDepressionLimitDeg(deg: number): void;
   refs: Record<string, unknown>;
 }
 
@@ -181,6 +193,9 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     /** P335: body-vs-crosshair lag in degrees and whether the trigger gate is
      *  open — read by the face-gate probe and by the panel row's live label. */
     faceDeg: 0, faceOk: false,
+    /** P336: the vertical half of the same gate — how far the crosshair is
+     *  past the spine's travel, and whether that still fires. */
+    pitchDeg: 0, pitchOk: false,
     /** P324: zero range of the held weapon and how far the last round was
      *  allowed to compensate for (min(aimDist, zero)), plus the barrel tilt
      *  above the sight line in MOA. */
@@ -267,6 +282,18 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
    * the gun on the crosshair inside it; see P213).
    */
   let faceGateRad = 0.85;
+  /**
+   * P336: the VERTICAL half of the trigger gate. The spine tops out at
+   * ±AIM_PITCH_MAX (35°), so any crosshair past that is already a deliberate
+   * lie (P328 accepted it to let the player aim at his feet) — but "how much of
+   * a lie is still fine" is a feel question, so it is a panel value too.
+   * Default 30° = 5° of slack past the 35° spine, which keeps the authored
+   * 38°/60° window firing exactly as before (worst case 60−35 = 25°).
+   */
+  let pitchGateRad = (30 * Math.PI) / 180;
+  /** Spine travel, mirrored from `AIM_PITCH_MAX` in player.ts. Kept as a local
+   *  copy so the gate does not depend on a bone rig being loaded. */
+  const SPINE_PITCH_MAX = (35 * Math.PI) / 180;
   /** Sling time. Kept exactly where upstream had it (0.22 s / 2) so a quick
    *  re-press still starts from a low gun instead of a stale shoulder. */
   const RAISE_DROP = 0.11;
@@ -968,6 +995,14 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     const fireFaceReady = faceErr <= faceGateRad;
     xhairDbg.faceDeg = (faceErr * 180) / Math.PI;
     xhairDbg.faceOk = fireFaceReady;
+    // P336: same gate on the vertical axis. The body's actual aim pitch is the
+    // camera pitch clamped to the spine's travel; everything past that is the
+    // gun failing to follow, so only the overhang is charged to the gate.
+    const bodyPitch = Math.max(-SPINE_PITCH_MAX, Math.min(SPINE_PITCH_MAX, controls.pitch));
+    const pitchErr = Math.abs(controls.pitch - bodyPitch);
+    const firePitchReady = pitchErr <= pitchGateRad;
+    xhairDbg.pitchDeg = (pitchErr * 180) / Math.PI;
+    xhairDbg.pitchOk = firePitchReady;
     const wantStance = (aimHeld || controls.fire || faceAimHold > 0)
       && meAlive && !controls.sprint && !switching && !wallHolstered;
     raiseT = Math.max(0, Math.min(1,
@@ -1013,10 +1048,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     // never squeeze a round out above the shoulder's limit or into the boots.
     // It is also the exact predicate the authority applies, so the two sides
     // cannot disagree about the shot.
-    const elevationOk = controls.pitch >= -MAX_ELEVATION_RAD - 1e-4
-      && controls.pitch <= MAX_DEPRESSION_RAD + 1e-4;
+    const elevationOk = controls.pitch >= -elevationLimitRad() - 1e-4
+      && controls.pitch <= depressionLimitRad() + 1e-4;
     const firing = triggerHeld && !reloading && !wallHolstered && mag > 0
-      && fireFaceReady && fireRaiseReady && shotDue && elevationOk;
+      && fireFaceReady && fireRaiseReady && firePitchReady && shotDue && elevationOk;
     if (reloading && reloadLeft > 0) reloadLeft = Math.max(0, reloadLeft - dt);
     if (firing) {
       lastShotAt = nowS;
@@ -1501,6 +1536,26 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       const d = Number.isFinite(deg) ? deg : 48.7;
       faceGateRad = (Math.max(1, Math.min(180, d)) * Math.PI) / 180;
     },
+    pitchGateDeg: () => Math.round((pitchGateRad * 180) / Math.PI),
+    setPitchGateDeg: (deg) => {
+      const d = Number.isFinite(deg) ? deg : 30;
+      pitchGateRad = (Math.max(0, Math.min(89, d)) * Math.PI) / 180;
+    },
+    // P336: the aim window is shared state. Clamp the camera immediately (the
+    // input layer only clamps on the next mouse move) and tell the authority,
+    // which otherwise keeps rejecting shots above its own stale 38°.
+    elevationLimitDeg: () => Math.round(elevationLimitDeg()),
+    setElevationLimitDeg: (deg) => {
+      applyElevationLimitDeg(deg);
+      controls.pitch = Math.max(-elevationLimitRad(), Math.min(depressionLimitRad(), controls.pitch));
+      net.sendElev(elevationLimitDeg(), depressionLimitDeg());
+    },
+    depressionLimitDeg: () => Math.round(depressionLimitDeg()),
+    setDepressionLimitDeg: (deg) => {
+      applyDepressionLimitDeg(deg);
+      controls.pitch = Math.max(-elevationLimitRad(), Math.min(depressionLimitRad(), controls.pitch));
+      net.sendElev(elevationLimitDeg(), depressionLimitDeg());
+    },
     refs: { engine, controls, net, me, meAvatar, tracers, bulletHoles, remotes, mobs, debug: debugApi, reticle: reticleTuning,
       xhair: xhairDbg },
   };
@@ -1516,6 +1571,12 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       lowCarry: game.lowCarry,
       faceGateDeg: game.faceGateDeg,
       setFaceGateDeg: game.setFaceGateDeg,
+      pitchGateDeg: game.pitchGateDeg,
+      setPitchGateDeg: game.setPitchGateDeg,
+      elevationLimitDeg: game.elevationLimitDeg,
+      setElevationLimitDeg: game.setElevationLimitDeg,
+      depressionLimitDeg: game.depressionLimitDeg,
+      setDepressionLimitDeg: game.setDepressionLimitDeg,
       wallHolster: (v?: boolean) => (v === undefined ? wallHolstered : (wallHolstered = v)),
       teleport: (x: number, z: number) => game.setPose([x, terrainHeight(x, z), z]),
       // P285 QA: inject a footfall at an arbitrary world position, and read

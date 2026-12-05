@@ -108,6 +108,8 @@ export class Net {
   private breathPayload: string | null = null;
   /** P330: per-weapon spread MOA, replayed after every reconnect (sendMoa). */
   private moaPayloads = new Map<string, string>();
+  /** P336: aim window (degrees up/down), replayed after every reconnect. */
+  private elevPayload: string | null = null;
 
   connect() {
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -125,6 +127,7 @@ export class Net {
       if (this.breathPayload) ws.send(this.breathPayload);
       for (const p of this.zeroPayloads.values()) ws.send(p);
       for (const p of this.moaPayloads.values()) ws.send(p);
+      if (this.elevPayload) ws.send(this.elevPayload);
     };
     ws.onclose = () => {
       this.connected = false;
@@ -319,5 +322,15 @@ export class Net {
       : JSON.stringify({ t: 'moa', w: weapon, reset: true });
     this.moaPayloads.set(weapon, payload);
     if (this.ws?.readyState === 1) this.ws.send(payload);
+  }
+
+  /**
+   * P336: the aim window the authority validates against (`elevBlocked`). It
+   * has to move with the panel or raising the limit above 38° gets every shot
+   * refused server-side while the client happily predicts a hit.
+   */
+  sendElev(upDeg: number, downDeg: number) {
+    this.elevPayload = JSON.stringify({ t: 'elev', u: upDeg, d: downDeg });
+    if (this.ws?.readyState === 1) this.ws.send(this.elevPayload);
   }
 }

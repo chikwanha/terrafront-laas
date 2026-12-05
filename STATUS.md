@@ -124,6 +124,16 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P336 — 俯仰也参与开火门控 + 瞄准窗口（38°/60°）变活值（user: "俯仰也参与；38° 抬、60° 压的参数也加入F1面板方便调节"）** DONE.
+- 第三个门控：`pitchErr = |pitch − clamp(pitch, ±35°)| <= pitchGateRad`，默认 30°。含义是**脊柱超差**：`AIM_PITCH_MAX`（player.ts）只到 ±35°，超出的部分才是"枪跟不上准星"的量，所以抬 38° 只超 3°、压 60° 超 25°，默认 30° 下现有手感一模一样。
+- 判定顺序：抬枪时间 → 朝向（yaw）→ 俯仰（pitch）→ elevBlocked。三者都在客户端 `firing` 条件里，`__tf.xhair` 新增 `pitchDeg / pitchOk`。
+- 瞄准窗口从 `export const MAX_*_RAD` 改成活值：`elevationLimitDeg/depressionLimitDeg` + `*Rad()` + setter（夹 1..89，90 会让瞄准射线与地面平行）。**所有读方都必须走函数**——import 旧常量会在面板改值时静默冻结在 38。
+- 三处调用点全改：`input.ts` 的 pitch clamp、`TerrafrontGame` 的 `elevationOk`、server 的 `elevBlocked` + clamp。
+- **新增 `{t:'elev', u, d}` 包**（`net.sendElev`，断线重放）：`elevBlocked` 是权威判据，不同步的话客户端放行、服务端全丢。`/health` 回显 `elev:{up,down}`。
+- 面板三行：`fire.pitchGate` 开火 俯仰容差 0–89、`aim.up` 瞄准 抬射上限 1–89、`aim.down` 瞄准 俯射上限 1–89（都 `persist:false`）。设上限时立即 clamp 当前 pitch 并下发。
+- 验证：`tools/probe-face-gate.mjs` 扩到 **18 项 ALL PASS**——up 放开到 70 后相机真到 −50°；pitchGate 30 放行 4 发、5 拒绝 0 发、脊柱行程内 0° 也放行；**权威侧 shots 35→39**（证明 elev 包生效，不是只有客户端自嗨）；恢复后 `/health.elev` = 38/60。
+- 边界：俯仰判据用**解析值** `clamp(pitch, ±35°)`，不读骨骼的平滑后 `aimPitch`（省一次每帧 `updateWorldMatrix`）。甩头的滞后仍由 yaw 门控负责；脊柱 35° 这个数在 player.ts 与 TerrafrontGame 各有一份，改一边必须改另一边。
+
 **P335 — 开火门控的朝向阈值进 F1（user: "开火门控有按角色武器指向到准星才允许开火吗？这个灵敏度阈值可以放到F1面板里"）** DONE.
 - 现状回答：门控是**两级**、都在客户端——① `raiseT >= 1` 抬枪时间（`fire.raiseMs`，默认 100 ms，早就在面板）；② `Math.abs(wrapPi(yaw - poseYaw)) <= 0.85` 朝向差（≈48.7°），这一直是硬编码。
 - 判的是**身体朝向 vs 视线**，不是枪口 vs 准星：窗口内上臂 IK 已经把枪钉在准星上（P213），超出去子弹会从没转过来的肩膀飞出去。

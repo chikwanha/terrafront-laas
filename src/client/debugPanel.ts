@@ -474,6 +474,22 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
   add({ key: 'fire.faceGate', label: '开火 朝向容差 (°)', min: 5, max: 180, step: 1, persist: false,
     get: () => game.faceGateDeg(),
     set: (v) => { game.setFaceGateDeg(v); } });
+  // P336 (owner: "俯仰也参与") — the vertical half of the same gate: how far the
+  // crosshair may sit PAST the spine's ±35° travel and still fire. 0 = only
+  // fire when the body can actually follow the aim; 30 (default) leaves the
+  // authored 38°/60° window untouched, since its worst overhang is 60−35 = 25°.
+  add({ key: 'fire.pitchGate', label: '开火 俯仰容差 (°)', min: 0, max: 89, step: 1, persist: false,
+    get: () => game.pitchGateDeg(),
+    set: (v) => { game.setPitchGateDeg(v); } });
+  // P336: the aim window itself, now live. It is also the authority's
+  // `elevBlocked` predicate (sendElev), so raising the limit is a server change
+  // too — the client alone would predict hits the server refuses.
+  add({ key: 'aim.up', label: '瞄准 抬射上限 (°)', min: 1, max: 89, step: 1, persist: false,
+    get: () => game.elevationLimitDeg(),
+    set: (v) => { game.setElevationLimitDeg(v); } });
+  add({ key: 'aim.down', label: '瞄准 俯射上限 (°)', min: 1, max: 89, step: 1, persist: false,
+    get: () => game.depressionLimitDeg(),
+    set: (v) => { game.setDepressionLimitDeg(v); } });
   // Vegetation shadow budget — the single biggest frame-time knob in the build
   // (each cascade crop is one draw call per pool/ring, and shadows were ~2/3 of
   // the 1100 draws/frame). 1 = nearest cascade only, 4 = upstream look.

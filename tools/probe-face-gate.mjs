@@ -117,8 +117,73 @@ try {
   check(wide.maxOpen - tight.maxOpen > 20, '严格阈值把可开火的角度窗口压窄了',
     `${wide.maxOpen.toFixed(0)}° → ${tight.maxOpen.toFixed(0)}°`);
 
+  console.log('\n俯仰门控（P336）：');
+  // 先把朝向门控放开，避免上一轮的 yaw 残差干扰这一段。
+  await page.evaluate(() => window.terrafront.setFaceGateDeg(180));
+  const DEG = Math.PI / 180;
+
+  /** 按住左键 420 ms，看有没有新发（fireLog 只记真正解算过的发）。 */
+  const holdShots = async () => {
+    const before = await page.evaluate(() => {
+      const l = window.__tf.xhair.fireLog;
+      return l.length ? l[l.length - 1].at : 0;
+    });
+    await page.mouse.down({ button: 'left' });
+    await page.waitForTimeout(420);
+    await page.mouse.up({ button: 'left' });
+    await page.waitForTimeout(160);
+    return page.evaluate((b) => {
+      const l = window.__tf.xhair.fireLog;
+      return l.filter((f) => f.at > b).length;
+    }, before);
+  };
+
+  // 抬射上限可以放开到 60° 以上，并把相机顶到 −50°（脊柱只到 35°，差 15°）。
+  await page.evaluate((d) => {
+    window.terrafront.setElevationLimitDeg(70);
+    window.terrafront.controls.pitch = -50 * d;
+  }, DEG);
+  await page.waitForTimeout(220);
+  const atLimit = await page.evaluate((d) => ({
+    pitchDeg: (window.terrafront.controls.pitch / d),
+    err: window.__tf.xhair.pitchDeg,
+    ok: window.__tf.xhair.pitchOk,
+    health: null,
+  }), DEG);
+  check(Math.abs(atLimit.pitchDeg + 50) < 2, '抬射上限放开后相机能到 −50°', `${atLimit.pitchDeg.toFixed(1)}°`);
+
+  await page.evaluate(() => window.terrafront.setPitchGateDeg(30));
+  const authBefore = await page.evaluate(() => fetch('/health').then((r) => r.json()).then((j) => j.shots));
+  const loosePitch = await holdShots();
+  check(loosePitch > 0, '30° 俯仰容差放行 15° 的脊柱超差', `${loosePitch} 发`);
+  // 客户端放行不等于权威收下：`elevBlocked` 会用服务端自己的窗口丢掉这些发。
+  const authAfter = await page.evaluate(() => fetch('/health').then((r) => r.json()).then((j) => j.shots));
+  check(authAfter - authBefore >= 2, '权威也接受了 50° 抬射的弹（elev 包生效）',
+    `shots ${authBefore} → ${authAfter}`);
+
+  await page.evaluate(() => window.terrafront.setPitchGateDeg(5));
+  const tightPitch = await holdShots();
+  check(tightPitch === 0, '5° 俯仰容差拒绝同一姿态', `${tightPitch} 发`);
+
+  // 回到脊柱能跟到的角度，0° 容差也应该放行。
+  await page.evaluate((d) => { window.terrafront.controls.pitch = -20 * d; }, DEG);
+  await page.waitForTimeout(160);
+  await page.evaluate(() => window.terrafront.setPitchGateDeg(0));
+  const inside = await holdShots();
+  check(inside > 0, '脊柱行程内 0° 容差仍能开火', `${inside} 发`);
+
   console.log('\n恢复与回读：');
-  await page.evaluate(() => window.terrafront.setFaceGateDeg(49));
+  await page.evaluate((d) => {
+    window.terrafront.setPitchGateDeg(30);
+    window.terrafront.setElevationLimitDeg(38);
+    window.terrafront.setDepressionLimitDeg(60);
+    window.terrafront.controls.pitch = 0.26;
+    window.terrafront.setFaceGateDeg(49);
+  }, DEG);
+  await page.waitForTimeout(260);
+  const health = await page.evaluate(() => fetch('/health').then((r) => r.json()));
+  check(health.elev?.up === 38 && health.elev?.down === 60, '瞄准窗口已同步到权威',
+    `${health.elev?.up}/${health.elev?.down}`);
   const back = await gate();
   check(back === 49, '阈值恢复 49°', `${back}`);
   const clamped = await page.evaluate(() => {
