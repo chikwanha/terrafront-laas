@@ -49,6 +49,8 @@ export class Engine {
       ax: number, ay: number, az: number,
       dx: number, dy: number, dz: number,
       tanHalfAngle: number, length: number, color: number, gain: number,
+      /** P346: 0..1 blend of the per-pixel coaxial gate (0 = always on) */
+      axisFade?: number,
     ): void;
   } | null = null;
 

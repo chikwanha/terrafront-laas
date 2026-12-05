@@ -2127,8 +2127,16 @@ export class Avatar {
     // per 3rd frame (50 ms lag, same throttle the mesh cone always had); the
     // cutoff taper inside torchBeam() fades the shaft into the occluder.
     if ((this.beamLenFrame++ % 3) === 0) {
-      const hit = torchAxisHit(this.vBeamOrigin, this.vBeamDir, Number(torchRange.value));
-      this.beamAxialLen = hit >= 0 ? Math.max(1.2, hit) : Number(torchRange.value);
+      const range = Number(torchRange.value);
+      const hit = torchAxisHit(this.vBeamOrigin, this.vBeamDir, range);
+      // P346: clamp to the range. `castSegment` returns the raw hit distance and
+      // can overshoot the segment it was asked about, so a ridge 120 m out was
+      // handing the shaft a 120 m `len` while the SpotLight's `distance` — and
+      // therefore the ground pool — still died at 60 m. The cutoff taper is
+      // built from `len`, so the shaft kept glowing over ground the light could
+      // not reach: exactly the P186 mismatch terrafront fixed by taking both
+      // numbers off the same light.
+      this.beamAxialLen = hit >= 0 ? Math.max(1.2, Math.min(hit, range)) : range;
     }
     b.len = this.beamAxialLen;
     // P199: the composite solution must be the same cone the spot clips with,

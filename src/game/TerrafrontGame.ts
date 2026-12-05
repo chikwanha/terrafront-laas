@@ -1401,27 +1401,17 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       // now (see PostStack.setTorchBeam). Same apex / axis / half-angle / throw
       // the SpotLight carries, so shaft and pool cannot drift apart.
       const tb = torchBeamWorld;
-      // P344: coaxial suppression. Seen down its own barrel a shaft is not a
-      // shaft — it is the glow cone the player stands in, and its edge is the
-      // cone's own silhouette (a hard straight line across the screen). Real
-      // beams only read as beams when they cross the view. terrafront gates this
-      // per PIXEL on the ray-to-axis angle; a chase camera trails the apex, so
-      // every ray that reaches the cone already sits inside the cone's angular
-      // width and that gate would never open. One angle per frame instead,
-      // folded into the gain so the shader needs no extra input.
-      // Zero below θ+2°, full by θ+20°; `torchAxisFade` blends it away (F1).
-      // P345: LINEAR, not smoothstep. The smoothstep had zero slope at both
-      // ends, so the shaft sat at full brightness, then collapsed through the
-      // middle of the band and lingered — it read as a snap, not a fade.
-      const halfAng = Math.atan(tb.tan);
-      const axisCos = aimV[0] * tb.dx + aimV[1] * tb.dy + aimV[2] * tb.dz;
-      const cNear = Math.cos(halfAng + (2 * Math.PI) / 180);
-      const cFar = Math.cos(halfAng + (20 * Math.PI) / 180);
-      const tGate = Math.min(Math.max((axisCos - cNear) / (cFar - cNear), 0), 1);
-      const gate = 1 - torchAxisFade * (1 - tGate);
+      // P346: coaxial suppression is a per-PIXEL gate again, inside the shader
+      // (terrafront P206b — see PostStack.torchBeamNode `axisView`). P344/P345
+      // read ONE angle per frame here, on the theory that every ray reaching the
+      // cone already sits inside its half-angle; that is false for a chase camera
+      // 3-5 m behind the apex, and a single frame-wide angle is why the fade read
+      // as a snap rather than a fade. Only the blend knob crosses the boundary
+      // now, so the QA row `torch.axisFade` still does something.
       engine.post.setTorchBeam?.(
         tb.ax, tb.ay, tb.az, tb.dx, tb.dy, tb.dz,
-        tb.tan, tb.len, tb.color, tb.on ? tb.gain * gate : 0,
+        tb.tan, tb.len, tb.color, tb.on ? tb.gain : 0,
+        torchAxisFade,
       );
     }
     camGoal.set(camX, camY, camZ);

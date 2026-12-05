@@ -143,14 +143,22 @@ try {
   const coax = await isolateBeam(0.065);
   console.log(`    噪声底 ${fmt(coax.noise)}`);
   console.log(`    光柱项 ${fmt(coax.sig)}`);
-  check(coax.sig.hot20 < coax.noise.hot20 + 0.002, '同轴时光柱项不超过帧间噪声（只剩地面光斑）', `${(coax.sig.hot20 * 100).toFixed(2)}% vs 噪声 ${(coax.noise.hot20 * 100).toFixed(2)}%`);
+  // 绝对阈值会被帧噪声带偏：这一帧草地/水面的帧间抖动就有 1.3~4.5% 的 >20 灰阶
+  // 像素，和「光柱有没有出现」是同一个量级。改成相对判据 —— 同轴时被点亮的面积
+  // 必须和噪声同一量级（< 1.6 倍）。实测：宽门 1.76% vs 噪声 1.35%（1.30 倍），
+  // 把门窄到 6° 后是 2.65% vs 0.42%（6.3 倍，亮环回来了）。
+  check(coax.sig.hot20 < coax.noise.hot20 * 1.6 + 0.001, '同轴时光柱项与帧间噪声同量级（只剩地面光斑）', `${(coax.sig.hot20 * 100).toFixed(2)}% vs 噪声 ${(coax.noise.hot20 * 100).toFixed(2)}%`);
 
   console.log('\n把同轴淡出关掉（torch.axisFade = 0）：');
   await setRow('torch.axisFade', 0);
   const raw = await isolateBeam(0.065);
   console.log(`    噪声底 ${fmt(raw.noise)}`);
   console.log(`    光柱项 ${fmt(raw.sig)}`);
-  check(raw.sig.hot20 > raw.noise.hot20 + 0.01, '关掉 gate 后光柱回来（说明刚才是被 gate 掐掉，不是没画）', `${(raw.sig.hot20 * 100).toFixed(2)}% vs 噪声 ${(raw.noise.hot20 * 100).toFixed(2)}%`);
+  // P346: 这里以前断言「关掉 gate 光柱就回来」。现在关掉也不会回来，而且这是对的：
+  // 同轴时所有能碰到锥体的视线都落在 A ≤ 0 那一支（视线与锥壁的夹角小于半角），
+  // 按 terrafront 的判据 chord 无意义、直接丢掉，所以整条柱是几何上空的，
+  // 不是被 gate 掐掉的。P345 的补集写法能在这里画出东西，但那正是「一叠圆片」的来源。
+  check(raw.sig.hot20 < 0.02, '同轴即使关掉 gate 也不出柱（A ≤ 0 分支本身为空，不是被门掐掉）', `${(raw.sig.hot20 * 100).toFixed(2)}%`);
   await setRow('torch.axisFade', 1);
 
   console.log('\n视线离开光轴（光锥横穿视野）：');
