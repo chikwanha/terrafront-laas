@@ -15,18 +15,18 @@
 
 | 文件 | 内容 |
 |---|---|
-| `maps/island_topo_20261205.png` | 3.6 × 3.2 km 等高线图：7 个 POI、5 条尸潮走廊、1.3 km 撤离水道 |
+| `maps/island_topo_20261205.png` | 3.6 × 3.2 km 地形图（只标地理信息：等高线、海岸类型、水系、道路、地名） |
 | `maps/island_profile_20261205.png` | 南北 / 东西地形剖面（纵向放大 4×） |
 
-出图脚本：`tools/island_map_v4.py`（Python 3.12 + numpy + matplotlib）。重出：
+出图脚本：`tools/island_map.py`（Python 3.12 + numpy + matplotlib）。重出：
 
 ```
-C:\Users\VOS_User\AppData\Local\Programs\Python\Python312\python.exe tools\island_map_v4.py
+C:\Users\VOS_User\AppData\Local\Programs\Python\Python312\python.exe tools\island_map.py
 ```
 
 ## 一句话设定
 
-TerraFront PMC 配属海军陆战队 E 连 3 排，登上拉阿斯岛撤侨；白天修发电机、夜里守教堂，第 54 分钟开闸出海，船冲出海口即结束。**完全 PVE，友伤默认开；没有载具（船除外）、没有第二章、岛上没有任何地下设施。**
+TerraFront PMC 配属海军陆战队 E 连 3 排，登上拉阿斯岛撤侨；岛北是镜湖，湖水沿溢流溪穿过村西，从村坞汇入主河；白天修发电机、夜里守教堂，第 54 分钟开闸出海，船冲出海口即结束。**完全 PVE，友伤默认开；没有载具（船除外）、没有第二章、岛上没有任何地下设施。**
 
 ## 红线速查
 
