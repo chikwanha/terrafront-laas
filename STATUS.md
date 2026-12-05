@@ -124,6 +124,15 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P337 — 脊柱俯仰行程变成活值 + F1（user: "脊柱（上躯干）转动角度也可以调节吗？可以的话加到F1面板里"）** DONE.
+- 回答：可以调，而且原先**有两份**（`player.ts` 的 `AIM_PITCH_MAX`、`TerrafrontGame` 的 `SPINE_PITCH_MAX`，都写 35°）。两份镜像常数只要一边被调，就会变成"骨头转了、门控还在按旧的 35° 算超差"，所以先合并成一个活值再上面板。
+- 唯一存放点 `shared/movement.js`：`SPINE_PITCH_DEG = 35` + `spinePitchMaxDeg()/spinePitchMaxRad()` + `setSpinePitchMaxDeg()`（夹 **5..80**）。两个消费者都改走函数：`player.ts` 的 `updateAimPitch` 骨骼 clamp、`TerrafrontGame` 的门控 `bodyPitch`。游戏对象上同名方法加了别名 import（`readSpinePitchMaxDeg`）避免自指。
+- 面板 `aim.spineMax`「脊柱 俯仰行程 (°)」5–80，`persist:false`；`__tf` 暴露 `spinePitchMaxDeg/setSpinePitchMaxDeg`。
+- **没有网络包**：权威从不看骨骼，和 `aim.up/aim.down` 不同，这个是纯客户端量。
+- 连带语义（有意保留）：行程调小会把 `pitchErr` 推大，于是**原本能打的角开始被 `fire.pitchGate` 拒**；调大则超差归零、门控对垂直方向形同不存在。默认 35° + 30° 容差 = 38/60 窗口的原有手感一字不动。
+- 验证：新探针 `tools/probe-spine-pitch-max.mjs` **16 项 ALL PASS**。相机固定 −50°、只改行程：35° → 骨骼 34.8° / 超差 15°；55° → 骨骼 49.5° / 超差 0°；20° → 骨骼 20.9° / 超差 30°，配 5° 容差 0 发、40° 容差 3 发；越界夹到 5..80；复跑 `probe-face-gate.mjs` 仍 18 项全过。
+- 踩坑：`AIM_PITCH_SMOOTH=8` 约 0.13 s 时间常数，采样 420 ms 只到 96.5%，量到 33.4° 会误判成"没生效"——等 700 ms 才是 34.8°。另一个：出生视角自带低头 0.26 rad，"静立时骨骼该是 0"是错的断言，应比"骨骼 = −视角"。
+
 **P336 — 俯仰也参与开火门控 + 瞄准窗口（38°/60°）变活值（user: "俯仰也参与；38° 抬、60° 压的参数也加入F1面板方便调节"）** DONE.
 - 第三个门控：`pitchErr = |pitch − clamp(pitch, ±35°)| <= pitchGateRad`，默认 30°。含义是**脊柱超差**：`AIM_PITCH_MAX`（player.ts）只到 ±35°，超出的部分才是"枪跟不上准星"的量，所以抬 38° 只超 3°、压 60° 超 25°，默认 30° 下现有手感一模一样。
 - 判定顺序：抬枪时间 → 朝向（yaw）→ 俯仰（pitch）→ elevBlocked。三者都在客户端 `firing` 条件里，`__tf.xhair` 新增 `pitchDeg / pitchOk`。

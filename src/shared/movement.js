@@ -53,8 +53,8 @@ export const CAMERA_DISTANCE = 6.4;
  * hard ceiling on firing elevation, because the aim ray cannot leave the
  * crosshair: if the view cannot point higher, neither can the round.
  *
- * Set just past the spine layer's own travel (`AIM_PITCH_MAX` = 35° in
- * player.ts): a couple of degrees of slack reads as "he is stretching", any
+ * Set just past the spine layer's own travel (`spinePitchMaxDeg()`, default
+ * 35°): a couple of degrees of slack reads as "he is stretching", any
  * more and the arms stop following the camera while the gun keeps shooting —
  * the barrel visually pinned to chest height while the crosshair is 20° above
  * it. Past that point the pose is a lie, so the trigger stops working too.
@@ -85,7 +85,8 @@ let depLimitDeg = 60;
  *
  * 60° puts it at 0.92 m ahead — close enough that a crawler at arm's length is
  * centrable, with ~0.3 m of clearance past the boot. Do NOT read this as "the
- * spine can follow": AIM_PITCH_MAX is still 35°, so from ~35° down the gun is
+ * spine can follow": the spine travel stays 35° by default, so from ~35° down
+ * the gun is
  * visibly ahead of the camera and the pose is a deliberate lie in exchange for
  * close-range aiming. Past 69° the crosshair would rest on the boots again.
  */
@@ -107,6 +108,38 @@ export function setDepressionLimitDeg(v) {
   const n = Number(v);
   if (Number.isFinite(n)) depLimitDeg = Math.min(89, Math.max(1, n));
   return depLimitDeg;
+}
+
+/**
+ * P337: how far the upper body (spine chain + head) can actually pitch, in
+ * degrees, either way. This is the anatomical floor under the whole aim system,
+ * so it is a THIRD live value, not a constant baked into two files.
+ *
+ * Everything downstream leans on it:
+ *  - `player.ts` clamps the aim pitch to ±this, then splits it down the chain
+ *    (spine 14%, spine1 31%, spine2 37%, head 18%);
+ *  - the trigger gate charges only the OVERHANG past it (P336), so raising this
+ *    narrows `pitchErr` and can silently unblock shots the panel had gated;
+ *  - once the spine stops, the gun visually stops too while the crosshair keeps
+ *    going — that gap is the lie P328 accepted on purpose.
+ *
+ * Default 35° comes from human trunk flexion/extension in an upright stance
+ * (~30-40° before the pelvis starts to tip). Past ~45° the pose reads as a
+ * broken back unless the legs join in, which this rig does not do.
+ */
+export const SPINE_PITCH_DEG = 35;
+let spinePitchDeg = SPINE_PITCH_DEG;
+/** Live spine travel, degrees / radians. Read it through the functions — a
+ *  cached copy silently freezes at the default while the panel moves on. */
+export function spinePitchMaxDeg() { return spinePitchDeg; }
+export function spinePitchMaxRad() { return (spinePitchDeg * Math.PI) / 180; }
+/** 5..80 deg. Above 60 the spine chain folds the chest skin in on itself and
+ *  the arms pass through the torso, so the panel stops there; below 5 the
+ *  upper body is a plank and aiming at all reads as broken. */
+export function setSpinePitchMaxDeg(v) {
+  const n = Number(v);
+  if (Number.isFinite(n)) spinePitchDeg = Math.min(80, Math.max(5, n));
+  return spinePitchDeg;
 }
 
 export const MAX_HP = 100;

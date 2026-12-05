@@ -33,6 +33,10 @@ import {
   elevationLimitRad,
   setDepressionLimitDeg as applyDepressionLimitDeg,
   setElevationLimitDeg as applyElevationLimitDeg,
+  setSpinePitchMaxDeg as applySpinePitchMaxDeg,
+  /** aliased: the game object exposes methods with the same names (P337). */
+  spinePitchMaxDeg as readSpinePitchMaxDeg,
+  spinePitchMaxRad,
   PLAYER_SPEED,
   RESERVE_AMMO,
   SPRINT_MULT,
@@ -137,6 +141,9 @@ export interface TerrafrontGame {
   setElevationLimitDeg(deg: number): void;
   depressionLimitDeg(): number;
   setDepressionLimitDeg(deg: number): void;
+  /** P337: live spine travel, degrees (the anatomical floor under the gate). */
+  spinePitchMaxDeg(): number;
+  setSpinePitchMaxDeg(deg: number): void;
   refs: Record<string, unknown>;
 }
 
@@ -291,9 +298,9 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
    * 38°/60° window firing exactly as before (worst case 60−35 = 25°).
    */
   let pitchGateRad = (30 * Math.PI) / 180;
-  /** Spine travel, mirrored from `AIM_PITCH_MAX` in player.ts. Kept as a local
-   *  copy so the gate does not depend on a bone rig being loaded. */
-  const SPINE_PITCH_MAX = (35 * Math.PI) / 180;
+  /** Spine travel: one live value in shared/movement.js (P337), shared with
+   *  `player.ts`'s bone clamp. A local copy here would drift the moment the
+   *  panel moved the real one, and the gate would charge a phantom overhang. */
   /** Sling time. Kept exactly where upstream had it (0.22 s / 2) so a quick
    *  re-press still starts from a low gun instead of a stale shoulder. */
   const RAISE_DROP = 0.11;
@@ -998,7 +1005,8 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     // P336: same gate on the vertical axis. The body's actual aim pitch is the
     // camera pitch clamped to the spine's travel; everything past that is the
     // gun failing to follow, so only the overhang is charged to the gate.
-    const bodyPitch = Math.max(-SPINE_PITCH_MAX, Math.min(SPINE_PITCH_MAX, controls.pitch));
+    const spineMax = spinePitchMaxRad();
+    const bodyPitch = Math.max(-spineMax, Math.min(spineMax, controls.pitch));
     const pitchErr = Math.abs(controls.pitch - bodyPitch);
     const firePitchReady = pitchErr <= pitchGateRad;
     xhairDbg.pitchDeg = (pitchErr * 180) / Math.PI;
@@ -1556,6 +1564,12 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       controls.pitch = Math.max(-elevationLimitRad(), Math.min(depressionLimitRad(), controls.pitch));
       net.sendElev(elevationLimitDeg(), depressionLimitDeg());
     },
+    // P337: spine travel is CLIENT-ONLY (the authority never looks at bones),
+    // so there is no packet here — unlike the aim window above. Lowering it
+    // widens `pitchErr` and can gate shots the player used to make; the pose
+    // also eases to the new clamp because `updateAimPitch` smooths its target.
+    spinePitchMaxDeg: () => Math.round(readSpinePitchMaxDeg()),
+    setSpinePitchMaxDeg: (deg) => { applySpinePitchMaxDeg(deg); },
     refs: { engine, controls, net, me, meAvatar, tracers, bulletHoles, remotes, mobs, debug: debugApi, reticle: reticleTuning,
       xhair: xhairDbg },
   };
@@ -1577,6 +1591,8 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       setElevationLimitDeg: game.setElevationLimitDeg,
       depressionLimitDeg: game.depressionLimitDeg,
       setDepressionLimitDeg: game.setDepressionLimitDeg,
+      spinePitchMaxDeg: game.spinePitchMaxDeg,
+      setSpinePitchMaxDeg: game.setSpinePitchMaxDeg,
       wallHolster: (v?: boolean) => (v === undefined ? wallHolstered : (wallHolstered = v)),
       teleport: (x: number, z: number) => game.setPose([x, terrainHeight(x, z), z]),
       // P285 QA: inject a footfall at an arbitrary world position, and read

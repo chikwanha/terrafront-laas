@@ -490,6 +490,12 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
   add({ key: 'aim.down', label: '瞄准 俯射上限 (°)', min: 1, max: 89, step: 1, persist: false,
     get: () => game.depressionLimitDeg(),
     set: (v) => { game.setDepressionLimitDeg(v); } });
+  // P337: the spine itself. It is the floor under everything vertical: the bone
+  // clamp in player.ts and the gate's overhang both read this one number, so
+  // lowering it is the only way to make "he really cannot bend that far" true.
+  add({ key: 'aim.spineMax', label: '脊柱 俯仰行程 (°)', min: 5, max: 80, step: 1, persist: false,
+    get: () => game.spinePitchMaxDeg(),
+    set: (v) => { game.setSpinePitchMaxDeg(v); } });
   // Vegetation shadow budget — the single biggest frame-time knob in the build
   // (each cascade crop is one draw call per pool/ring, and shadows were ~2/3 of
   // the 1100 draws/frame). 1 = nearest cascade only, 4 = upstream look.

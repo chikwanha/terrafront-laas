@@ -69,7 +69,7 @@ import { clamp, dot, float, fract, mix, modelViewMatrix, normalView, positionLoc
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { clone as cloneSkeleton } from 'three/addons/utils/SkeletonUtils.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { PLAYER_SPEED, RESPAWN_SECONDS } from '../shared/movement.js';
+import { PLAYER_SPEED, RESPAWN_SECONDS, spinePitchMaxRad } from '../shared/movement.js';
 import {
   SWITCH_DRAW_DELAY,
   SWITCH_IN_SECONDS,
@@ -298,8 +298,11 @@ const HEAD_BONE = /^mixamorigHead_\d+$/;
  * before that: clamp the torso to ±35°, split it down the chain, and let the
  * gun/hand inherit it instead of rotating `weaponAnchor` separately (which
  * would detach the muzzle from the hands).
+ *
+ * P337: the 35° is now the live `spinePitchMaxRad()` in shared/movement.js
+ * (F1 row `aim.spineMax`), because the trigger gate reads the same number —
+ * two copies would drift apart the moment either one moved.
  */
-const AIM_PITCH_MAX = (35 * Math.PI) / 180;
 const AIM_PITCH_SMOOTH = 8;
 /** Shares must sum to 1: spine 4.9°, spine1 10.9°, spine2 13°, head 6.3° at
  *  the 35° limit. Pelvis gets 0 — tipping it drags the planted feet. */
@@ -1395,7 +1398,7 @@ export class Avatar {
   private readonly overlayBones: Object3D[] = [];
   private readonly overlayBase: Quaternion[] = [];
   private overlayCaptured = false;
-  /** Smoothed aim pitch currently applied to the spine, radians (±AIM_PITCH_MAX).
+  /** Smoothed aim pitch currently applied to the spine, radians (±`spinePitchMaxRad()`).
    *  Independent of the clip: `mixer.update` rewrites the bones every frame and
    *  this additive world-space rotation is re-applied right after it. */
   private aimPitch = 0;
@@ -3100,12 +3103,17 @@ export class Avatar {
    * P325: gated by `setAimPitch` (weapon ready) rather than the tactical stance
    * — the hip carry needs the same bend, or the gun tracks the crosshair while
    * the body points at the horizon.
+   *
+   * P337: the clamp is read live (`spinePitchMaxRad()`), and because the target
+   * is smoothed rather than jumped, moving the panel value mid-aim eases the
+   * torso to the new limit instead of snapping.
    */
   private updateAimPitch(pitch: number, dt: number) {
     const rig = this.rig;
     if (!rig) return;
+    const maxPitch = spinePitchMaxRad();
     const target = this.aimPitchOn && !this.dead && !this.lowCarry
-      ? Math.max(-AIM_PITCH_MAX, Math.min(AIM_PITCH_MAX, -pitch))
+      ? Math.max(-maxPitch, Math.min(maxPitch, -pitch))
       : 0;
     this.aimPitch += (target - this.aimPitch) * (1 - Math.exp(-dt * AIM_PITCH_SMOOTH));
     if (Math.abs(this.aimPitch) < 1e-4) return;
