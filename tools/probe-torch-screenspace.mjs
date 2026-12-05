@@ -14,6 +14,7 @@
  */
 import { chromium } from 'playwright';
 import sharp from 'sharp';
+import { quietScene } from './probe-quiet.mjs';
 
 const CHROME = process.env.CHROME_PATH ?? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 const BASE = process.env.BASE_URL ?? 'http://127.0.0.1:8791';
@@ -64,6 +65,7 @@ try {
   await page.goto(`${BASE}/?preset=low&seed=1`, { waitUntil: 'domcontentloaded', timeout: 90000 });
   await page.waitForFunction(() => Boolean(window.__laas?.ready), null, { timeout: 300000 });
   await page.click('#play');
+  await quietScene(page); // 敌人不进画面，否则两帧差分里混进它的移动/枪口闪光
   await page.waitForTimeout(2600);
   await page.evaluate(() => {
     const canvas = document.querySelector('canvas');
