@@ -94,11 +94,6 @@ const EDGE_FOG_SOLID0 = 0.7;
 const TORCH_BEAM_DECAY = 1.6;
 /** Normalisation distance: the falloff term equals 1 at 4 m. */
 const TORCH_BEAM_DECAY_REF = 4.0;
-/** Silhouette softness as an ANGLE on the cone (rad). `A = 1 − (cosψ/cosθ)²`
- *  is zero exactly on the cone surface and ≈ 2·tanθ·δ just outside it, so the
- *  smoothstep threshold must scale with tan or the feather shrinks as 1/tan
- *  and the rim reads as a hard cut at wide angles. */
-const TORCH_RIM_ANGLE = 0.031;
 /** Half-angle the shaft's brightness was tuned at (must match player.ts
  *  TORCH_ANGLE). The chord grows ∝ tanθ, so dividing it out keeps the panel's
  *  angle slider changing the REACH, not the brightness. */
@@ -778,35 +773,31 @@ export class PostStack {
       // crosshair, so the sight line is ALWAYS inside the cone's half-angle:
       // dropping A < 0 would delete the only case that exists here.
       //
-      // P343b: and in that regime the quadratic DEGENERATES. The camera sits
-      // ~3.5 m behind the apex on (almost) the axis, so the sight line enters
-      // the cone exactly at the apex — a tangent. `disc` collapses to ~0 and
-      // flips sign frame to frame, which is why the shaft measured as pure
-      // zero. Test the midpoint of the slab instead: if the line is inside
-      // there, the whole slab is inside and the chord is the slab itself.
-      const tSlabLo = lo.max(0);
-      const tSlabHi = hi.min(sceneDist);
-      const tm = tSlabLo.add(tSlabHi).mul(0.5);
-      const eMid = A.mul(tm).mul(tm).add(B.mul(2).mul(tm)).add(C);
-      const degenerate = disc.lessThanEqual(0).and(eMid.lessThan(0));
+      // P344: ONE expression for both signs of A.
+      //   A > 0 → the inside set is the root interval [r0, r1]
+      //   A < 0 → it is the COMPLEMENT of that interval inside the slab
+      // P343 took the root interval unconditionally (with a `degenerate` patch
+      // for disc ≤ 0). With a chase camera A is negative almost everywhere, so
+      // that returned the sliver between the two surface crossings — a couple of
+      // metres around the apex — instead of the 17 m of shaft actually inside
+      // the cone. The result was a dark core, a bright ring and a hard edge
+      // wherever `disc` changed sign: the "光柱轮廓有点怪" wedge.
+      // overlap is the length of [r0, r1] ∩ [tA, tB]; when disc ≤ 0 the two
+      // roots collapse to a point, which gives 0 for A > 0 (line never enters)
+      // and slabLen for A < 0 (line never leaves) — both correct, no branch.
+      const tA = lo.max(0);
+      const tB = hi.min(sceneDist);
+      const slabLen = tB.sub(tA).max(0);
+      const oLo = r0.min(r1).max(tA).min(tB);
+      const oHi = r0.max(r1).max(tA).min(tB);
+      const overlap = oHi.sub(oLo).max(0);
+      const chordV = A.greaterThan(0).select(overlap, slabLen.sub(overlap));
 
-      const tLoN = r0.min(r1).max(lo).max(0);
-      const tHiN = r0.max(r1).min(hi).min(sceneDist);
-      const tLo = degenerate.select(tSlabLo, tLoN);
-      const tHi = degenerate.select(tSlabHi, tHiN);
-      const chord = tHi.sub(tLo).max(0);
-
-      const ok = degenerate.or(disc.greaterThan(0).and(A.abs().greaterThan(1e-4)));
-      const chordV = ok.select(chord, float(0));
-
-      // Fade the SILHOUETTE. |A| is zero exactly where the sight line runs
-      // along the cone surface, so it is the natural rim coordinate: large when
-      // the line cuts the middle (or runs down the axis), zero on the outline.
-      // The chord alone cannot do this — a grazing line still cuts the far half
-      // of a truncated cone, so it sits at its maximum right up to the rim and
-      // then steps to 0 (that step is the hard straight edge).
-      const rimSoft = tan.mul(2 * TORCH_RIM_ANGLE);
-      const rim = smoothstep(float(0), rimSoft, A.abs());
+      // The chord is walked between these two: the inside interval for A > 0,
+      // the whole slab for A < 0 (where the excluded hole sits at the apex,
+      // inside the wearer's own body, and is masked out anyway).
+      const tLo = A.greaterThan(0).select(oLo, tA);
+      const tHi = A.greaterThan(0).select(oHi, tB);
 
       // The eye INSIDE the volume: standing in the beam and looking back at the
       // lens punches a black disc with a bright rim (an iris). From inside there
@@ -866,7 +857,18 @@ export class PostStack {
           const coneR = tan.mul(along).max(0.02);
           const ratio = clamp(radial.div(coneR), 0, 1);
           const core = float(1).sub(smoothstep(float(0.15), float(1), ratio));
-          vis.addAssign(seg.mul(occl).mul(v).mul(core));
+          // P344: axial falloff PER TAP, not once at the chord's midpoint.
+          //   1 / d^decay × (1 − (d / cutoff)^4)²  — the SpotLight's own curve.
+          // A single midpoint sample made the far end of the beam brighter than
+          // the muzzle: a sight line that runs the WHOLE length carries a 37 m
+          // chord, and one midpoint weight cannot undo that, so the tip drew a
+          // bright disc ("a moon stuck on the end of the beam"). Integrating the
+          // falloff along the chord is also what the physics says — each tap is
+          // its own scattering volume, and the near ones win by 1/d^1.6.
+          const sTap = clamp(along, 0, len);
+          const invD = dRef.div(sTap.max(0.25)).pow(TORCH_BEAM_DECAY);
+          const cutT = clamp(float(1).sub(sTap.div(len).pow(4)), 0, 1);
+          vis.addAssign(seg.mul(occl).mul(v).mul(core).mul(invD).mul(cutT.mul(cutT)));
           occl.mulAssign(v);
         }
       });
@@ -877,33 +879,22 @@ export class PostStack {
       // looking-down-your-own-beam case at ~0.38 of the side-on case.
       // cos(scatter) = dot(axis, -rayDir) = -dv.
       //
-      // terrafront also multiplied by a hard `axisView` gate (zero within
-      // θ+1.2° of the axis, back at θ+18.6°). That gate assumed a first-person
-      // camera that can step OUT of its own beam; here the torch converges on
-      // the crosshair, so the sight line never leaves that band and the gate
-      // would be a permanent black. The phase term already dims the 180°
-      // backscatter case by 62%, which is the honest part of that gate.
+      // The coaxial case itself is handled a frame earlier, on the CPU: see the
+      // camera-vs-axis gate in TerrafrontGame. terrafront gates per PIXEL on
+      // δ = angle(rayDir, axis); that works for a first-person eye sitting on
+      // the axis, but here the camera trails the apex, so every ray that reaches
+      // the cone is inside the cone's own angular width (13.5° at 17 m of
+      // throw) and a per-pixel gate would be a permanent black.
       const g2 = float(TORCH_BEAM_G * TORCH_BEAM_G);
       const denom = g2.add(1).add(dv.mul(2 * TORCH_BEAM_G));
       const phase = g2.add(1).div(denom).pow(1.5).min(4);
 
-      // Where along the shaft the VISIBLE part sits, sampled at its midpoint —
-      // that is where the scattered energy visually comes from. Using the
-      // visible length (not the geometric chord) keeps a beam cut short by a
-      // trunk just as bright at the cut.
-      const sMid = clamp(cv.add(tLo.add(visible.mul(0.5)).mul(dv)), 0, len);
-      // Axial falloff MUST be the curve the SpotLight itself uses:
-      //   1 / d^decay × (1 − (d / cutoff)^4)²
-      // or the shaft keeps glowing where the pool has already died.
-      const invDist = dRef.div(sMid.max(0.25)).pow(TORCH_BEAM_DECAY);
-      const cut = clamp(float(1).sub(sMid.div(len).pow(4)), 0, 1);
-      const drop = invDist.mul(cut.mul(cut));
       // Cancel the chord's geometric growth (∝ tanθ) so opening the angle
       // slider changes the reach, not the brightness.
       const angNorm = float(TORCH_BEAM_DESIGN_TAN).div(tan);
 
       return this.uTorchColor.mul(visible).mul(phase)
-        .mul(drop).mul(rim).mul(eyeOut).mul(angNorm);
+        .mul(eyeOut).mul(angNorm);
     };
 
     // Inside a uniform branch so a torch that is off — the common case — costs

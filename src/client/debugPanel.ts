@@ -22,7 +22,8 @@ import {
 import { resetReticleTuning, reticleTuning } from '../game/reticle';
 import { cameraSettings, DEFAULT_CAMERA, resetCameraSettings } from '../shared/camera.js';
 import {
-  resetTorchMount, setTorchAdaptTest, torchAngle, torchBeamGain, torchFlareDayFloor,
+  resetTorchMount, setTorchAdaptTest, setTorchAxisFade, torchAngle, torchAxisFade,
+  torchBeamGain, torchFlareDayFloor,
   torchIntensity, torchMount, torchRange, touchTorchMount,
 } from './player.js';
 import {
@@ -248,6 +249,9 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
   // P343: 屏幕空间光柱的总体强度（terrafront 原值 0.065，按本工程测光重调）
   add({ key: 'torch.beam', label: '光柱强度', min: 0, max: 0.6, step: 0.005,
     get: () => Number(torchBeamGain.value), set: (v) => { torchBeamGain.value = v; } });
+  // P344: 顺着光轴看时把光柱淡掉（0 = 一直显示，1 = 同轴时隐藏）
+  add({ key: 'torch.axisFade', label: '同轴淡出', min: 0, max: 1, step: 0.05,
+    get: () => torchAxisFade, set: (v) => { setTorchAxisFade(v); } });
   add({ key: 'torch.flareDay', label: '白天炫光下限', min: 0, max: 0.6, step: 0.01,
     get: () => Number(torchFlareDayFloor.value), set: (v) => { torchFlareDayFloor.value = v; } });
   (['x', 'y', 'z'] as const).forEach((k) => {

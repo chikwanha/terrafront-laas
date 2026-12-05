@@ -1025,6 +1025,14 @@ export const torchIntensity = uniform(TORCH_INTENSITY);
  *  differently, so this is a panel row instead of a constant. It multiplies the
  *  whole scattered term, so it is the one knob for "how thick is the beam". */
 export const torchBeamGain = uniform(TORCH_BEAM_GAIN);
+/** P344: how much the coaxial gate may dim the shaft — 0 keeps it visible while
+ *  looking straight down the barrel, 1 (default) hides it. terrafront carries the
+ *  same knob (`torch.axisFade`) for judging a beam from a fixed camera; kept
+ *  because "is this the gate or the beam?" is the first question anyone asks. */
+export let torchAxisFade = 1;
+export function setTorchAxisFade(v: number): void {
+  torchAxisFade = Math.min(Math.max(v, 0), 1);
+}
 /** P199: live half-angle, RADIANS (default TORCH_ANGLE = 0.19 ≈ 10.9°).
  *  Same "one scalar, four consumers" rule as the range: the SpotLight's own
  *  `angle` (three rebuilds the shadow camera's fov from it, see

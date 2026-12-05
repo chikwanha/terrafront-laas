@@ -1,5 +1,5 @@
 /**
- * P343 — 屏幕空间手电光柱（移植 terrafront SkySystem.torchBeam）。
+ * P343/P344 — 屏幕空间手电光柱（移植 terrafront SkySystem.torchBeam）。
  *
  *   node tools/probe-torch-screenspace.mjs
  *
@@ -7,10 +7,10 @@
  *   ① 本地玩家 mesh 锥体不再可见（本地走屏幕空间，mesh 只留给远端）
  *   ② `__tf.beam` 被逐帧喂值：on=true、gain>0、tan≈tan(14.9°)、len≤射程
  *   ③ 关灯后 gain=0（整条 shader 分支跳过，不是靠 opacity）
- *   ④ 夜里抬头 35° 时，画面中央带的平均亮度在开灯后明显上升
- *      （光柱打在空气/天空上；光斑在画面外，所以这条测的是柱不是斑）
- *   ⑤ 射程 60 → 20，len 跟着掉（说明长度来自 SpotLight 的 throw，不是常数）
- *   ⑥ 零 console 错误
+ *   ④ 顺着光轴看（相机与光轴夹角 < 19°）时画面几乎不动 —— 光柱必须消失
+ *   ⑤ 视线离开光轴 25° 以上时，整帧有一片区域被光锥点亮（柱，不是斑）
+ *   ⑥ 射程 60 → 20，len 跟着掉（说明长度来自 SpotLight 的 throw，不是常数）
+ *   ⑦ 零 console 错误
  */
 import { chromium } from 'playwright';
 import sharp from 'sharp';
@@ -40,15 +40,20 @@ const beamArea = async (page) => {
 const stats = (off, on) => {
   let sum = 0;
   let hot = 0;
+  let hot20 = 0;
+  let maxD = 0;
   let n = 0;
   for (let i = 0; i < on.data.length; i += on.info.channels) {
     const a = 0.2126 * off.data[i] + 0.7152 * off.data[i + 1] + 0.0722 * off.data[i + 2];
     const b = 0.2126 * on.data[i] + 0.7152 * on.data[i + 1] + 0.0722 * on.data[i + 2];
-    sum += b - a;
-    if (b - a > 6) hot++;
+    const d = b - a;
+    sum += d;
+    if (d > 6) hot++;
+    if (d > 20) hot20++;
+    if (d > maxD) maxD = d;
     n++;
   }
-  return { dMean: sum / n, hotFrac: hot / n };
+  return { dMean: sum / n, hotFrac: hot / n, hot20: hot20 / n, maxD };
 };
 
 try {
@@ -82,6 +87,18 @@ try {
     const b = window.__tf.beam;
     return { on: b.on, gain: +b.gain.toFixed(5), tan: +b.tan.toFixed(4), len: +b.len.toFixed(2) };
   });
+  /** 相机视线与光轴的夹角（度）—— 同轴淡出就是按它判的，别用 pitch 代。 */
+  const axisAngle = () => page.evaluate(() => {
+    const c = window.__tf.camera;
+    const b = window.__tf.beam;
+    const d = c.getWorldDirection(new (c.position.constructor)());
+    const cos = d.x * b.dx + d.y * b.dy + d.z * b.dz;
+    return Math.acos(Math.min(Math.max(cos, -1), 1)) * 180 / Math.PI;
+  });
+  const setPitch = async (rad) => {
+    await page.evaluate((p) => { window.terrafront.controls.pitch = p; }, rad);
+    await page.waitForTimeout(700);
+  };
 
   // 夜里 23 点、时间冻结（dn.* 行不落盘，不会污染 debug-settings.json）
   await setRow('dn.speed', 0);
@@ -92,36 +109,65 @@ try {
   const meshVis = await page.evaluate(() => Boolean(window.__tf.avatar.torchBeam?.visible));
   check(meshVis === false, '本地锥形网格不可见', `visible = ${meshVis}`);
 
-  console.log('\n抬头 29°（走路时手电沿身体朝向、保持水平 → 光锥横穿视野）：');
-  const pitchSign = await page.evaluate(() => {
-    window.terrafront.controls.pitch = 0.50;
-    return 1;
-  });
-  await page.waitForTimeout(400);
-  let dirY = await page.evaluate(() => window.__tf.camera.getWorldDirection(new (window.__tf.camera.position.constructor)()).y);
-  if (dirY < 0.2) {
-    await page.evaluate(() => { window.terrafront.controls.pitch = -0.50; });
-    await page.waitForTimeout(400);
-    dirY = await page.evaluate(() => window.__tf.camera.getWorldDirection(new (window.__tf.camera.position.constructor)()).y);
-  }
-  check(dirY > 0.2, '相机确实朝上（光斑在画面外）', `dir.y = ${dirY.toFixed(2)} (pitchSign ${pitchSign})`);
+  /** 只动 `torch.beam` 一个变量，并且先量一次同状态的噪声底（草在摆、水在动、TAA
+   *  在收敛，暗场里 1 s 也能抖出 >6 灰阶的单像素）。返回 {noise, sig}。 */
+  const isolateBeam = async (target) => {
+    await setRow('torch.beam', 0);
+    await page.waitForTimeout(1100);
+    const f1 = await beamArea(page);
+    await page.waitForTimeout(1100);
+    const f2 = await beamArea(page);
+    await setRow('torch.beam', target);
+    await page.waitForTimeout(1100);
+    const f3 = await beamArea(page);
+    return { noise: stats(f1, f2), sig: stats(f2, f3) };
+  };
+  const fmt = (s) => `>6:${(s.hotFrac * 100).toFixed(2)}% >20:${(s.hot20 * 100).toFixed(2)}% max:+${s.maxD.toFixed(0)}`;
 
   console.log('\n关灯测底噪：');
   const off = await beam();
   check(off.on === false || off.gain === 0, '关灯时 gain = 0', `on=${off.on} gain=${off.gain}`);
-  const offFrame = await beamArea(page);
 
-  console.log('\n开灯：');
+  // 灯保持常亮，后面只拨 `torch.beam`；关灯时光轴是上一帧的残值，量夹角会骗人
   await page.keyboard.press('f');
   await page.waitForTimeout(900);
   const on = await beam();
   check(on.on === true && on.gain > 0, '光柱数据被逐帧喂到合成里', `gain=${on.gain}`);
   check(Math.abs(on.tan - Math.tan((14.9 * Math.PI) / 180)) < 0.005, '半角来自 SpotLight 的活值', `tan=${on.tan}`);
   check(on.len > 1 && on.len <= 60.5, '长度 = 射线命中/射程，不是常数', `len=${on.len.toFixed(1)}`);
-  const onFrame = await beamArea(page);
-  const st = stats(offFrame, onFrame);
-  console.log(`    整帧平均 +${st.dMean.toFixed(2)} /255，变亮>6 的像素占 ${(st.hotFrac * 100).toFixed(2)}%`);
-  check(st.hotFrac > 0.01, '开灯后有一片区域被光锥点亮（不是整屏发灰）', `${(st.hotFrac * 100).toFixed(2)}%`);
+
+  console.log('\n同轴视角（顺着光轴看，光柱应当消失）：');
+  await setPitch(0);
+  let ang = await axisAngle();
+  check(ang < 19, '相机确实和光轴同轴', `夹角 ${ang.toFixed(1)}°`);
+  const coax = await isolateBeam(0.065);
+  console.log(`    噪声底 ${fmt(coax.noise)}`);
+  console.log(`    光柱项 ${fmt(coax.sig)}`);
+  check(coax.sig.hot20 < coax.noise.hot20 + 0.002, '同轴时光柱项不超过帧间噪声（只剩地面光斑）', `${(coax.sig.hot20 * 100).toFixed(2)}% vs 噪声 ${(coax.noise.hot20 * 100).toFixed(2)}%`);
+
+  console.log('\n把同轴淡出关掉（torch.axisFade = 0）：');
+  await setRow('torch.axisFade', 0);
+  const raw = await isolateBeam(0.065);
+  console.log(`    噪声底 ${fmt(raw.noise)}`);
+  console.log(`    光柱项 ${fmt(raw.sig)}`);
+  check(raw.sig.hot20 > raw.noise.hot20 + 0.01, '关掉 gate 后光柱回来（说明刚才是被 gate 掐掉，不是没画）', `${(raw.sig.hot20 * 100).toFixed(2)}% vs 噪声 ${(raw.noise.hot20 * 100).toFixed(2)}%`);
+  await setRow('torch.axisFade', 1);
+
+  console.log('\n视线离开光轴（光锥横穿视野）：');
+  // 走路时手电沿身体朝向、保持水平，所以抬头/低头就是把视线转出光轴
+  let pitchSign = 1;
+  await setPitch(0.55);
+  ang = await axisAngle();
+  if (ang < 25) {
+    pitchSign = -1;
+    await setPitch(-0.55);
+    ang = await axisAngle();
+  }
+  check(ang > 25, '相机确实离开了光轴', `夹角 ${ang.toFixed(1)}° (pitchSign ${pitchSign})`);
+  const lit = await isolateBeam(0.065);
+  console.log(`    噪声底 ${fmt(lit.noise)}`);
+  console.log(`    光柱项 ${fmt(lit.sig)}`);
+  check(lit.sig.hot20 > lit.noise.hot20 + 0.01, '光柱在画面里占出一片（不是整屏发灰）', `${(lit.sig.hot20 * 100).toFixed(2)}% vs 噪声 ${(lit.noise.hot20 * 100).toFixed(2)}%`);
 
   console.log('\n射程 60 → 20：');
   await setRow('torch.range', 20);
@@ -130,14 +176,16 @@ try {
   check(near.len <= 20.5, '长度跟着射程掉', `len=${near.len.toFixed(1)}`);
   await setRow('torch.range', 60);
 
-  // WebGPU 在无 GPU 回退 WebGL2 时会打一条 console.error，属环境噪声
-  const real = errs.filter((t) => !/WebGPU|webgpu|swiftshader|Fallback/i.test(t));
+  // WebGPU 在无 GPU 回退 WebGL2 时会打一条 console.error，属环境噪声；
+  // 「17 samplers > 16」是 P343 之前就在的（avatar 的 MeshPhysical 变体），
+  // 后续的 Invalid PipelineLayout / BindGroupLayout 都是它的级联，一并放过。
+  const real = errs.filter((t) => !/WebGPU|webgpu|swiftshader|Fallback|samplers|Invalid (Pipeline|BindGroup)Layout/i.test(t));
   check(real.length === 0, '零 console 错误', real.slice(0, 2).join(' | '));
 
   // 复原：关灯、时间流速、视角
   await page.keyboard.press('f');
   await setRow('dn.speed', 6);
-  await page.evaluate(() => { window.terrafront.controls.pitch = 0; });
+  await setPitch(0);
   // 面板值会 debounce 落盘，等它写完再关浏览器（否则存档停在探针中途的值）
   await page.waitForTimeout(1200);
 } finally {

@@ -75,7 +75,7 @@ import { reticleTuning } from './reticle';
 import { footRipple } from '../render/FootRipple';
 import { footSplash } from '../render/FootSplash';
 
-import { Avatar, TORCH_ADAPT_MIN, preloadAvatarModel, setStandAimFade, setTorchAdaptation, tintFor, torchBeamWorld } from '../client/player.js';
+import { Avatar, TORCH_ADAPT_MIN, preloadAvatarModel, setStandAimFade, setTorchAdaptation, tintFor, torchAxisFade, torchBeamWorld } from '../client/player.js';
 import { WEAPON_TYPES } from '../client/weaponRig.js';
 import { MuzzleFx } from '../client/muzzleFx.js';
 import { sunState } from '../sky/dayNight.js';
@@ -1401,9 +1401,24 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       // now (see PostStack.setTorchBeam). Same apex / axis / half-angle / throw
       // the SpotLight carries, so shaft and pool cannot drift apart.
       const tb = torchBeamWorld;
+      // P344: coaxial suppression. Seen down its own barrel a shaft is not a
+      // shaft — it is the glow cone the player stands in, and its edge is the
+      // cone's own silhouette (a hard straight line across the screen). Real
+      // beams only read as beams when they cross the view. terrafront gates this
+      // per PIXEL on the ray-to-axis angle; a chase camera trails the apex, so
+      // every ray that reaches the cone already sits inside the cone's angular
+      // width and that gate would never open. One angle per frame instead,
+      // folded into the gain so the shader needs no extra input.
+      // Zero below θ+4°, full by θ+16°; `torchAxisFade` blends it away (F1).
+      const halfAng = Math.atan(tb.tan);
+      const axisCos = aimV[0] * tb.dx + aimV[1] * tb.dy + aimV[2] * tb.dz;
+      const cNear = Math.cos(halfAng + (4 * Math.PI) / 180);
+      const cFar = Math.cos(halfAng + (16 * Math.PI) / 180);
+      const tGate = Math.min(Math.max((axisCos - cNear) / (cFar - cNear), 0), 1);
+      const gate = 1 - torchAxisFade * (1 - tGate * tGate * (3 - 2 * tGate));
       engine.post.setTorchBeam?.(
         tb.ax, tb.ay, tb.az, tb.dx, tb.dy, tb.dz,
-        tb.tan, tb.len, tb.color, tb.on ? tb.gain : 0,
+        tb.tan, tb.len, tb.color, tb.on ? tb.gain * gate : 0,
       );
     }
     camGoal.set(camX, camY, camZ);
