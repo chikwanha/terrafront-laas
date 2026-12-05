@@ -124,6 +124,15 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P338 — 手电射程 40 → 60 m + 亮度上 F1（user: "现在把手电照射距离也改一下，现在有点近了，并且加到F1面板里"）** DONE.
+- 面板其实早就有「手电射程 (m)」，但**range 只有 8–40、默认顶格 40**，所以在他那边等于"已经到顶、调不动"。现在默认 **60**、滑块 8–**120**。
+- 光拉窗口不够：`decay = 1.6`，60 m 处亮度 ∝ I/60^1.6，只有 40 m 处的一半。所以同轮把 `TORCH_INTENSITY` **140 → 200 cd**，并新增面板行「手电亮度 (cd)」20–800。
+- **存档也要改**：`debug-settings.json` 里存着 `"torch.range": 40`，panel 的持久化会把它顶回来，已改成 60。
+- 亮度必须变活值 `torchIntensity`（uniform），并且**每帧只有 syncTorchAim 一个写入者**。真正的 bug 在 `setPose()` 末尾还有一句 `this.torchSpot.intensity = TORCH_INTENSITY * torchAdaptLevel`，把面板设的 400 当场盖回 200——`applyTorch` 里那句已删、`setPose` 里这句也删。
+- 连带：`shadow.camera.far` 跟射程同步（已有 per-frame 逻辑）；射程越远同一张 512² shadow 覆盖越长、近处越糊，这是既有代价。
+- 验证：新探针 `tools/probe-torch-range.mjs` **15 项 ALL PASS**——默认 60、滑块 max 120、按 F 后 `distance/far/intensity = 60/60/200`、改 100/30 灯立刻跟、亮度 200→400 让 intensity 精确翻倍、关灯 intensity = 0、零 console。
+- **已知缺口（未修，待定）**：本地玩家的锥形光柱没有可见实现。`TORCH_BEAM_SCREENSPACE = true` 让本地网格锥 `visible=false`，而 `torchBeamWorld` 这份世界空间锥数据在全仓库**没有任何读者**（P181 的 composite 接线后来丢了）。现在本地只剩 SpotLight 的地面光斑，远端 avatar 仍有网格锥。
+
 **P337 — 脊柱俯仰行程变成活值 + F1（user: "脊柱（上躯干）转动角度也可以调节吗？可以的话加到F1面板里"）** DONE.
 - 回答：可以调，而且原先**有两份**（`player.ts` 的 `AIM_PITCH_MAX`、`TerrafrontGame` 的 `SPINE_PITCH_MAX`，都写 35°）。两份镜像常数只要一边被调，就会变成"骨头转了、门控还在按旧的 35° 算超差"，所以先合并成一个活值再上面板。
 - 唯一存放点 `shared/movement.js`：`SPINE_PITCH_DEG = 35` + `spinePitchMaxDeg()/spinePitchMaxRad()` + `setSpinePitchMaxDeg()`（夹 **5..80**）。两个消费者都改走函数：`player.ts` 的 `updateAimPitch` 骨骼 clamp、`TerrafrontGame` 的门控 `bodyPitch`。游戏对象上同名方法加了别名 import（`readSpinePitchMaxDeg`）避免自指。

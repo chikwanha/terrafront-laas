@@ -23,7 +23,7 @@ import { resetReticleTuning, reticleTuning } from '../game/reticle';
 import { cameraSettings, DEFAULT_CAMERA, resetCameraSettings } from '../shared/camera.js';
 import {
   resetTorchMount, setTorchAdaptTest, torchAngle, torchFlareDayFloor,
-  torchMount, torchRange, touchTorchMount,
+  torchIntensity, torchMount, torchRange, touchTorchMount,
 } from './player.js';
 import {
   resetWeaponRig, rigFor, touchWeaponRig, WEAPON_RIG_DEFAULTS,
@@ -235,8 +235,13 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     get: () => reticleTuning.ringAlpha, set: (v) => { reticleTuning.ringAlpha = v; } });
 
   // --- torch -----------------------------------------------------------------
-  add({ key: 'torch.range', label: '手电射程 (m)', min: 8, max: 40, step: 0.5,
+  // P338: 40 -> 60 default, and the slider now reaches 120 so the throw can be
+  // pushed without a rebuild. Range alone only moves the fade window: decay 1.6
+  // means the far edge is dim regardless, so keep `torch.gain` next to it.
+  add({ key: 'torch.range', label: '手电射程 (m)', min: 8, max: 120, step: 0.5,
     get: () => Number(torchRange.value), set: (v) => { torchRange.value = v; } });
+  add({ key: 'torch.gain', label: '手电亮度 (cd)', min: 20, max: 800, step: 5,
+    get: () => Number(torchIntensity.value), set: (v) => { torchIntensity.value = v; } });
   add({ key: 'torch.angle', label: '手电半角 (°)', min: 5, max: 30, step: 0.1,
     get: () => Number(torchAngle.value) * 180 / Math.PI,
     set: (v) => { torchAngle.value = v * Math.PI / 180; } });

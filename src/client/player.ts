@@ -808,10 +808,15 @@ const TORCH_COLOR = 0xfff3dc;
 const TORCH_ANGLE = (14.9 * Math.PI) / 180;
 /** P180: the spot's own throw. The old 22 m read as a short throw against the
  *  tuned export (P208 bake): the panel settled on 40 m. The renderer's
- *  distance window fades to zero here, so pool and beam end together. */
-const TORCH_DISTANCE = 40;
-/** Candela: the WebGPU renderer is physical, so a handheld torch is strong. */
-const TORCH_INTENSITY = 140;
+ *  distance window fades to zero here, so pool and beam end together.
+ *  P338: 40 -> 60 (owner: "手电照射距离有点近"). This is the WINDOW, not the
+ *  brightness curve: decay 1.6 means the far edge is dim either way, so the
+ *  lamp went 140 -> 200 cd in the same round and both are panel rows now. */
+const TORCH_DISTANCE = 60;
+/** Candela: the WebGPU renderer is physical, so a handheld torch is strong.
+ *  P338: live (`torchIntensity`), because throwing the window 1.5x further
+ *  without more flux just moves the darkness 20 m out. */
+const TORCH_INTENSITY = 200;
 /** P180: DESIGN length of the cone geometry. The mesh is uniformly scaled per
  *  frame to the distance where the beam axis actually meets the ground (see
  *  `syncTorchBeamLength`), which keeps cone and light footprint locked on any
@@ -979,6 +984,12 @@ export const torchFlareDayFloor = uniform(0.22);
  *  again (the P178/P187 class of bugs). Half-angle stays fixed, so the pool
  *  and cone keep sharing the same boundary cone at every range. */
 export const torchRange = uniform(TORCH_DISTANCE);
+/** P338: live candela. Fifth member of the "one scalar" family — it is the only
+ *  one with an exact physical meaning (the SpotLight's intensity in cd), so the
+ *  panel shows candela rather than a 0..1 fudge. `applyTorch` no longer writes
+ *  intensity at all: `syncTorchAim` does it every frame so a slider move lands
+ *  without a state transition (the P197 bug, one parameter over). */
+export const torchIntensity = uniform(TORCH_INTENSITY);
 /** P199: live half-angle, RADIANS (default TORCH_ANGLE = 0.19 ≈ 10.9°).
  *  Same "one scalar, four consumers" rule as the range: the SpotLight's own
  *  `angle` (three rebuilds the shadow camera's fov from it, see
@@ -1885,6 +1896,12 @@ export class Avatar {
       // SpotLightShadow.updateMatrices, so there is nothing to rebuild by hand.
       const angle = Number(torchAngle.value);
       if (this.torchSpot.angle !== angle) this.torchSpot.angle = angle;
+      // P338: same per-frame treatment for the flux. Death and the torch switch
+      // are folded in here too, so the pool still goes dark on the same tick.
+      const want = this.torchWanted && !this.dead
+        ? Number(torchIntensity.value) * torchAdaptLevel
+        : 0;
+      if (this.torchSpot.intensity !== want) this.torchSpot.intensity = want;
     }
     // Solving the angle from the LAMP to the hit point (instead of copying the
     // camera pitch) is what makes the AIMED pool exact: the camera sits on a
@@ -2083,11 +2100,9 @@ export class Avatar {
     const on = this.torchWanted && !this.dead;
     // P150j: constant lamp × eye adaptation — the pool's contrast against
     // ambient drops smoothly with daylight (Weber); see the torchAdapt note.
-    if (this.torchSpot) {
-      this.torchSpot.intensity = on ? TORCH_INTENSITY * torchAdaptLevel : 0;
-      // P197: range is synced per-frame in syncTorchAim, not here — applyTorch
-      // only fires on state transitions, which froze the pool at the old range.
-    }
+    // P338: BOTH the lamp's range and its intensity moved to `syncTorchAim`
+    // (per-frame). This method only fires on state transitions, which froze
+    // those two at whatever the slider read when the torch last toggled.
     if (this.torchBeam) {
       // P181: the local avatar's shaft comes from the composite; the mesh stays
       // for remotes (one light in the composite — see SkySystem.setTorchBeam).
@@ -2315,13 +2330,11 @@ export class Avatar {
       }
     }
     // P150f: aim-exact torch orientation, after the mixer wrote the bones.
+    // P338: this also refreshes the spot's intensity per frame — the old copy
+    // here wrote `TORCH_INTENSITY` (a constant) immediately afterwards and
+    // silently overwrote whatever the panel had just set. One writer only:
+    // syncTorchAim, which already folds in the off/dead case.
     this.syncTorchAim(dt, aimTarget);
-    // P150j: main.ts re-feeds the shared adaptation uniform every frame; the
-    // spot's intensity is CPU-side, so refresh it here (idempotent, and the
-    // off state is handled by applyTorch's intensity 0).
-    if (this.torchSpot && this.torchWanted && !this.dead) {
-      this.torchSpot.intensity = TORCH_INTENSITY * torchAdaptLevel;
-    }
 
     // Stride phase for the camera (see `legCycles`). Read after `animate()` so
     // it is the clip that was just selected, and before anything else touches
