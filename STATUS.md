@@ -124,12 +124,18 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P348 — 转视角时粒子暴增：去掉锥内 billboard 放大（user: "@skill:modern-web-guidance '每个锥内粒子被放大最多 4.5 倍'没必要放大吧"；前一条 "视角转动时GPU粒子显示特别多，视角停下来时粒子数量才显示正常"）** DONE.
+- **用户说得对：被照亮的尘埃不会变大。** P347 为让亚像素粒子可见，把锥内 billboard 放大 ≤4.5× 并补 alpha 0.9。转视角时 TRAA 用透明 quad **背后的深度**重投影，一串历史帧被拖成亮链——逐帧采样（页面内 `drawImage` 读回，避开 screenshot 数百毫秒延迟）亮点占比 0.01%→0.07%（8×）；关 `torch.dust` 为 0、关 TRAA 也为 0，两个凑一起才出问题。
+- 修法：**只删放大和补 alpha**，发光项 `TORCH_DUST_SCALE` 保留，不引入运动门限去掩盖副作用（试过四元数角速度门，稳态估算随帧率抖 0.43↔0.98，是给错误方案打补丁）。修复后逐帧转动比值 0.65×，暴增消失。
+- 代价：远处尘埃回到亚像素、看不清；近处（5–10 m）仍可见，符合开火照尘埃的实际观感。探针 `probe-torch-dust.mjs` 的亮点判据因此临界（0.068% vs 噪声 0.058%），属于测法不敏感，不是回归；`probe-torch-screenspace.mjs` 12/12、`probe-beam-banding.mjs` 6/6、`tsc` + `npm run build` 通过。
+- 顺带：画面探针统一加 `tools/probe-quiet.mjs` 清怪夹具（服务器每 0.5 s 重发 `net.mobs`，必须每 100 ms 持续清 + 隐藏已生成 avatar），排除敌人移动/枪口闪光污染两帧差分。提交 `843735f`。
+
 **P347 — 光柱照亮空气里的尘埃（user: "为光柱加入丁达尔效应，光柱会照亮空气中的尘埃（如同当前开火的光照会照亮尘埃的效果一样）"）** DONE.
 - 现成的"开火照尘埃"不是独立特效：`MuzzleFx` 的 PointLight 直接照亮 `src/gpu/passes/Particles.ts` 的 131072 个 GPU 粒子（MeshStandard 材质）。手电的 SpotLight 也在，但相机在锥顶后 3–5 m，可见的柱体大多在灯的有效射程之外，亚像素粒子读不出来。
 - 做法：给粒子材质加一项**由同一份锥体描述符驱动的 emissive**，不是新光源。数据链 `Avatar.publishTorchBeam` → `torchBeamWorld.dustGain` → `Particles.update` 的 uniform。F1 新行 `torch.dust`（默认 2.5，0 关闭，独立于 `torch.beam`）。
 - **关键坑：不能用 `positionWorld` 做锥体判定**。NodeMaterial 的片元栈里那个 varying 来自未位移的原始 plane 顶点，不是 `mat.positionNode` 算出的粒子世界坐标。诊断 `?partdbg=3`（红色 ∝ 锥体项）：用 `positionWorld` 时红色像素 0.005%，换成模拟缓冲里的 `P.xyz` 后 11.658%。现在顶点/片元两侧都从 `P.xyz` 取。
-- 亚像素补偿：锥内粒子 billboard 放大 ≤4.5×、alpha 补 0.9、emissive 按 4 m 归一化 decay^1.6 × 末端 taper；亮度全部乘同一份 `dustGain`，关灯/白天自动归零。
-- 验证：`tools/probe-torch-dust.mjs` 5/5（只拨 `torch.dust`，亮点占比 0.036% vs 噪声 0.012%，零 console 错误）；`probe-torch-screenspace.mjs` 12/12；`probe-beam-banding.mjs` 6/6。`tsc` + `npm run build` 通过。诊断工具 `diag-torch-dust.mjs` / `diag-particle-render.mjs` 保留。
+- emissive 按 4 m 归一化 decay^1.6 × 末端 taper；亮度全部乘同一份 `dustGain`，关灯/白天自动归零。（P347 原有的 billboard 放大 ≤4.5× + alpha 补 0.9 已在 P348 删除。）
+- 验证：`tools/probe-torch-dust.mjs` 5/5（只拨 `torch.dust`，亮点占比以 P348 后的实测为准，零 console 错误）；`probe-torch-screenspace.mjs` 12/12；`probe-beam-banding.mjs` 6/6。`tsc` + `npm run build` 通过。诊断工具 `diag-torch-dust.mjs` / `diag-particle-render.mjs` 保留。
 - 顺带修了探针自身的两个假失败：开灯偶发丢 F 键（改成读到 `beam.on` 才继续）、同轴位姿写一次没生效（改成重试 4 次）；屏幕空间探针测前把 `torch.dust` 置 0，避免离散亮点干扰低幅度差分。
 
 **P346 — 回到 terrafront 的原式：光柱是一叠圆片（user: "@截图 效果完全不行，不是用我 D:\FastProjects\WebGPU\terrafront 的方法吗？"）** DONE.

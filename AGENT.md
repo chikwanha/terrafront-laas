@@ -341,7 +341,8 @@ docs/            THREE-NOTES / DELTA / DEVIATIONS
   以内的视线全是 `A ≤ 0`（弦被丢掉），中间是空的，只剩 θ 外面一圈**环**。窄门会让这圈环
   露出来（P346 实测：门窄到 6°，同轴帧的光柱面积 0.16% → 2.65%），那正是 P340 修掉的
   "准星周围的亮环"。门按 δ=angle(ray,axis) 逐像素算，smoothstep 从 `θ+1.2°` 到 `θ+18.6°`。
-- **P347：尘埃丁达尔是粒子材质里的一项 emissive，不是新光源，也不是 PostStack 的活**。开火之所以能照亮尘埃，是因为 `MuzzleFx` 的 PointLight 照在 `src/gpu/passes/Particles.ts` 的 MeshStandard 粒子上；手电的 SpotLight 在锥顶后 3–5 m，可见柱体大多超出灯的有效射程，亚像素粒子看不出来。现在 `torchBeamWorld.dustGain`（同一份锥体描述符，独立于 `torch.beam` 的 F1 行 `torch.dust`）喂进粒子 uniform，锥内粒子按 `decay^1.6` + 末端 taper 发光，并把 billboard 放大 ≤4.5×、alpha 补 0.9。`dustGain` 关灯/白天自动归零。
+- **P347：尘埃丁达尔是粒子材质里的一项 emissive，不是新光源，也不是 PostStack 的活**。开火之所以能照亮尘埃，是因为 `MuzzleFx` 的 PointLight 照在 `src/gpu/passes/Particles.ts` 的 MeshStandard 粒子上；手电的 SpotLight 在锥顶后 3–5 m，可见柱体大多超出灯的有效射程，亚像素粒子看不出来。现在 `torchBeamWorld.dustGain`（同一份锥体描述符，独立于 `torch.beam` 的 F1 行 `torch.dust`）喂进粒子 uniform，锥内粒子按 `decay^1.6` + 末端 taper 发光。`dustGain` 关灯/白天自动归零。
+- **P348：不要放大锥内粒子的 billboard，也不要补 alpha**。曾经放大 ≤4.5× 让亚像素尘埃可见，但转视角时 TRAA 用身后深度重投影这些透明 quad，一串历史帧被拖成亮链——逐帧实测亮点占比 0.01%→0.07%（8×），停下来收敛回 0.01%。用户原话"没必要放大吧"是对的：被照亮的尘埃不会变大。现在只靠 emissive，粒子尺寸进出锥体恒定；代价是远处尘埃看不清（符合物理，近处仍可见）。别再加运动门限去掩盖——那是在给错误方案打补丁。
 - **P347 雷区：`positionWorld` 在粒子片元栈里不是粒子的世界坐标**。NodeMaterial 的片元 varying 来自未位移的原始 plane 顶点，`mat.positionNode` 的模拟缓冲位移不会反映进去。锥体判定（顶点侧算尺寸、片元侧算 emissive）都必须直接读 `P.xyz`。诊断参数 `?partdbg=3` 把锥体项画成红色：用错坐标只有 0.005% 红像素，用对是 11.658%。不要靠"亮度看着差不多"判断，先做这个二分。
 - **沿轴看本来就该是一团软光**：走路时手电沿身体朝向保持水平（P184），抬头/低头就能让锥体
   横穿视野；ADS 时手电收敛准星、视线永远沿轴，此时看不到"柱"是几何事实，不是 bug。

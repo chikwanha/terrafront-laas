@@ -73,12 +73,12 @@ const BOX_H = 24; // m, vertical half-extent
  */
 /** Linear emissive gain. The mote quad is sub-pixel at 10 m and its alpha is
  *  only 0.5, so a physically scaled term disappears entirely. Calibrated by
- *  `probe-torch-dust.mjs` (bright-speck count, not a visual guess). */
+ *  `probe-torch-dust.mjs` (bright-speck count, not a visual guess).
+ *  P348: the quad is NOT enlarged inside the beam — a lit dust grain does not
+ *  grow. Enlarging it made a pan smear the bright quads into a chain (TRAA
+ *  reprojects them at the depth BEHIND the transparent quad, 8× bright pixels
+ *  vs standing still). Brightness alone carries the effect. */
 const TORCH_DUST_SCALE = 42;
-/** A pollen mote is 6-13 mm: sub-pixel past ~8 m, so even a bright one vanishes.
- *  A lit mote is effectively bigger (scattered light + bloom), so scale the
- *  billboard inside the beam. */
-const TORCH_DUST_SIZE_MAX = 4.5;
 const uTorchApex = uniform(new Vector3());
 const uTorchAxis = uniform(new Vector3(0, 0, -1));
 const uTorchTan = uniform(0.27);
@@ -86,9 +86,8 @@ const uTorchLen = uniform(60);
 const uTorchColor = uniform(new Color(0xfff3dc));
 const uTorchLevel = uniform(0);
 
-/** Cone test shared by the billboard scale (vertex stage, from the sim buffer)
- *  and the emissive term (fragment stage, from `positionWorld`). Keeping both
- *  on the same numbers is what makes the bright speck land inside the shaft. */
+/** Cone test for the emissive term. Read from the sim buffer (`P.xyz`), never
+ *  `positionWorld` — see the P347 diagnostic in AGENT.md. */
 function torchDustCone(p: NV3) {
   const rel = p.sub(vec3(uTorchApex));
   const along = dot(rel, vec3(uTorchAxis));
@@ -254,23 +253,19 @@ export class Particles {
     // varying comes from the ORIGINAL plane vertex, not `mat.positionNode`, so
     // every mote tests as "outside" — see the P347 diagnostic in AGENT.md.
     const dustCone = torchDustCone(P.xyz);
-    // Lit motes are effectively bigger than dark ones.
-    const dustSize = dustCone.mul(0.9).min(TORCH_DUST_SIZE_MAX);
-    const sizeScale = float(1).add(dustSize);
+    // P348: billboard keeps its physical size in or out of the beam. Only the
+    // emissive term changes — a brighter grain reads as lit, not as a bigger
+    // one. Enlarging it was the source of the pan-smear artifact.
     mat.positionNode = P.xyz
-      .add(right.mul(lx).mul(sizeScale))
-      .add(up.mul(ly).mul(sizeScale));
+      .add(right.mul(lx))
+      .add(up.mul(ly));
 
     // fade-in after respawn, fade-out near end of life
     const lifeK = smoothstep(0, 0.6, M.z).mul(smoothstep(0, 1.5, M.w.sub(M.z)));
     const r2c = uv().sub(0.5).length().mul(2);
     const soft = smoothstep(1, isLeafR.select(float(0.75), float(0.25)), r2c);
     const aK = isLeafR.select(float(1), isSnowR.select(float(0.95), float(0.5)));
-    mat.opacityNode = soft
-      .mul(lifeK)
-      .mul(aK)
-      .add(dustCone.mul(0.9))
-      .clamp(0, 1);
+    mat.opacityNode = soft.mul(lifeK).mul(aK);
 
     const leafTint = mix(
       vec3(0.28, 0.16, 0.05),
