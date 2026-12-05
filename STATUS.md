@@ -124,6 +124,18 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+> **P349–P356b（涉水重做 / 帧率归因 / 远级联投影体）的正文在文末 `Gotchas / lessons learned` 段**
+> （那一轮是追加写进去的，没回填到本节）。下面是 P357。
+
+**P357 — 启动加载屏（owner: "每次打开游戏总会卡一段时间才能进入，应该是加载对吧？是正常现象吗？可以加入加载进度条画面吗"）** DONE.
+- **诊断：不是加载慢的错觉，是加载过程零反馈。** `src/core/BootUI.ts` 一直读写 `#boot` / `#boot-msg` / `#boot-bar`，而 `index.html` 里**这三个元素从来就不存在**，`set()` 全程写空。菜单卡片是静态 HTML，页面一打开就能点「进入战场」，点掉之后正好盖住还在构建的世界 → 观感是卡死，不是加载。
+- 实测（新增 `tools/probe-boot-timeline.mjs`，headed + `--use-angle=d3d11`，50 ms 轮询 `__laas.progress`）：冷启动 **62.9 s**、热启动 **30.1–34.4 s**（驱动着色器缓存命中后）。分布：场景构建 14.5 s（八面体代理采集 6.5→13.8 s，5 个树种各 ~1.5 s）+ 首帧编译着色器 13.2 s（**只有 6 帧，单帧最长 10 s**）+ warmups 1.4 s。**21 MB `laas-heightmap.bin` 只占 54 ms，不是瓶颈。**
+- 改：`index.html` 加 `#boot` 层（z-index 25 > `#overlay` 20，加载期间菜单点不到）；`BootUI` 换原生 `<progress>`、进度**单调不回退**、`span(from,to,label)` 切子片、`mark()` 打 `[boot] +Ns (Δ Ns)` 控制台时间线、100 ms 秒表（`failLoud` 隐藏后自动停表）；`Engine.settle(frames, onFrame?)` 加逐帧回调 → 首帧报 `编译着色器 3/6`；`warmupWeapons(onStep)` 报 4 把枪。
+- 顺带修 HUD 漏光：`net.onWelcome` 原来无条件 `hud.classList.remove('hidden')`，而 welcome 包在启动期就到了 → 玩家还停在菜单，血条/弹药/准星已经露在菜单四周。改 `entered` 门控。
+- 文案：`Heightfield.ts` / `TerrainScene.ts` / `VegLibrary.ts` 的 `progress()` 全改中文（原本中英混排，半成品感）。
+- 验收：`probe-boot-timeline.mjs` 断言进度 2%→100% 连续无死区、`#boot` 最终 `display:none`、`#hud` 点击前 hidden / 点击后显示；`tsc --noEmit` 干净、`npm run build` 通过。
+- 未做（真正能砍启动时间的两个口子，已进 Next actions）：八面体代理采集 11 s、首帧 pipeline 编译 14 s。
+
 **P348 — 转视角时粒子暴增：去掉锥内 billboard 放大（user: "@skill:modern-web-guidance '每个锥内粒子被放大最多 4.5 倍'没必要放大吧"；前一条 "视角转动时GPU粒子显示特别多，视角停下来时粒子数量才显示正常"）** DONE.
 - **用户说得对：被照亮的尘埃不会变大。** P347 为让亚像素粒子可见，把锥内 billboard 放大 ≤4.5× 并补 alpha 0.9。转视角时 TRAA 用透明 quad **背后的深度**重投影，一串历史帧被拖成亮链——逐帧采样（页面内 `drawImage` 读回，避开 screenshot 数百毫秒延迟）亮点占比 0.01%→0.07%（8×）；关 `torch.dust` 为 0、关 TRAA 也为 0，两个凑一起才出问题。
 - 修法：**只删放大和补 alpha**，发光项 `TORCH_DUST_SCALE` 保留，不引入运动门限去掩盖副作用（试过四元数角速度门，稳态估算随帧率抖 0.43↔0.98，是给错误方案打补丁）。修复后逐帧转动比值 0.65×，暴增消失。
@@ -1457,6 +1469,12 @@ cov 0.62), contact shadows (?ablate=contact to A/B), black facets root-caused to
 
 ## Next actions (always keep current)
 
+- **启动耗时（2026-12-06，P357 实测后的两个大头）。** 冷启动 63 s / 热启动 31 s 里，**场景构建 14.5 s
+  （八面体代理采集 11 s，5 个树种各 ~1.5 s）**和**首帧 pipeline 编译 14 s（6 帧，单帧最长 10 s）**
+  各占一半，其余全加起来 < 2 s。① 代理采集可按树种落盘缓存（`VegLibrary.ts`，键含树种 + seed），
+  或先出 4×4 视图上线、后台再补 8×8；② Dawn 的 pipeline cache 没持久化，先查 three 0.184 的
+  `WebGPURenderer` 有没有把 `GPUPipelineCache` 暴露出来（能不能落 IndexedDB）。两条都必须用
+  **全新 profile** 重跑 `probe-boot-timeline.mjs` 才是冷启动数字——**别拿热启动当收益**。
 - **P313 landed; where the remaining submit time is (2026-12-04).** Material sharing took the frame to ~13.3 ms / cpu 11.73 (from 14.3 / 13.34); P313b (per-pool params → vertex constants) then to **11.8 ms / cpu 11.36 / 84.6 fps, materials 144**. Next CPU levers: ① what is left of `renderer.render` per-object work — re-run `probe-render-profile.mjs` now that 583 materials are gone, the mix has shifted (update/updateValue were 114 of 664 ms before); ② the last private-material pools (if any) and per-draw native calls (`writeBuffer`/`setVertexBuffer`); ③ **GPU now has ~10 ms of headroom per frame — raising internal resolution / adding quality is nearly free until it stops being CPU-bound** (that is the "make the GPU busy" answer, and the only one that does not sacrifice detail). ④ post-process pass merging: measured, **not worth it** (GPU 13 % busy, all remaining passes ≈1.6 ms combined).
 - **P312 — perf plan awaiting go/no-go (2026-12-04).** Frame is CPU-submit bound (measured: 16× fewer pixels = −1 % frame), so "raise GPU utilisation" = cut main-thread draw submission. Order: ① P284 step 1 material consolidation (→ **P313, DONE**); ② shadow-caster batch (612 of 863 draws, **only the shared-material half done** — cutting draw count is structural, P281 measured it as not worth it); ③ post-pass consolidation (**measured, dropped**); ④ OffscreenCanvas worker only if ①–③ fall short. Re-baseline on an idle machine before promising numbers — this box reads 20–24 fps where M1 reads 70+.
 - **P284 — awaiting a go/no-go on atlas step 1 (2026-12-03).** Measured prize: killing material count takes 18 % off the main thread (25.32 → 20.87 ms, materials 250 → 4). Step 1 = move `groupBase` + fade distances out of the material uniform into vertex data, so materials collapse to ~20; price 1–2 days, risk = a second vertex attribute in every `VegLibrary.make()` + per-species LOD-fade cross-check. Steps 2 (texture atlas) and 3 (geometry mega-buffer) are measured as not worth it. Do NOT start without the owner's word, and re-baseline with the browser closed (13 tabs of Chrome moved the reading 39 vs 71 fps).

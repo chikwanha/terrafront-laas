@@ -157,13 +157,15 @@ function variantInstance(seed: WorldSeed, id: string, v: number): Partial<Growth
   };
 }
 
+const SPECIES_ZH: Record<string, string> = {"spruce":"云杉","pine":"松","beech":"山毛榉","birch":"桦","karst":"喀斯特"};
+
 export async function buildVegLibrary(
   renderer: Renderer,
   seed: WorldSeed,
   progress: (p: number, msg: string) => void = () => {},
 ): Promise<VegLib> {
   // ---- shared captures -------------------------------------------------------
-  progress(0, 'veg: capturing foliage atlases');
+  progress(0, '植被：采集枝叶图集');
   const atlases = new Map<string, DataTexture>();
   for (const sp of [...TREE_SPECIES, ...UNDERSTORY_SPECIES, FERN_CAPTURE]) {
     if (!sp.foliage || atlases.has(sp.id)) continue;
@@ -264,7 +266,7 @@ export async function buildVegLibrary(
   }
 
   // ---- tree impostors (variant 0 R1 geometry, relightable octahedral) -------
-  progress(0.56, 'veg: capturing octahedral impostors');
+  progress(0.56, '植被：采集八面体代理');
   const impostors = new Map<number, ImpostorAtlas>();
   for (let ci = 0; ci < TREE_SPECIES.length; ci++) {
     const sp = TREE_SPECIES[ci] as SpeciesParams;
@@ -286,7 +288,7 @@ export async function buildVegLibrary(
       ci,
       await captureImpostor(renderer, parts, { centerY: t.stats.height * 0.5, radius }),
     );
-    progress(0.56 + 0.18 * ((ci + 1) / TREE_SPECIES.length), `veg: impostor ${sp.id}`);
+    progress(0.56 + 0.18 * ((ci + 1) / TREE_SPECIES.length), `植被：代理 ${SPECIES_ZH[sp.id] ?? sp.id}`);
   }
 
   // ---- understory: shrubs / fern / flowers (R1 only) -------------------------

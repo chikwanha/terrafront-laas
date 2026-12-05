@@ -59,7 +59,12 @@ export class Engine {
   private frameMsRing: number[] = [];
   private fpsEma = 0;
   private frameCounter = 0;
-  private settleWaiters: { frames: number; resolve: () => void }[] = [];
+  private settleWaiters: {
+    frames: number;
+    total: number;
+    resolve: () => void;
+    onFrame?: (done: number, total: number) => void;
+  }[] = [];
   private timestampsSupported = false;
   private timestampPending = false;
   private profiler: GpuProfiler | null = null;
@@ -149,9 +154,15 @@ export class Engine {
   }
 
   /** resolves after `frames` additional frames have been rendered */
-  settle(frames = 8): Promise<void> {
+  /**
+   * Resolve after `frames` rAF ticks. `onFrame` gets the running count so a
+   * boot screen can report progress inside a settle: the first frames of a
+   * session each compile a pipeline and can take seconds, and a caller that
+   * only hears "not yet" for ten of them cannot tell the player it is alive.
+   */
+  settle(frames = 8, onFrame?: (done: number, total: number) => void): Promise<void> {
     return new Promise((resolve) => {
-      this.settleWaiters.push({ frames, resolve });
+      this.settleWaiters.push({ frames, total: frames, resolve, onFrame });
     });
   }
 
@@ -188,7 +199,10 @@ export class Engine {
     this.collectStats(rawDt);
 
     if (this.settleWaiters.length > 0) {
-      for (const w of this.settleWaiters) w.frames -= 1;
+      for (const w of this.settleWaiters) {
+        w.frames -= 1;
+        if (w.onFrame) w.onFrame(w.total - w.frames, w.total);
+      }
       const done = this.settleWaiters.filter((w) => w.frames <= 0);
       this.settleWaiters = this.settleWaiters.filter((w) => w.frames > 0);
       for (const w of done) w.resolve();

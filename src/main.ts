@@ -56,6 +56,7 @@ async function boot(): Promise<void> {
 
   bootUI.set(0.08, 'creating renderer');
   const engine = await Engine.create(params, hooks);
+  bootUI.mark('renderer created');
 
   // Terrafront gameplay must update BEFORE the world systems: they copy camera
   // state in their own updateFns, and a one-frame-stale boom reads as cloud and
@@ -64,6 +65,7 @@ async function boot(): Promise<void> {
   const hmRes = await fetch('/terrain/laas-heightmap.bin');
   if (!hmRes.ok) throw new Error(`heightmap fetch failed: ${hmRes.status}`);
   installHeightmap(await hmRes.arrayBuffer());
+  bootUI.mark('heightfield installed');
 
   // Trunks/rocks are GPU-scattered (positions never reach the CPU), so the
   // collision volumes ship as a baked table next to the baked heightfield.
@@ -73,12 +75,14 @@ async function boot(): Promise<void> {
   const obRes = await fetch('/terrain/laas-obstacles.bin');
   if (!obRes.ok) throw new Error(`obstacles fetch failed: ${obRes.status}`);
   installObstacles(await obRes.arrayBuffer());
+  bootUI.mark('obstacles installed');
   // Publish the counts for the F1 panel: a module-level import there would get
   // its own HMR instance and read an empty table.
   (window as unknown as { __obstacles?: unknown }).__obstacles = obstaclesInfo();
 
   bootUI.set(0.09, 'connecting to room');
   const game = installTerrafrontGame(engine, hooks);
+  bootUI.mark('game installed');
 
   const seed = new WorldSeed(params.seed);
   registerScene('sanity', buildSanityScene);
@@ -95,6 +99,7 @@ async function boot(): Promise<void> {
     progress: (p, msg) => bootUI.set(0.1 + p * 0.85, msg),
   };
   await buildScene(params.scene, ctx);
+  bootUI.mark('scene built');
 
   // Both sides now read the same baked LAAS heightfield — no render-Y remap.
 
@@ -119,18 +124,33 @@ async function boot(): Promise<void> {
   hooks.flyCamEnabled = () => {};
 
   engine.start();
-  await engine.settle(6);
+  // The opening frames of a session compile every pipeline the scene needs.
+  // That is the single largest block of the boot timeline (13 s cold, and it
+  // is only six frames), so it gets a wide slice of the bar and a per-frame
+  // counter: a percentage that moves 0.2% while the screen is frozen for two
+  // seconds reads as a hang, a frame counter does not.
+  await engine.settle(6, (done, total) => {
+    bootUI.set(0.95 + 0.035 * (done / total), `编译着色器 ${done}/${total}`);
+  });
+  bootUI.mark('first frames drawn');
   // P291: pay the shader/pipeline compilation of all four guns behind the
   // boot overlay — otherwise the player's first swap to each slot stalls
   // 110–150 ms on a fresh session.
-  await game.warmupWeapons();
+  await game.warmupWeapons(bootUI.span(0.985, 0.992, '预热武器'));
+  bootUI.mark('weapons warm');
   // P292: same idea for impact dust/spark materials — a 10-round burst used
   // to compile one new shader per hit, stuttering for its first second.
+  bootUI.set(0.993, '预热命中特效');
   await game.warmupFx();
+  bootUI.mark('fx warm');
   // P293: enemy render/shadow pipelines (unique plain MeshStandardMaterial).
+  bootUI.set(0.996, '预热敌人');
   await game.warmupEnemies();
+  bootUI.mark('enemies warm');
   // P294: foot-splash compute kernels (first dispatch only happens in water).
+  bootUI.set(0.998, '预热水面');
   await game.warmupSplash();
+  bootUI.mark('water warm');
   bootUI.hide();
   hooks.ready = true;
   // P294: from here on, any new shader program is a lazy compile the player

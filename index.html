@@ -45,6 +45,62 @@
         color: #14181c; background: var(--accent); border: 0; border-radius: 10px; cursor: pointer;
       }
       #play:hover { filter: brightness(1.08); }
+      #play[aria-disabled="true"] { filter: grayscale(0.7) brightness(0.7); cursor: progress; }
+
+      /* Boot screen. Sits ABOVE #overlay (z 20) so the menu cannot be clicked
+       * while the world is still building: the menu card is static HTML and
+       * paints instantly, the scene behind it takes the better part of a
+       * minute, and a click in that window used to dismiss the card onto an
+       * empty canvas — which reads as a hang, not as loading. BootUI.ts drives
+       * the <progress> value and #boot-msg; everything here only styles it. */
+      #boot {
+        position: fixed; inset: 0; z-index: 25; display: grid; place-items: center;
+        background: radial-gradient(circle at 50% 42%, #101a22, #05080b 70%);
+        transition: opacity 400ms ease;
+      }
+      #boot.done { opacity: 0; pointer-events: none; }
+      /* The ID selector above out-specifies the UA's [hidden] rule, so without
+       * this the dismissed screen would keep compositing a full-screen layer
+       * forever (invisible, but still there). */
+      #boot[hidden] { display: none; }
+      .boot-card { width: min(420px, 82vw); }
+      .boot-title { margin: 0 0 4px; font-size: 26px; letter-spacing: 0.22em; font-weight: 700; }
+      .boot-sub { margin: 0 0 22px; color: var(--dim); font-size: 12px; letter-spacing: 0.06em; }
+      /* Native <progress>, fully custom-styled: appearance:none is what lets the
+       * UA look go, and the fill must be styled per-engine (grouping the
+       * -webkit- and -moz- pseudo-elements in one rule invalidates the whole
+       * rule). overflow:clip keeps the fill inside the track's radius. */
+      #boot-bar {
+        appearance: none; border: 0 solid; overflow: clip;
+        display: block; width: 100%; height: 6px; border-radius: 999px;
+        background: rgba(255, 255, 255, 0.12);
+        box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.35);
+        --boot-fill: linear-gradient(90deg, #ff8a5c, var(--accent));
+      }
+      #boot-bar::-webkit-progress-bar { background: transparent; }
+      #boot-bar::-webkit-progress-value {
+        background: var(--boot-fill); border-radius: 999px;
+        transition: inline-size 220ms linear;
+      }
+      #boot-bar::-moz-progress-bar {
+        background: var(--boot-fill); border-radius: 999px;
+        transition: inline-size 220ms linear;
+      }
+      .boot-meta {
+        display: flex; justify-content: space-between; margin-top: 9px;
+        font-size: 11px; color: var(--dim); letter-spacing: 0.08em;
+        font-variant-numeric: tabular-nums;
+      }
+      /* The stage line is the only thing that says "still alive" while a single
+       * GPU pipeline compile blocks a frame; the seconds counter next to the
+       * bar is the second one. */
+      #boot-msg { margin: 0 0 14px; font-size: 13px; color: #cfdbe4; min-height: 1.4em; }
+      #boot-elapsed { color: #6f8492; }
+      @media (prefers-reduced-motion: reduce) {
+        #boot { transition-duration: 0ms; }
+        #boot-bar::-webkit-progress-value { transition-duration: 0ms; }
+        #boot-bar::-moz-progress-bar { transition-duration: 0ms; }
+      }
 
       /* the HUD rides the same 16:9 box as the picture, so corner widgets do
        * not end up floating in the bars on a 21:9 window */
@@ -238,6 +294,19 @@
   </head>
   <body>
     <div id="app" tabindex="0"></div>
+
+    <div id="boot">
+      <div class="boot-card">
+        <h2 class="boot-title">TERRAFRONT</h2>
+        <p class="boot-sub">正在构建世界</p>
+        <p id="boot-msg" role="status" aria-live="polite">启动中…</p>
+        <progress id="boot-bar" max="100" value="0" aria-label="加载进度"></progress>
+        <div class="boot-meta">
+          <span id="boot-pct">0%</span>
+          <span id="boot-elapsed">0.0s</span>
+        </div>
+      </div>
+    </div>
 
     <div id="overlay">
       <div class="card">

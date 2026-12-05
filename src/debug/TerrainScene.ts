@@ -105,7 +105,7 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
   // ?shot=N boots straight into a composed bookmark — use ITS time of day
   const bootBm = params.shot !== null ? BOOKMARKS[params.shot - 1] : undefined;
   const bootTod = bootBm?.tod ?? params.timeOfDay;
-  ctx.progress(0.93, 'sky: baking atmosphere LUTs');
+  ctx.progress(0.93, '大气：烘焙天空查找表');
   const sunSky = new SunSky(engine, bootTod);
   await sunSky.init(engine.renderer);
   (engine as unknown as { sunSky?: SunSky }).sunSky = sunSky;
@@ -116,7 +116,7 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
   // canopy coverage map — BEFORE the probe field (probes ray-march the bare
   // heightfield; the canopy map is their only knowledge of the forest) and
   // before tiles (under-crown ambient)
-  ctx.progress(0.94, 'vegetation: scattering instances');
+  ctx.progress(0.94, '植被：散布实例');
   const scatter = await runScatter(engine.renderer, hf, seed);
   const canopyTex = await buildCanopyMap(engine.renderer, scatter.trees);
   engine.stats.counters['veg.trees'] = scatter.trees.count;
@@ -130,7 +130,7 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
 
   // irradiance probe field (Phase 3 GI; canopy-aware since Phase 5 —
   // ?ablate=canopygi rebuilds the bare-heightfield field for A/B)
-  ctx.progress(0.95, 'gi: gathering irradiance probes');
+  ctx.progress(0.95, '全局光照：收集辐照探针');
   const gi = new ProbeGI(
     hf,
     sunSky.atmosphere,
@@ -170,7 +170,7 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
     }
   }
 
-  ctx.progress(0.958, 'terrain: building tiles');
+  ctx.progress(0.958, '地形：构建瓦片');
   // shell refs for the panel toggles (declared before the builders that use them)
   let canopyShellRef: Mesh | null = null;
   let terrainFarShellRef: Mesh | null = null;
@@ -266,7 +266,7 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
   }
 
   // volumetric clouds (noise bake + sun-shadow map)
-  ctx.progress(0.97, 'sky: baking cloud noise');
+  ctx.progress(0.97, '天空：烘焙云噪声');
   const clouds = new Clouds(sunSky.atmosphere);
   await clouds.init(engine.renderer);
   // weather motion (Pillar F): drift on WORLD time so ?freeze=1 shots stay
@@ -347,7 +347,7 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
   }
 
   // HDR post stack: aerial perspective, clouds, GTAO, TRAA, bloom, exposure, grade
-  ctx.progress(0.98, 'post: building pipeline');
+  ctx.progress(0.98, '后处理：构建管线');
   const post = new PostStack(engine, sunSky.atmosphere, bootTod, clouds, froxels);
   // the haze must know where the ridges are, or it glows through them
   // (?ablate=hazeocc keeps the haze but skips the 4-probe horizon march, so
@@ -529,7 +529,7 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
     frameBox,
   });
 
-  ctx.progress(1, 'terrain ready');
+  ctx.progress(1, '地形就绪');
 }
 
 /**

@@ -501,6 +501,31 @@ docs/            THREE-NOTES / DELTA / DEVIATIONS
   ⒝ `shotLog` 记的是**命中**不是发数（朝天开枪恒为 0），发数读 `/health`；
   ⒞ `page.evaluate` 里的长块要当**字符串**传，否则 tsx 注入的 `__name` 会 ReferenceError。
 
+### 6.12 启动与加载屏（P357）
+
+- 入口 DOM 在 `index.html`：`#boot`（**z-index 25，压住 `#overlay` 的 20**）→ 原生
+  `<progress id="boot-bar">` + `#boot-msg`（`role="status"`）+ `#boot-pct` + `#boot-elapsed`。
+  `#boot[hidden]{display:none}` 这行**不能删**：ID 选择器压过 UA 的 `[hidden]`，少这行
+  隐藏之后仍有一层全屏透明层在参与合成。
+- `src/core/BootUI.ts` 三条契约：① `set()` **单调不回退**（阶段回调先后无序，进度倒退
+  读作 bug）；② `span(from,to,label)` 给长阶段切子片；③ 100 ms 秒表——单帧编译管线能
+  阻塞十几秒，只有百分比无法证明"还活着"。元素被 `failLoud()` 置 `display:none` 时秒表自动停。
+- `Engine.settle(frames, onFrame?)` 带逐帧回调。**首帧 6 帧要花 14 s**，逐帧报
+  `编译着色器 3/6` 比一个 96% 卡 14 s 诚实。新增的长等待环节一律走它或 `span()`，
+  别再写裸 `await`。
+- **实测（2026-12-06，`tools/probe-boot-timeline.mjs`，headed + `--use-angle=d3d11`）**：
+  冷启动 **~63 s**、热启动 **~31 s**（驱动着色器缓存命中后）。分布：场景构建 14.5 s
+  （其中八面体代理采集 11 s，5 个树种各 ~1.5 s）+ 首帧编译 14 s（Dawn 现场编译全部
+  pipeline，单帧最长 10 s）+ warmups 1.5 s。**21 MB `laas-heightmap.bin` 只占 54 ms，
+  不是瓶颈**；服务器 `cache-control: no-store` 让它每次重下，局域网内无所谓。
+- **HUD 必须等 `entered`**：`net.onWelcome` 在启动期就会到达，原来直接
+  `hud.classList.remove('hidden')` → 玩家还停在菜单，血条/弹药/准星已经露在菜单四周。
+  现在 `onWelcome` 只在 `entered` 为真时显示 HUD，正常路径由「进入战场」负责。
+- 阶段文案一律中文（`Heightfield.ts` / `TerrainScene.ts` / `VegLibrary.ts` 里的 `progress()`）。
+  加载屏是玩家直接看的东西，新增阶段别写英文——原本中英混排，读起来像半成品。
+- 预埋的口子（还没做）：八面体代理采集 11 s 可落盘缓存或降采样；首帧 pipeline 编译
+  14 s 可以吃 Dawn 的 pipeline cache 持久化。
+
 ---
 
 ## 7. 补丁史与状态快照（P285–P340）
