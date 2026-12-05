@@ -23,7 +23,7 @@ import { resetReticleTuning, reticleTuning } from '../game/reticle';
 import { cameraSettings, DEFAULT_CAMERA, resetCameraSettings } from '../shared/camera.js';
 import {
   resetTorchMount, setTorchAdaptTest, setTorchAxisFade, torchAngle, torchAxisFade,
-  torchBeamGain, torchFlareDayFloor,
+  torchBeamGain, torchDustGain, torchFlareDayFloor,
   torchIntensity, torchMount, torchRange, touchTorchMount,
 } from './player.js';
 import {
@@ -249,6 +249,9 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
   // P343: 屏幕空间光柱的总体强度（terrafront 原值 0.065，按本工程测光重调）
   add({ key: 'torch.beam', label: '光柱强度', min: 0, max: 0.6, step: 0.005,
     get: () => Number(torchBeamGain.value), set: (v) => { torchBeamGain.value = v; } });
+  // P347: 光柱里的悬浮尘埃（丁达尔散射）。与光柱强度分开，方便只调"颗粒感"。
+  add({ key: 'torch.dust', label: '尘埃丁达尔', min: 0, max: 6, step: 0.05,
+    get: () => Number(torchDustGain.value), set: (v) => { torchDustGain.value = v; } });
   // P344: 顺着光轴看时把光柱淡掉（0 = 一直显示，1 = 同轴时隐藏）
   add({ key: 'torch.axisFade', label: '同轴淡出', min: 0, max: 1, step: 0.05,
     get: () => torchAxisFade, set: (v) => { setTorchAxisFade(v); } });

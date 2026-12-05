@@ -103,6 +103,9 @@ try {
   // 夜里 23 点、时间冻结（dn.* 行不落盘，不会污染 debug-settings.json）
   await setRow('dn.speed', 0);
   await setRow('dn.hours', 23);
+  // P347: 这个探针只量连续光柱；把离散尘埃关掉，免得亮点/自动测光把低幅度
+  // 的 beam 差分带偏。dust 自己有 probe-torch-dust.mjs。
+  await setRow('torch.dust', 0);
   await page.waitForTimeout(900);
 
   console.log('\n本地 mesh 锥体（应已让位给屏幕空间）：');
@@ -128,17 +131,25 @@ try {
   const off = await beam();
   check(off.on === false || off.gain === 0, '关灯时 gain = 0', `on=${off.on} gain=${off.gain}`);
 
-  // 灯保持常亮，后面只拨 `torch.beam`；关灯时光轴是上一帧的残值，量夹角会骗人
-  await page.keyboard.press('f');
-  await page.waitForTimeout(900);
+  // 灯保持常亮，后面只拨 `torch.beam`；关灯时光轴是上一帧的残值，量夹角会骗人。
+  // 读到真正 on 才往下走 —— 偶发丢键会让后面 11 项全变成假失败。
+  for (let k = 0; k < 3 && !((await beam()).on); k++) {
+    await page.keyboard.press('f');
+    await page.waitForTimeout(900);
+  }
   const on = await beam();
   check(on.on === true && on.gain > 0, '光柱数据被逐帧喂到合成里', `gain=${on.gain}`);
   check(Math.abs(on.tan - Math.tan((14.9 * Math.PI) / 180)) < 0.005, '半角来自 SpotLight 的活值', `tan=${on.tan}`);
   check(on.len > 1 && on.len <= 60.5, '长度 = 射线命中/射程，不是常数', `len=${on.len.toFixed(1)}`);
 
   console.log('\n同轴视角（顺着光轴看，光柱应当消失）：');
-  await setPitch(0);
-  let ang = await axisAngle();
+  // 上一轮探针/手动操作可能把 pitch 留在别处；追尾相机会平滑跟随，写一次
+  // 不够。写到位再判，避免把「位姿没复位」误判成光柱回归。
+  let ang = 999;
+  for (let k = 0; k < 4 && ang > 19; k++) {
+    await setPitch(0);
+    ang = await axisAngle();
+  }
   check(ang < 19, '相机确实和光轴同轴', `夹角 ${ang.toFixed(1)}°`);
   const coax = await isolateBeam(0.065);
   console.log(`    噪声底 ${fmt(coax.noise)}`);
@@ -193,6 +204,7 @@ try {
   // 复原：关灯、时间流速、视角
   await page.keyboard.press('f');
   await setRow('dn.speed', 6);
+  await setRow('torch.dust', 2.5);
   await setPitch(0);
   // 面板值会 debounce 落盘，等它写完再关浏览器（否则存档停在探针中途的值）
   await page.waitForTimeout(1200);

@@ -124,6 +124,14 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P347 — 光柱照亮空气里的尘埃（user: "为光柱加入丁达尔效应，光柱会照亮空气中的尘埃（如同当前开火的光照会照亮尘埃的效果一样）"）** DONE.
+- 现成的"开火照尘埃"不是独立特效：`MuzzleFx` 的 PointLight 直接照亮 `src/gpu/passes/Particles.ts` 的 131072 个 GPU 粒子（MeshStandard 材质）。手电的 SpotLight 也在，但相机在锥顶后 3–5 m，可见的柱体大多在灯的有效射程之外，亚像素粒子读不出来。
+- 做法：给粒子材质加一项**由同一份锥体描述符驱动的 emissive**，不是新光源。数据链 `Avatar.publishTorchBeam` → `torchBeamWorld.dustGain` → `Particles.update` 的 uniform。F1 新行 `torch.dust`（默认 2.5，0 关闭，独立于 `torch.beam`）。
+- **关键坑：不能用 `positionWorld` 做锥体判定**。NodeMaterial 的片元栈里那个 varying 来自未位移的原始 plane 顶点，不是 `mat.positionNode` 算出的粒子世界坐标。诊断 `?partdbg=3`（红色 ∝ 锥体项）：用 `positionWorld` 时红色像素 0.005%，换成模拟缓冲里的 `P.xyz` 后 11.658%。现在顶点/片元两侧都从 `P.xyz` 取。
+- 亚像素补偿：锥内粒子 billboard 放大 ≤4.5×、alpha 补 0.9、emissive 按 4 m 归一化 decay^1.6 × 末端 taper；亮度全部乘同一份 `dustGain`，关灯/白天自动归零。
+- 验证：`tools/probe-torch-dust.mjs` 5/5（只拨 `torch.dust`，亮点占比 0.036% vs 噪声 0.012%，零 console 错误）；`probe-torch-screenspace.mjs` 12/12；`probe-beam-banding.mjs` 6/6。`tsc` + `npm run build` 通过。诊断工具 `diag-torch-dust.mjs` / `diag-particle-render.mjs` 保留。
+- 顺带修了探针自身的两个假失败：开灯偶发丢 F 键（改成读到 `beam.on` 才继续）、同轴位姿写一次没生效（改成重试 4 次）；屏幕空间探针测前把 `torch.dust` 置 0，避免离散亮点干扰低幅度差分。
+
 **P346 — 回到 terrafront 的原式：光柱是一叠圆片（user: "@截图 效果完全不行，不是用我 D:\FastProjects\WebGPU\terrafront 的方法吗？"）** DONE.
 - **用户说得对：P343–P345 不是移植，是改写。** terrafront 的光柱在 `terrafront/src/client/sky/atmosphere.ts:2476 torchBeam()`（`SkySystem` 里），不在 `PostStack`；我按它的思路重写了一份，然后连续两轮在自己的改写上打补丁。
 - **截图里的"圆片"量出来是 8 条竖窄缝**（连通域分析：x = 544/613/689/771/862/975，宽 ~50 px，高 96→403 px）。宽不变、高随距离线性增长 = 锥体在 8 个深度上的横截面，**一个采样点一条**。

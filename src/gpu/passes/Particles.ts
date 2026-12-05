@@ -17,7 +17,7 @@
  * leaves spin in the quad plane and tint autumn-brown.
  */
 
-import { DoubleSide, InstancedMesh, PlaneGeometry, Vector3 } from 'three';
+import { Color, DoubleSide, InstancedMesh, PlaneGeometry, Vector3 } from 'three';
 import type { PerspectiveCamera } from 'three';
 import { IrradianceNode, MeshStandardNodeMaterial } from 'three/webgpu';
 import type { ComputeNode, Renderer, StorageTexture } from 'three/webgpu';
@@ -26,6 +26,7 @@ import {
   If,
   Return,
   clamp,
+  dot,
   float,
   fract,
   instanceIndex,
@@ -49,10 +50,59 @@ import { WORLD_SIZE } from '../../world/WorldConst';
 import { canopyAt } from './Scatter';
 import type { ProbeGI } from './ProbeGI';
 import { gustAt, windContext, windU } from '../../render/Wind';
+import { torchBeamWorld } from '../../client/player';
 
 export const PARTICLE_COUNT = 131072;
 const BOX_R = 36; // m, horizontal half-extent around the camera
 const BOX_H = 24; // m, vertical half-extent
+
+/**
+ * P347 — Tyndall: the torch shaft's light scattering off INDIVIDUAL motes.
+ *
+ * The continuous shaft lives in PostStack; this is the discrete half of the
+ * same medium. A muzzle flash lights these quads through the ordinary spot /
+ * point lighting path (MeshStandard), but the chest torch is 3-5 m BEHIND the
+ * camera, so most motes in the visible shaft are beyond the spot's useful
+ * range and their sub-pixel quads never read as lit. Adding an emissive term
+ * driven by the SAME cone descriptor (`torchBeamWorld`, filled once per frame
+ * by the local avatar) makes those motes glint where the shaft actually is.
+ *
+ * Everything below is metric and shares the shaft's own numbers: half-angle
+ * `tan`, axial reach `len`, decay 1.6 normalised at 4 m. No new source of
+ * truth for the cone — that was the P339/P346 class of bug.
+ */
+/** Linear emissive gain. The mote quad is sub-pixel at 10 m and its alpha is
+ *  only 0.5, so a physically scaled term disappears entirely. Calibrated by
+ *  `probe-torch-dust.mjs` (bright-speck count, not a visual guess). */
+const TORCH_DUST_SCALE = 42;
+/** A pollen mote is 6-13 mm: sub-pixel past ~8 m, so even a bright one vanishes.
+ *  A lit mote is effectively bigger (scattered light + bloom), so scale the
+ *  billboard inside the beam. */
+const TORCH_DUST_SIZE_MAX = 4.5;
+const uTorchApex = uniform(new Vector3());
+const uTorchAxis = uniform(new Vector3(0, 0, -1));
+const uTorchTan = uniform(0.27);
+const uTorchLen = uniform(60);
+const uTorchColor = uniform(new Color(0xfff3dc));
+const uTorchLevel = uniform(0);
+
+/** Cone test shared by the billboard scale (vertex stage, from the sim buffer)
+ *  and the emissive term (fragment stage, from `positionWorld`). Keeping both
+ *  on the same numbers is what makes the bright speck land inside the shaft. */
+function torchDustCone(p: NV3) {
+  const rel = p.sub(vec3(uTorchApex));
+  const along = dot(rel, vec3(uTorchAxis));
+  const perp2 = dot(rel, rel).sub(along.mul(along)).max(0);
+  const tanAngle = perp2.sqrt().div(along.max(0.25));
+  // Feather the wall: a hard wall makes motes pop as they drift across it.
+  const cone = smoothstep(uTorchTan.mul(0.68), uTorchTan, tanAngle).oneMinus();
+  const near = smoothstep(0.3, 2.2, along); // nothing glowing on the muzzle itself
+  const sN = along.div(uTorchLen.max(1)).clamp(0, 1);
+  const far = smoothstep(0.78, 1, sN).oneMinus();
+  const tail = float(1).sub(sN.pow(4)).pow(2); // the SpotLight's own end taper
+  const decay = float(4).div(float(4).add(along)).pow(1.6); // same decay/ref as the shaft
+  return cone.mul(near).mul(far).mul(tail).mul(decay).mul(uTorchLevel);
+}
 
 const T_POLLEN = 0;
 const T_SNOW = 1;
@@ -199,14 +249,28 @@ export class Particles {
     const ly = positionLocal.x.mul(sa).add(positionLocal.y.mul(ca)).mul(sizeM);
     const right = vec3(this.uCamRight);
     const up = vec3(this.uCamUp);
-    mat.positionNode = P.xyz.add(right.mul(lx)).add(up.mul(ly));
+    // P347: one cone mask, read from the sim buffer. Do NOT use `positionWorld`
+    // here (or in the fragment stage): in NodeMaterial's fragment stack that
+    // varying comes from the ORIGINAL plane vertex, not `mat.positionNode`, so
+    // every mote tests as "outside" — see the P347 diagnostic in AGENT.md.
+    const dustCone = torchDustCone(P.xyz);
+    // Lit motes are effectively bigger than dark ones.
+    const dustSize = dustCone.mul(0.9).min(TORCH_DUST_SIZE_MAX);
+    const sizeScale = float(1).add(dustSize);
+    mat.positionNode = P.xyz
+      .add(right.mul(lx).mul(sizeScale))
+      .add(up.mul(ly).mul(sizeScale));
 
     // fade-in after respawn, fade-out near end of life
     const lifeK = smoothstep(0, 0.6, M.z).mul(smoothstep(0, 1.5, M.w.sub(M.z)));
     const r2c = uv().sub(0.5).length().mul(2);
     const soft = smoothstep(1, isLeafR.select(float(0.75), float(0.25)), r2c);
     const aK = isLeafR.select(float(1), isSnowR.select(float(0.95), float(0.5)));
-    mat.opacityNode = soft.mul(lifeK).mul(aK);
+    mat.opacityNode = soft
+      .mul(lifeK)
+      .mul(aK)
+      .add(dustCone.mul(0.9))
+      .clamp(0, 1);
 
     const leafTint = mix(
       vec3(0.28, 0.16, 0.05),
@@ -217,10 +281,31 @@ export class Particles {
       leafTint,
       isSnowR.select(vec3(0.85, 0.87, 0.92), vec3(0.7, 0.66, 0.5)),
     );
-    // ?partdbg=1 — oversized red emissive quads (pipeline-vs-tuning bisect);
+    // P347: light scattered from the shaft by THIS mote, in the FRAGMENT stage.
+    // Must read `P.xyz` from the sim buffer directly: `positionWorld` is a
+    // varying built from the ORIGINAL plane vertex in NodeMaterial's fragment
+    // stack, not from `mat.positionNode` — using it made the cone test run at
+    // the mesh origin and nearly every mote evaluated as "outside" (P347 diag:
+    // red cone pixels 0.005% → 11.658% when switched to P.xyz).
+    // Geometry behind an opaque object is killed by the normal depth test;
+    // `len` ends at the first axial hit, exactly like the composite shaft.
+    const grain = M.x.mul(0.6).add(0.7); // 0.7..1.3, stable per mote (no twinkle)
+    const scatter = dustCone.mul(grain).mul(TORCH_DUST_SCALE);
+    mat.emissiveNode = vec3(uTorchColor as unknown as NV3).mul(scatter);
+    // ?partdbg=1 — oversized green emissive quads (pipeline-vs-tuning bisect);
     // ?partdbg=2 — analytic camera ring, sim buffers bypassed (data-vs-draw)
+    // ?partdbg=3 — real positions, red ∝ the torch cone term (cone-vs-material)
     const pdbg = new URLSearchParams(window.location.search).get('partdbg');
-    if (pdbg === '1' || pdbg === '2') {
+    if (pdbg === '3') {
+      mat.positionNode = P.xyz
+        .add(right.mul(positionLocal.x.mul(0.12)))
+        .add(up.mul(positionLocal.y.mul(0.12)));
+      mat.colorNode = vec3(0, 0, 0);
+      mat.emissiveNode = vec3(30, 0, 0).mul(torchDustCone(P.xyz));
+      mat.opacityNode = float(1);
+      mat.transparent = false;
+      mat.depthWrite = true;
+    } else if (pdbg === '1' || pdbg === '2') {
       const center =
         pdbg === '2'
           ? vec3(this.uCam).add(
@@ -257,6 +342,13 @@ export class Particles {
     mesh.castShadow = false;
     mesh.receiveShadow = true;
     mesh.renderOrder = 5; // after opaques, with the transparent water
+    // P347 QA hook: probes read the LIVE cone uniforms here instead of guessing
+    // from the frame — if the motes do not light up, the first question is
+    // always "did the descriptor reach the material?".
+    mesh.userData.torchDust = {
+      apex: uTorchApex, axis: uTorchAxis, tan: uTorchTan, len: uTorchLen,
+      level: uTorchLevel, scale: TORCH_DUST_SCALE,
+    };
     this.mesh = mesh;
   }
 
@@ -267,6 +359,16 @@ export class Particles {
     this.uCamRight.value.set(e[0] ?? 1, e[1] ?? 0, e[2] ?? 0).normalize();
     this.uCamUp.value.set(e[4] ?? 0, e[5] ?? 1, e[6] ?? 0).normalize();
     this.uDt.value = Math.min(Math.max(dt, 0), 0.05);
+    // P347: same per-frame descriptor the composite reads. No separate light
+    // rig — if the apex/angle/throw ever drift between the two, the motes would
+    // glint outside the visible shaft (the P339 bug all over again).
+    const tb = torchBeamWorld;
+    uTorchApex.value.set(tb.ax, tb.ay, tb.az);
+    uTorchAxis.value.set(tb.dx, tb.dy, tb.dz);
+    uTorchTan.value = tb.tan;
+    uTorchLen.value = tb.len;
+    uTorchColor.value.setHex(tb.color);
+    uTorchLevel.value = tb.on ? tb.dustGain : 0;
     renderer.compute(this.stepK);
   }
 }

@@ -871,6 +871,9 @@ export const torchBeamWorld = {
   len: TORCH_DISTANCE,
   color: TORCH_COLOR,
   gain: 0,
+  /** P347: the same adaptation/daylight gate as `gain`, but with the dust
+   *  master instead of the shaft master — consumed by the GPU particle pass. */
+  dustGain: 0,
 };
 
 /** P209: castSegment's target list for the beam-axis march — NO player bodies:
@@ -1025,6 +1028,11 @@ export const torchIntensity = uniform(TORCH_INTENSITY);
  *  differently, so this is a panel row instead of a constant. It multiplies the
  *  whole scattered term, so it is the one knob for "how thick is the beam". */
 export const torchBeamGain = uniform(TORCH_BEAM_GAIN);
+/** P347: separate master for the dust motes the shaft lights up. The screen-space
+ *  shaft is a continuous aerosol term; particles are discrete scatterers, and
+ *  one knob cannot tune both (turning the shaft off must not kill the motes a
+ *  muzzle flash lights). Mirrors the F1 row `torch.dust`. */
+export const torchDustGain = uniform(2.5);
 /** P344: how much the coaxial gate may dim the shaft — 0 keeps it visible while
  *  looking straight down the barrel, 1 (default) hides it. terrafront carries the
  *  same knob (`torch.axisFade`) for judging a beam from a fixed camera; kept
@@ -2100,6 +2108,7 @@ export class Avatar {
     b.on = on;
     if (!on) {
       b.gain = 0;
+      b.dustGain = 0;
       // P209: reset the throttle so the FIRST frame the torch comes back gets a
       // fresh axial hit instead of the stale length from before it went off.
       this.beamLenFrame = 0;
@@ -2149,7 +2158,9 @@ export class Avatar {
     const dayGate = Math.max(0, Math.min(1, (torchAdaptLevel - 0.10) / 0.35));
     const dust = TORCH_BEAM_DUST_MIN
       + (1 - TORCH_BEAM_DUST_MIN) * Math.min(1, torchAirDust.value);
-    b.gain = torchAdaptLevel * dayGate * dust * Number(torchBeamGain.value);
+    const medium = torchAdaptLevel * dayGate * dust;
+    b.gain = medium * Number(torchBeamGain.value);
+    b.dustGain = medium * Number(torchDustGain.value);
   }
 
   /** P180: size the cone to where the beam actually lands.
