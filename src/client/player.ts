@@ -760,6 +760,9 @@ interface Rig {
   head: Object3D | null;
   upLegL: Object3D | null;
   upLegR: Object3D | null;
+  /** Ankles — the wading layer reads the lower one as the planted foot. */
+  footL: Object3D | null;
+  footR: Object3D | null;
 }
 
 /** Held guns: per-slot GLBs, cloned per avatar. SMG in P150n (prep_smg.mjs),
@@ -1447,6 +1450,9 @@ export class Avatar {
   private soldierMats: MeshStandardNodeMaterial[] = [];
   private soldierLightsNode: LightsNode | null = null;
   private soldierLightsVer = -1;
+  // P355: body wetness (P351) was removed at the owner's request — the darkened
+  // band below the wet line read as a decal, not as soaked cloth. Do not
+  // reintroduce a material-level wet mask without a proper fabric-wicking look.
   // P208b: the held weapon joins the own-torch exclusion too. Its materials
   // are per-avatar clones of the shared GLB template materials (re-cloned on
   // every buildWeapon) — the template's own materials must stay untouched,
@@ -1671,6 +1677,44 @@ export class Avatar {
    * the clip's own baseline cancels out and a "pitch" that never reached the
    * bones cannot masquerade as working.
    */
+  /**
+   * World position of the LOWER ankle — i.e. the foot that is planted on this
+   * frame. The wading layer spawns its splash and stamps its ripple there
+   * instead of at the body centre, which is what made both feet appear to
+   * throw water from a point between the legs.
+   *
+   * Returns false when the rig has no leg bones (capsule avatars, or a rig
+   * that failed to load); callers fall back to the body position.
+   */
+  plantedFoot(out: Vector3): boolean {
+    const rig = this.rig;
+    if (!rig?.footL || !rig?.footR) return false;
+    rig.footL.updateWorldMatrix(true, false);
+    rig.footR.updateWorldMatrix(true, false);
+    const l = rig.footL.matrixWorld.elements;
+    const r = rig.footR.matrixWorld.elements;
+    const e = (l[13] ?? 0) <= (r[13] ?? 0) ? l : r;
+    out.set(e[12] ?? 0, e[13] ?? 0, e[14] ?? 0);
+    return true;
+  }
+
+  /**
+   * World position of one ankle (0 = left, 1 = right). Used by the wading
+   * interaction to keep a foam collar on EACH leg while it is in the water —
+   * a single body-centred wake leaves both shins piercing a flat surface,
+   * which is the main reason wading reads as "walking on water".
+   * Returns false when the rig has no leg bones.
+   */
+  footWorld(side: 0 | 1, out: Vector3): boolean {
+    const rig = this.rig;
+    const bone = side === 0 ? rig?.footL : rig?.footR;
+    if (!bone) return false;
+    bone.updateWorldMatrix(true, false);
+    const e = bone.matrixWorld.elements;
+    out.set(e[12] ?? 0, e[13] ?? 0, e[14] ?? 0);
+    return true;
+  }
+
   aimPitchInfo() {
     const rig = this.rig;
     const base = {
@@ -2776,6 +2820,8 @@ export class Avatar {
       head: findByRe(root, HEAD_BONE),
       upLegL: findByRe(root, UPLEG_L_BONE),
       upLegR: findByRe(root, UPLEG_R_BONE),
+      footL: findByRe(root, FOOT_L_BONE),
+      footR: findByRe(root, FOOT_R_BONE),
     };
     if (!this.rig.hand) console.warn('[avatar] 未找到 mixamorigRightHand_*，枪挂点回退到固定偏移');
     // P150d: capture the chest bone's bind frame before the mixer's first

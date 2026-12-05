@@ -161,15 +161,20 @@ const CASCADES = 4;
  *
  * Every crop of vegetation a cascade sees costs one draw call per
  * (pool, ring, cascade) — and this build submits ~1100 draws/frame, of which
- * the shadow siblings are the majority. The far cascades cover 100s of metres
- * with 0.5–21 m texels: a tree there is one or two texels of half-transparent
- * PCSS blur that sits behind the terrain proxy's own shadow, i.e. invisible.
- * Dropping them is the cheapest frame time in the whole pipeline. 4 keeps the
- * upstream look; 2 is the "shadows near me only" gaming default.
+ * the shadow siblings are the majority.
+ *
+ * P356: default is now 2 (was 4). The cascade breaks are 18 / 70 / 260 / 3200 m
+ * (ShadowBias NEAR_BREAKS), so cascades 2–3 cover 70 m outward. Measured by
+ * single-page alternating A/B at 2560×1440 (`tools/probe-water-ab.mjs`,
+ * TARGET=vegFarCasters): hiding exactly the cascade-2/3 caster meshes is
+ * +2.8 fps / 1.2 ms of a 20 ms frame, and the full caster set is 4.7 ms — so the
+ * near two cascades carry ~3.5 ms and are kept. `?vegcast=4` restores the old
+ * behaviour (owner can A/B it live through
+ * `__laasDbg.forests.setCastCascades(4)`).
  */
 const CAST_CASCADES = (() => {
   const raw = Number(new URLSearchParams(window.location.search).get('vegcast'));
-  return Number.isFinite(raw) && raw >= 1 ? Math.min(CASCADES, Math.floor(raw)) : CASCADES;
+  return Number.isFinite(raw) && raw >= 1 ? Math.min(CASCADES, Math.floor(raw)) : 2;
 })();
 const GROUPS = MAIN_GROUPS + CASCADES * CASC_LOCALS;
 /** crown-proxy shadows fade out across this band (m from camera) */

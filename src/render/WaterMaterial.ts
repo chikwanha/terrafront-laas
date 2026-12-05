@@ -69,10 +69,24 @@ import type { NF, NI, NV2, NV3, NV4 } from '../gpu/TSLTypes';
 import type { Atmosphere } from '../sky/Atmosphere';
 import type { Heightfield } from '../world/Heightfield';
 import { WORLD_HALF } from '../world/WorldConst';
-import { FOOT_RIPPLE_PATCH, rippleHeight } from './FootRipple';
+import { FOOT_RIPPLE_CELL, rippleField } from './FootRipple';
 
 /** clear alpine water: absorption per meter (r dies first → teal depths) */
 const SIGMA = { r: 0.42, g: 0.135, b: 0.095 };
+
+/**
+ * `?wablate=ssr,horizon,foam,ripple,gi` — per-term ablation for the water
+ * fragment shader. Every term is a JS-time removal (the node graph simply does
+ * not contain it), so the numbers are the real marginal cost of that term on
+ * this GPU, not a uniform that the compiler folds away. Used by
+ * `tools/probe-fps-water-terms.mjs`; leaving it off costs nothing.
+ */
+const WABLATE = new Set(
+  (new URLSearchParams(window.location.search).get('wablate') ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean),
+);
 
 /** flowmap cycles/s — shared by ripples, foam and the caustic advection */
 export const FLOW_CYC = 0.45;
@@ -95,6 +109,7 @@ export function waterMaterial(
   canopyTex: StorageTexture | null,
   gi: ProbeGI | null,
   lvl: WaterLevelHandles,
+  ablate: Set<string> = WABLATE,
 ): MeshStandardNodeMaterial {
   const flow = hf.flow;
   const noiseA = hf.noiseA;
@@ -142,30 +157,37 @@ export function waterMaterial(
   const offA = vel.mul(ph1.div(CYC));
   const offB = vel.mul(ph2.div(CYC)).add(vec2(3.71, 1.13));
   const layer = (off: NV2): NV2 => gradAt(0.9, off).add(gradAt(3.4, off.mul(0.62)).mul(0.5));
-  const grad = mix(layer(offA), layer(offB), w2);
+  const grad = ablate.has('ripple')
+    ? (vec2(0, 0) as NV2)
+    : mix(layer(offA), layer(offB), w2);
   // baked fbm gradients are ±(3..10)/m at these scales — the old amp
   // (0.018+0.085·spd) tilted normals 8–30° everywhere, saturating fresnel
   // to ~1 and turning every stream into a sky mirror ("white sheet")
   const rippleAmp = float(0.007).add(spd.mul(0.028));
   let slope = grad.mul(rippleAmp);
 
-  // ---- footstep ripples (P285) ---------------------------------------------
-  // A local 64 m height field follows the player; footfalls inject a wave
-  // packet there. Its slope is added to the flowmap ripple normal so the
-  // reflection/refraction bends with the passing ring, not just with the
-  // baked fbm. Finite differences at one field cell (64/256 = 0.25 m).
+  // ---- wading field (P285 + wake/foam revision) -----------------------------
+  // A local 32 m height+foam field follows the player; the body and its feet
+  // stamp capsules into it every step. Its slope is added to the flowmap ripple
+  // normal so the reflection/refraction bends with the passing wave, not just
+  // with the baked fbm. Finite differences at one field cell (32/256 = 0.125 m).
   // Only the near clipmap levels sample it: far levels use min-reduced water
   // and the player is never close enough to see a footfall there.
   // PURE EXPRESSION ONLY — TSL assign()/addAssign() need a Fn() stack, which
   // a material's node graph does not have (see AGENT.md gotcha #1).
+  let wade0: NV4 | null = null;
   if (!lvl.far) {
-    const fr = FOOT_RIPPLE_PATCH / 256;
-    const fh = rippleHeight(positionWorld.xz);
-    const dhdx = rippleHeight(positionWorld.xz.add(vec2(fr, 0))).sub(fh).div(fr);
-    const dhdz = rippleHeight(positionWorld.xz.add(vec2(0, fr))).sub(fh).div(fr);
-    // foot ripples are shallow (~0.3 m) but have a tight wavelength, so the
-    // raw gradient is large — clamp so a footfall tilts the surface ≤ ~20°.
-    const fSlope = vec2(dhdx, dhdz).mul(0.11).clamp(-0.36, 0.36) as unknown as NV2;
+    const fr = FOOT_RIPPLE_CELL;
+    wade0 = rippleField(positionWorld.xz);
+    const fh = wade0.x;
+    const dhdx = rippleField(positionWorld.xz.add(vec2(fr, 0))).x.sub(fh).div(fr);
+    const dhdz = rippleField(positionWorld.xz.add(vec2(0, fr))).x.sub(fh).div(fr);
+    // wading waves are shallow (~0.1 m) but tightly curved, so the raw
+    // gradient is large — clamp so a stamp tilts the surface ≤ ~35°. The
+    // previous 0.13 gain left a 0.1 m footfall ring tilting the surface by
+    // under 6°, which is invisible under a sky reflection: the rings simply
+    // did not read at all.
+    const fSlope = vec2(dhdx, dhdz).mul(0.42).clamp(-0.7, 0.7) as unknown as NV2;
     slope = slope.add(fSlope);
   }
   const n = vec3(slope.x.negate(), 1, slope.y.negate()).normalize();
@@ -227,31 +249,33 @@ export function waterMaterial(
     const jitter = interleavedGradientNoise(screenCoordinate.xy);
     const hit = float(0).toVar();
     const hitUv = vec2(0, 0).toVar();
-    Loop(18, ({ i }: { readonly i: NI }) => {
-      const t = float(i).add(jitter).mul(stepLen);
-      const pV = positionView.add(dirV.mul(t));
-      const uvS = getScreenPosition(pV, cameraProjectionMatrix) as unknown as NV2;
-      If(
-        uvS.x.lessThan(0).or(uvS.x.greaterThan(1)).or(uvS.y.lessThan(0)).or(uvS.y.greaterThan(1)),
-        () => {
-          Break();
-        },
-      );
-      const zS = perspectiveDepthToViewZ(
-        (viewportDepthTexture(uvS) as unknown as NV4).x,
-        cameraNear,
-        cameraFar,
-      );
-      // hit: scene surface just in front of the ray point (viewZ is negative)
-      If(
-        zS.greaterThan(pV.z.add(0.06)).and(zS.lessThan(pV.z.add(stepLen.mul(2.6).add(0.7)))),
-        () => {
-          hit.assign(1);
-          hitUv.assign(uvS);
-          Break();
-        },
-      );
-    });
+    if (!ablate.has('ssr')) {
+      Loop(18, ({ i }: { readonly i: NI }) => {
+        const t = float(i).add(jitter).mul(stepLen);
+        const pV = positionView.add(dirV.mul(t));
+        const uvS = getScreenPosition(pV, cameraProjectionMatrix) as unknown as NV2;
+        If(
+          uvS.x.lessThan(0).or(uvS.x.greaterThan(1)).or(uvS.y.lessThan(0)).or(uvS.y.greaterThan(1)),
+          () => {
+            Break();
+          },
+        );
+        const zS = perspectiveDepthToViewZ(
+          (viewportDepthTexture(uvS) as unknown as NV4).x,
+          cameraNear,
+          cameraFar,
+        );
+        // hit: scene surface just in front of the ray point (viewZ is negative)
+        If(
+          zS.greaterThan(pV.z.add(0.06)).and(zS.lessThan(pV.z.add(stepLen.mul(2.6).add(0.7)))),
+          () => {
+            hit.assign(1);
+            hitUv.assign(uvS);
+            Break();
+          },
+        );
+      });
+    }
     // sky fallback (horizon-clamped so the LUT never samples below ground)
     const rdirUp = vec3(rdir.x, rdir.y.max(0.035), rdir.z).normalize();
     const sky = atm.skyColor(rdirUp);
@@ -265,17 +289,19 @@ export function waterMaterial(
     // far-lake band to black). Occluded rays fall back to the probe field
     // toward the ray — it already encodes wall/canopy brightness.
     const horizonVis = float(1).toVar();
-    for (const dRay of [9, 24, 65, 180]) {
-      const q = positionWorld.xz.add(rdir.xz.mul(dRay));
-      const rayY = positionWorld.y.add(rdir.y.mul(dRay));
-      let hQ = hf.sampleHeightNearest(q) as NF;
-      if (canopyTex) {
-        hQ = hQ.add(canopyAt(canopyTex, q).mul(16)) as NF;
+    if (!ablate.has('horizon')) {
+      for (const dRay of [9, 24, 65, 180]) {
+        const q = positionWorld.xz.add(rdir.xz.mul(dRay));
+        const rayY = positionWorld.y.add(rdir.y.mul(dRay));
+        let hQ = hf.sampleHeightNearest(q) as NF;
+        if (canopyTex) {
+          hQ = hQ.add(canopyAt(canopyTex, q).mul(16)) as NF;
+        }
+        // wide knee — a hard threshold printed razor-edged reflection bands
+        horizonVis.mulAssign(smoothstep(-16, 7, rayY.sub(hQ)));
       }
-      // wide knee — a hard threshold printed razor-edged reflection bands
-      horizonVis.mulAssign(smoothstep(-16, 7, rayY.sub(hQ)));
     }
-    const wallAmb = gi
+    const wallAmb = gi && !ablate.has('gi')
       ? (gi.irradiance(positionWorld, rdir).mul(0.65) as unknown as NV3)
       : (sky.mul(0.18) as unknown as NV3);
     // ripple-jittered blend breaks the residual banding at the transition
@@ -306,10 +332,10 @@ export function waterMaterial(
   // snaps to zero at its cycle wrap, and the blend only hides that for
   // terms weighted by w2 — a detail octave pinned to offA alone snapped
   // visibly once per cycle (user-reported "sharp stop in the loop").
-  const fA = (texture(noiseA, foamUv(offA, 0.55)) as unknown as NV4).y;
-  const fB = (texture(noiseA, foamUv(offB.mul(1.13), 0.55)) as unknown as NV4).y;
-  const dA = (texture(noiseA, foamUv(offA.mul(0.6), 0.21)) as unknown as NV4).y;
-  const dB = (texture(noiseA, foamUv(offB.mul(0.71), 0.21)) as unknown as NV4).y;
+  const fA = ablate.has('foam') ? (float(0.5) as NF) : (texture(noiseA, foamUv(offA, 0.55)) as unknown as NV4).y;
+  const fB = ablate.has('foam') ? (float(0.5) as NF) : (texture(noiseA, foamUv(offB.mul(1.13), 0.55)) as unknown as NV4).y;
+  const dA = ablate.has('foam') ? (float(0.5) as NF) : (texture(noiseA, foamUv(offA.mul(0.6), 0.21)) as unknown as NV4).y;
+  const dB = ablate.has('foam') ? (float(0.5) as NF) : (texture(noiseA, foamUv(offB.mul(0.71), 0.21)) as unknown as NV4).y;
   // renormalize the crossfade variance — averaging two uncorrelated fields
   // flattens the pattern at blend midpoints and thresholded coverage pulses
   const varNorm = w2.mul(w2).add(w2.oneMinus().mul(w2.oneMinus())).sqrt();
@@ -327,17 +353,67 @@ export function waterMaterial(
     .div(3);
   const rapidFoam = smoothstep(0.09, 0.24, drop).mul(smoothstep(0.18, 0.55, spd)).mul(0.8);
   let foam = clamp(shoreFoam.add(rapidFoam), 0, 1).mul(foamPat).clamp(0, 0.68) as NF;
-  // Footstep crest foam: only the raised part of the ring froths, and only
-  // in the near clipmap. Multiplying by the local height keeps it a moving
-  // ring instead of a static patch that follows the feet. Pure expression —
-  // no addAssign outside a Fn() stack (AGENT.md gotcha #1).
-  if (!lvl.far) {
-    const fh = rippleHeight(positionWorld.xz);
-    foam = foam.add(fh.max(0).mul(0.9).clamp(0, 0.32)) as NF;
+  // Wading foam — three sources from the interaction field, all pure
+  // expressions (no addAssign outside a Fn() stack, AGENT.md gotcha #1):
+  //  · crest froth: the raised part of a wave froths, so it stays a MOVING
+  //    ring instead of a patch glued to the feet;
+  //  · stamp foam: the body/feet deposit energy where they enter the water;
+  //  · the energy decays over ~2 s, so a waded path stays bubbly behind the
+  //    player (Epic's "surface foam" layer — splash alone reads as talcum).
+  //
+  // COVERAGE, NOT BRIGHTNESS. Foam energy drives the THRESHOLD that the noise
+  // has to clear, so a fresh stamp is a solid white mat, a half-decayed one is
+  // lace with holes, and a nearly gone one is a scatter of specks. The
+  // previous revision multiplied energy by the lace pattern, which paints a
+  // uniform grey film at every energy — it read as fog lying on the water.
+  // The lace also gets its OWN octave: the shore pattern's base feature is
+  // 0.55 m (a puddle-sized blotch), wake foam is a 5–15 cm bubble mat.
+  let wakeFoam: NF = float(0);
+  if (!lvl.far && wade0) {
+    const e = wade0.z;
+    // Three octaves: 0.55 m blotches (the shore pattern, reused), 7.5 cm
+    // bubble lace advected with the flow, and a static 2 cm bubble grain that
+    // breaks the white into froth. The static octave is one fetch and cannot
+    // slide, because it does not move — only the threshold over it does.
+    const lA = ablate.has('foam') ? (float(0.5) as NF) : (texture(noiseA, foamUv(offA, 0.075)) as unknown as NV4).y;
+    const lB = ablate.has('foam') ? (float(0.5) as NF) : (texture(noiseA, foamUv(offB.mul(1.13), 0.075)) as unknown as NV4).y;
+    const grain = ablate.has('foam') ? (float(0.5) as NF) : (texture(noiseA, foamUv(vec2(0, 0), 0.021)) as unknown as NV4).y;
+    const lace = mix(lA, lB, w2).sub(0.5).div(varNorm).add(0.5);
+    const body = fblend.mul(0.62).add(fDetail.mul(0.38));
+    const nz = lace.mul(0.42).add(body.mul(0.22)).add(grain.mul(0.36));
+    // Threshold as a function of energy, calibrated against the noise's own
+    // spread (mean 0.5, σ ≈ 0.10) so the VISIBLE foam lifetime matches the
+    // energy half-life: e≈0.85 → ~70 % covered, 0.5 → ~35 %, 0.25 → ~12 %,
+    // 0.1 → ~3 %. The first pass used a much steeper slope, which put a
+    // half-decayed trail at 2 % coverage — the trail was gone 0.3 s after the
+    // body passed, while the energy was still at 70 %. The trailing
+    // smoothstep on e makes the foam reach exactly zero instead of leaving a
+    // 1 % speckle floor everywhere. Energy is capped at 0.9 so the freshest
+    // stamp tops out near 75 % coverage: a solid white mat reads as spilled
+    // paint, and real foam always has holes.
+    const th = float(0.72).sub(e.clamp(0, 0.9).mul(0.32));
+    const cover = smoothstep(th, th.add(0.05), nz).mul(smoothstep(0.02, 0.12, e));
+    // Crest froth on the raised part of a wave keeps the travelling ring
+    // visible. It is broken by the same lace, so a ring reads as a line of
+    // froth rather than a painted band.
+    // P354: gain 11 → 8. With the field no longer dragged along with the body
+    // (FootRipple.setCenter) the bow arms are real travelling crests, and at
+    // gain 11 a 45 mm arm saturated the whole 0.4 m band to solid white — it
+    // read as two painted stripes. At 8 only the top of the crest froths, so
+    // the arm is a broken line again.
+    const crest = wade0.x
+      .max(0)
+      .mul(8)
+      .clamp(0, 0.68)
+      .mul(float(0.35).add(lace.mul(0.65)));
+    wakeFoam = cover.mul(0.8).add(crest).clamp(0, 0.92) as NF;
+    foam = foam.add(wakeFoam).clamp(0, 0.95) as NF;
   }
 
   // ---- compose --------------------------------------------------------------------
-  mat.colorNode = vec3(0.74, 0.76, 0.74).mul(foam);
+  // Shore/rapid foam is a slightly dirty grey; freshly aerated wake foam is a
+  // clean, cool white. Both are LIT (colorNode), never emissive.
+  mat.colorNode = mix(vec3(0.74, 0.76, 0.74), vec3(0.86, 0.9, 0.92), wakeFoam).mul(foam);
   mat.emissiveNode = mix(refr, skyRefl, fres).mul(foam.oneMinus());
   mat.roughnessNode = mix(float(0.05), float(0.55), foam);
   // shoreline feather: mm-deep water fades out over the bed. ALSO fade

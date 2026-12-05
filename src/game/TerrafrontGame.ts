@@ -113,7 +113,7 @@ export interface TerrafrontGame {
   lowCarry(on?: boolean): boolean;
   /** P291: render all four guns once behind the boot overlay so their WebGPU
    *  pipelines are compiled before the player can swap. */
-  warmupWeapons(): Promise<void>;
+  warmupWeapons(onStep?: (fraction: number) => void): Promise<void>;
   /** P292: cycle the impact dust/spark pools once behind the boot overlay so
    *  the first hit of a burst doesn't pay a ~60 ms shader compile. */
   warmupFx(): Promise<void>;
@@ -238,7 +238,13 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   // handler that dismissed it was never ported. Wire it here: without this the
   // game renders behind a modal and looks frozen.
   const playBtn = el('play') as HTMLButtonElement;
+  // The room welcome can land while the player is still reading the start card
+  // (the socket connects during boot). It used to reveal the HUD there, so
+  // armour, ammo and the crosshair were painted around the menu before the
+  // player ever pressed play. The HUD belongs to the click, not to the socket.
+  let entered = false;
   playBtn.addEventListener('click', () => {
+    entered = true;
     audio.warm();
     overlay.classList.add('hidden');
     hud.classList.remove('hidden');
@@ -318,7 +324,9 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   // DOM — independent of the HUD.
   initGameRecorder(engine.renderer.domElement, toast);
 
-  const remotes = new Map<number, { avatar: Avatar; x: number; y: number; z: number; yaw: number; px: number; pz: number }>();
+  const remotes = new Map<number, {
+    avatar: Avatar; x: number; y: number; z: number; yaw: number; px: number; pz: number;
+  }>();
   const mobs = new Map<number, { avatar: EnemyAvatar; x: number; y: number; z: number; yaw: number }>();
   const tracers = new Tracers();
   tracers.setCamera(camera);
@@ -353,10 +361,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   let bobPhase = 0;
   let camDistSmooth = cameraSettings.hipBoom ?? 3.4;
 
-  // P285 footstep ripples. The field is a local 64 m patch that follows the
-  // body; a drop is injected on each footfall (legCycles crossing a half
-  // cycle) ONLY when the feet are below the baked water surface. The compute
-  // tick is registered once here and sleeps while the field is idle.
+  // Wading interaction field. A local 32 m height+foam patch follows the body:
+  // the legs stamp a capsule along the path travelled each frame (wake), and
+  // each footfall stamps a drop at the PLANTED FOOT. Only while the feet are
+  // below the baked water surface. The compute tick sleeps while idle.
   const ripples = footRipple();
   const splash = footSplash();
   scene.add(splash.mesh);
@@ -365,6 +373,26 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   // a gentle step barely wets the boot, a stride throws a crown). A ripple
   // still prints for every footfall; only a real stride pays for a burst.
   let splashCooldown = 0;
+  /** previous-frame body position while wading — the wake segment's start */
+  let wadePrevX = 0;
+  let wadePrevZ = 0;
+  let wadePrevValid = false;
+  /** scratch for Avatar.plantedFoot() */
+  const wadeFoot = new Vector3();
+  /**
+   * Leg-collar foam is emitted in fixed quanta (see the wading block) so the
+   * energy deposited per SECOND does not depend on the display refresh rate.
+   * 0.003 per emission settles the collar at an energy of ~0.44 against
+   * FOAM_PERSIST = 0.995 (0.005·f = 0.003·0.995 − FOAM_FLOOR) — a broken lace
+   * ring, not a white disc. A per-frame constant would halve at 120 Hz.
+   */
+  const COLLAR_QUANTUM = 0.003;
+  /** A leg deeper than this no longer pierces the surface, so it gets no collar. */
+  const LEG_COLLAR_MAX = 0.95;
+  let collarAcc = 0;
+  /** QA: distance (m) from the body centre to the last footfall burst, and a counter */
+  let burstBodyOffset = 0;
+  let burstCount = 0;
 
   // ---------------------------------------------------------------- weapon state
   let weaponType = 'carbine';
@@ -458,7 +486,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   const net = new Net();
   net.connect();
   net.onWelcome = (id) => {
-    hud.classList.remove('hidden');
+    if (entered) hud.classList.remove('hidden');
     toast('已连接房间');
     const truth = net.players.get(id);
     if (truth) {
@@ -1226,35 +1254,178 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     meAvatar.setPose(me.x, myRenderY, me.z, poseYaw, mySpeed, dt, controls.pitch, moveRel, torchAim);
     meAvatar.updateTorchGlare(camera, dt);
 
-    // P285: inject a ripple on every footfall while wading. `legCycles` is the
-    // avatar's UNWRAPPED stride phase — one cycle = two steps, so a crossing
-    // of each half cycle is one foot planting. Depth comes from the SAME baked
-    // water grid the renderer uses (not the SEA_LEVEL reference), so this
-    // fires in rivers and lakes at their real (relief-scaled) level.
+    // ---- wading: continuous body wake + per-footfall splash -----------------
+    // `legCycles` is the avatar's UNWRAPPED stride phase — one cycle = two
+    // steps, so a crossing of each half cycle is one foot planting. Depth comes
+    // from the SAME baked water grid the renderer uses (not the SEA_LEVEL
+    // reference), so this fires in rivers and lakes at their real level.
     ripples.setCenter(me.x, me.z);
     splashCooldown = Math.max(0, splashCooldown - dt);
+    const waterY = waterLevel(me.x, me.z);
+    const depth = waterY - me.y;
+    // The scan in P352 found water up to 5.2 m deep on this map and
+    // `WALK_MIN_HEIGHT` is not referenced anywhere in laas, so the body CAN be
+    // fully submerged. The old `depth < 1.6` gate therefore switched the whole
+    // interaction OFF in exactly the deepest water instead of degrading it.
+    // Now: any depth interacts, but a footfall only prints on the surface while
+    // the foot is within reach of it, and a deep body disturbs the surface at
+    // the TORSO instead (see the collar block below).
+    const wading = meAlive && depth > 0.02;
+    // Body wake: the legs displace water along the WHOLE path travelled since
+    // the last frame, not only where a foot happens to land (Three.js Water
+    // Pro's wake generator: "stamps a disturbance along the path its object
+    // travelled since the previous frame"). Amplitude is normalised by the
+    // swept distance so a slow drift and a sprint deposit the same depth per
+    // metre — otherwise a slow walk digs an ever deeper pit under the body.
+    // NOTE: with the capsule profile fixed (1 at the axis, 0 at the radius) the
+    // deposit now lands UNDER the body instead of on a ring around it, so the
+    // coefficients below are the full on-axis values.
+    if (wading && wadePrevValid) {
+      const dx = me.x - wadePrevX;
+      const dz = me.z - wadePrevZ;
+      const moved = Math.hypot(dx, dz);
+      if (moved > 1e-3 && moved < 3) {
+        const sub = Math.min(1, depth / 0.5);
+        const spd = Math.min(1, mySpeed / 2.2);
+        const radius = 0.34 + sub * 0.16;
+        const perMetre = moved / (2 * radius);
+        // P354: the body stamp is now 0.35x what it was, and the pile below is
+        // 4x. The ratio is not taste — tools/sim-bow-wake.mjs runs the same
+        // wave equation on the CPU and measures the arm: with the old 1:1 pair
+        // the Mach cone came out as a pair of TROUGHS (crest height 1–2 mm),
+        // and WaterMaterial only paints froth on RAISED water
+        // (`wade0.x.max(0)`), so a trough wake is invisible — the arms were
+        // there in the field and simply never drew. At 0.35 : 4 the arms are
+        // crests of 45 mm near the body falling to 20 mm at 4 m, which the
+        // material turns into two broken white lines.
+        // The foam energy is cut to 0.35x for the same reason: the old deposit
+        // drew a 0.5 m wide white stripe down the centre line, and the arms
+        // diverge out of exactly that stripe.
+        ripples.addStamp(
+          wadePrevX, wadePrevZ, me.x, me.z,
+          radius,
+          -(0.032 + 0.039 * spd) * (0.3 + 0.7 * sub) * perMetre,
+          (0.28 + 0.245 * spd) * sub * perMetre,
+        );
+        // P354 BOW PILE-UP. A body does not just dig a hole where it stands:
+        // the water it displaces has to go somewhere, and it goes FORWARD and
+        // sideways, which is what closes the wake into a V. The pile has to be
+        // a DIPOLE offset ahead along the direction of TRAVEL (not the aim
+        // yaw): walking backwards or strafing must bend the wake the way the
+        // body actually moves. With the field's wave speed at 0.55 m/s the cone
+        // half-angle is asin(0.55/U) — 22° at a shin-deep wade, 18° on a dry
+        // walk — so nothing else has to be faked.
+        const ux = dx / moved;
+        const uz = dz / moved;
+        const bow = radius * 0.85;
+        const bx = me.x + ux * bow;
+        const bz = me.z + uz * bow;
+        ripples.addStamp(
+          bx, bz, bx, bz,
+          radius * 0.75,
+          (0.28 + 0.4 * spd) * (0.3 + 0.7 * sub) * perMetre,
+          0.3 * sub * perMetre,
+        );
+      }
+    }
+    wadePrevX = me.x;
+    wadePrevZ = me.z;
+    wadePrevValid = wading;
+
+    // P355: body wetness (P351) removed — the darkened band under the wet line
+    // read as a painted decal. Water interaction is now ripples / foam / spray
+    // only; nothing on the body material changes.
+    audio.wadeLevel(meAlive && depth > 0.02 ? depth : 0, mySpeed);
+
+    // Leg collars: each shin that is in the water keeps a small foam ring and a
+    // faint depression where it pierces the surface. This is the single
+    // strongest "the body is IN the water" cue — a body-centred wake alone
+    // leaves both legs standing on an undisturbed surface. The deposit is
+    // accumulated and emitted in fixed quanta so the energy per SECOND is the
+    // same at 60 and 120 fps (the field steps at a fixed 1/60 s and consumes
+    // one queued stamp per step, so a per-frame constant would halve at
+    // 120 Hz).
+    if (wading) {
+      const sub = Math.min(1, depth / 0.5);
+      const spd = Math.min(1, mySpeed / 2.2);
+      collarAcc += (0.1 + 0.32 * spd) * (0.35 + 0.65 * sub) * dt;
+      if (collarAcc >= COLLAR_QUANTUM) {
+        for (const side of [0, 1] as const) {
+          if (!meAvatar.footWorld(side, wadeFoot)) continue;
+          const fy = waterLevel(wadeFoot.x, wadeFoot.z);
+          // Only a leg that actually PIERCES the surface gets a collar: the
+          // stamp is 2D, so a ring drawn for a foot 1.5 m down would appear on
+          // the surface directly above it, with nothing there to justify it.
+          const fSub = fy - wadeFoot.y;
+          if (fSub < 0.01 || fSub > LEG_COLLAR_MAX) continue;
+          ripples.addStamp(
+            wadeFoot.x, wadeFoot.z, wadeFoot.x, wadeFoot.z,
+            0.17, -0.004 * sub, COLLAR_QUANTUM,
+          );
+        }
+        // subtract (do not reset) so the average rate is preserved when a
+        // frame emits more than one quantum, and clamp so a long stall cannot
+        // bank an unbounded amount.
+        collarAcc = Math.min(collarAcc - COLLAR_QUANTUM, COLLAR_QUANTUM);
+      }
+      // P352: past the knees the legs are no longer at the surface — the chest
+      // and arms are. Keep one ring where the torso pierces it so a deep body
+      // still reads as "in the water" instead of vanishing under a flat sheet.
+      if (depth > LEG_COLLAR_MAX) {
+        ripples.addStamp(me.x, me.z, me.x, me.z, 0.3, -0.004, COLLAR_QUANTUM);
+      }
+    } else {
+      collarAcc = 0;
+    }
+
     const footHalf = Math.floor(meAvatar.legCycles * 2);
     if (footHalf !== lastFootHalf) {
       lastFootHalf = footHalf;
-      const waterY = waterLevel(me.x, me.z);
-      const depth = waterY - me.y;
-      // Feet under water: me.y is the ankle, so require a shallow submersion
-      // window. Deeper than ~1.5 m the body is swimming (not in this game),
-      // and a footfall there should not print on the surface overhead.
-      if (meAlive && depth > 0.02 && depth < 1.6 && mySpeed > 0.25) {
+      if (wading && mySpeed > 0.25) {
         const gain = Math.min(1, mySpeed / 2.2);
-        // P288: tighter initial ring (owner: "涟漪范围太大") — energy is
-        // concentrated near the foot instead of a wide, slow disc.
-        ripples.addDrop(me.x, me.z, 1.3 + gain * 0.5, -0.26 - gain * 0.12);
-        // P287: crown + droplets + foam at the same footfall. Threshold and
-        // cooldown keep a gentle potter from throwing a spray every frame.
-        if (mySpeed > 1.1 && splashCooldown <= 0) {
-          splash.spawn(renderer, me.x, waterY, me.z, 0.85 + gain * 0.45);
-          splashCooldown = 0.26;
+        // The burst belongs to the foot that actually planted. Without this the
+        // splash and the ring both appeared at the body centre, between the
+        // legs, and the two feet were indistinguishable.
+        const hasFoot = meAvatar.plantedFoot(wadeFoot);
+        const fx = hasFoot ? wadeFoot.x : me.x;
+        const fz = hasFoot ? wadeFoot.z : me.z;
+        const fWaterY = waterLevel(fx, fz);
+        const fDepth = fWaterY - terrainHeight(fx, fz);
+        // A footfall more than ~0.9 m under the surface throws nothing up to it.
+        if (fDepth > 0.02 && fDepth < 0.9) {
+          const sub = Math.min(1, fDepth / 0.5);
+          audio.wadeStep(fDepth, gain); // P351: the step is heard as well as seen
+          // P288: tighter initial ring (owner: "涟漪范围太大") — energy is
+          // concentrated near the foot instead of a wide, slow disc.
+          ripples.addStamp(
+            fx, fz, fx, fz,
+            0.42 + gain * 0.22,
+            // P354: 0.6x. The footfall used to dig a 0.15 m deep, 1.1 m wide
+            // pit — more water than a boot displaces — and at 0.55 m/s those
+            // pits radiate rings strong enough to shred the bow arms (the
+            // offline twin measures the arm crest collapsing from 45 mm to
+            // 2-14 mm with the old strength). The ring still reads; the wake
+            // now survives it.
+            -(0.066 + 0.072 * gain) * (0.5 + 0.5 * sub),
+            (0.6 + 0.5 * gain) * (0.5 + 0.5 * sub),
+          );
+          // P287: crown + droplets at the same footfall. Threshold and cooldown
+          // keep a gentle potter from throwing a spray every frame; the power
+          // follows how much of the leg is in the water — ankle-deep throws a
+          // small ring, knee-deep throws a wall.
+          if (mySpeed > 1.1 && splashCooldown <= 0) {
+            splash.spawn(renderer, fx, fWaterY, fz, (0.35 + 0.45 * sub) * (0.7 + 0.3 * gain), me.vx, me.vz);
+            // QA: how far the burst landed from the BODY centre, sampled at the
+            // instant of the spawn. Comparing the burst to the foot read back
+            // later is meaningless — the foot has walked on by a cooldown.
+            burstBodyOffset = Math.hypot(fx - me.x, fz - me.z);
+            burstCount++;
+            splashCooldown = 0.38;
+          }
         }
       }
     }
-    ripples.tick(renderer);
+    ripples.tick(renderer, dt);
     splash.update(renderer, camera, dt);
 
     // Remote players and authority-owned mobs. Faithful terrafront main.ts
@@ -1307,6 +1478,37 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       remote.avatar.setPose(remote.x, remote.y, remote.z,
         remote.yaw, speed, dt, target.pitch, moveRel);
       remote.avatar.updateTorchGlare(camera, dt);
+
+      // P351/P354: a teammate wading leaves the same wake as the local body.
+      // Stamps only reach the field while the remote is inside the 32 m patch
+      // around the local player, so this costs nothing at range.
+      const rDepth = waterLevel(remote.x, remote.z) - remote.y;
+      const rWading = target.alive && rDepth > 0.02;
+      if (rWading) {
+        const moved = Math.hypot(mvx, mvz);
+        if (moved > 1e-3 && moved < 3 && Math.hypot(remote.x - me.x, remote.z - me.z) < 14) {
+          const sub = Math.min(1, rDepth / 0.5);
+          const spd = Math.min(1, speed / 2.2);
+          const radius = 0.34 + sub * 0.16;
+          const perMetre = moved / (2 * radius);
+          ripples.addStamp(
+            remote.px, remote.pz, remote.x, remote.z,
+            radius,
+            -(0.032 + 0.039 * spd) * (0.3 + 0.7 * sub) * perMetre,
+            (0.28 + 0.245 * spd) * sub * perMetre,
+          );
+          // P354: same bow pile-up as the local body, so a teammate's wake is
+          // a V and not a dent.
+          const rbx = remote.x + (mvx / moved) * radius * 0.85;
+          const rbz = remote.z + (mvz / moved) * radius * 0.85;
+          ripples.addStamp(
+            rbx, rbz, rbx, rbz,
+            radius * 0.75,
+            (0.28 + 0.4 * spd) * (0.3 + 0.7 * sub) * perMetre,
+            0.3 * sub * perMetre,
+          );
+        }
+      }
     }
     for (const [id, m] of net.mobs) {
       let mob = mobs.get(id);
@@ -1490,11 +1692,14 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     // every slot for a few frames while the boot overlay is up, then give the
     // hands back to the authoritative slot. Game-layer weapon state (ammo,
     // request gate, uplink) is never touched — only the avatar's held mesh.
-    warmupWeapons: async () => {
+    warmupWeapons: async (onStep) => {
       const restore = weaponType;
+      let done = 0;
       for (const type of WEAPON_TYPES) {
         meAvatar.setWeapon(type);
         await engine.settle(3);
+        done += 1;
+        onStep?.(done / WEAPON_TYPES.length);
       }
       meAvatar.setWeapon(restore);
       await engine.settle(2);
@@ -1549,6 +1754,17 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     // extra updates drain its 1.6 s life before the player gets control.
     warmupSplash: async () => {
       splash.spawn(renderer, camera.position.x, camera.position.y - 1000, camera.position.z, 1);
+      // The interaction field has its own kernels (wave + stamps + foam), and
+      // a compute pipeline is built on the FIRST dispatch — the same 97 ms
+      // class of hitch as the splash. Stamp one capsule and step it a few
+      // times so both ping-pong pipelines exist before the first wade.
+      ripples.setCenter(camera.position.x, camera.position.z);
+      ripples.addStamp(
+        camera.position.x, camera.position.z,
+        camera.position.x + 0.1, camera.position.z,
+        0.4, -0.02, 0.2,
+      );
+      for (let i = 0; i < 6; i++) ripples.tick(renderer, 1 / 60);
       await engine.settle(3);
       for (let i = 0; i < 40; i++) splash.update(renderer, camera, 0.05);
       await engine.settle(2);
@@ -1620,11 +1836,20 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       // back the live field stats (frame counter proves the compute ran).
       rippleDrop: (x: number, z: number, radius?: number, strength?: number) =>
         ripples.addDrop(x, z, radius, strength),
+      /** QA: stamp a capsule (the wake primitive) between two world points. */
+      rippleStamp: (
+        ax: number, az: number, bx: number, bz: number,
+        radius: number, strength: number, foam = 0,
+      ) => ripples.addStamp(ax, az, bx, bz, radius, strength, foam),
+      /** QA: world position of the planted (lower) ankle, or null without a leg rig. */
+      footPos: () => (meAvatar.plantedFoot(wadeFoot) ? [wadeFoot.x, wadeFoot.y, wadeFoot.z] : null),
       rippleStats: () => ripples.stats(),
       // P285b QA: fire a splash burst directly and read its scheduler state.
       splashSpawn: (x: number, waterY: number, z: number, power?: number) =>
         splash.spawn(renderer, x, waterY, z, power),
       splashStats: () => splash.stats(),
+      /** QA: burst offset from the body centre at spawn time, and the count. */
+      burstInfo: () => ({ count: burstCount, bodyOffset: burstBodyOffset }),
       freezeTruth: (v?: boolean) => {
         if (typeof v === 'boolean') truthFrozen = v;
         return truthFrozen;

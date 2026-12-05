@@ -3,7 +3,7 @@
  * with and the server simulates with. Keeping it shared is what makes the
  * prediction match the authority.
  */
-import { clampToWorld, terrainHeight } from './terrain.js';
+import { clampToWorld, terrainHeight, waterLevel } from './terrain.js';
 import { PLAYER_RADIUS, resolveObstacles } from './obstacles.js';
 
 /**
@@ -45,6 +45,109 @@ export const AIM_SPEED = 1;
  * one tick between the two sides shows up as a position snap.
  */
 export const RIFLE_UP_SPEED = 1.8;
+/**
+ * P352 wading drag. Water is a pure function of position (`waterLevel` is the
+ * same baked lookup on both ends), so the tax can live in `stepPlayer` without
+ * the client's prediction and the server's authority ever disagreeing — the
+ * same argument that keeps the slope curve and the AIM_SPEED cap in here.
+ *
+ * Real wading falls off roughly linearly with depth: shin-deep (0.3 m) costs
+ * about a fifth of your pace, knee-deep (0.5 m) about a third, and past the
+ * waist (1.0 m) you are doing well to keep a third of it.
+ */
+export const WADE_DRAG_START = 0.05;
+export const WADE_DRAG_FULL = 1.0;
+/** Speed multiplier once the water is `WADE_DRAG_FULL` deep or deeper. */
+export const WADE_MIN_FACTOR = 0.35;
+/** Sprint is gone by the time the water reaches the knee. */
+export const WADE_SPRINT_START = 0.15;
+export const WADE_SPRINT_END = 0.6;
+/**
+ * P353: the deepest water a body may WALK into, metres. There is no swim
+ * state in this game, so past this the rule has to be "you stop" — at 1.4 m
+ * (chest, on a 1.83 m body) the head is still clear of the surface and the
+ * wading read stays honest. The map itself has water down to 5.2 m and
+ * `WALK_MIN_HEIGHT` is referenced nowhere in laas, so before this the body
+ * simply walked along the bottom of a lake with its head under.
+ *
+ * Two mechanisms, because neither alone is enough:
+ *  - a SOFT ramp below (`WADE_DEEP_FLOOR`) that takes the pace from 35 % to
+ *    ~12 % over the last 0.4 m, so the stop reads as the water winning rather
+ *    than as an invisible wall;
+ *  - a HARD position gate (`wadeBlocked`) that refuses any step ending deeper
+ *    than this. The soft ramp alone cannot hold: residual velocity and the
+ *    slope slide would keep carrying the body in.
+ */
+export const WADE_MAX_DEPTH = 1.4;
+/** Extra multiplier from `WADE_DRAG_FULL` down to `WADE_MAX_DEPTH`. */
+export const WADE_DEEP_FLOOR = 0.35;
+/**
+ * P353b: the slope slide fades out over this depth range. A body wading
+ * chest-deep does not skate down a 42 deg bank — buoyancy and drag hold it —
+ * and an involuntary downhill drift is exactly what used to fight the gate:
+ * the slide (up to 3.5 m/s) outran the uphill input (0.2 m/s at that depth),
+ * pointed straight at the limit, and every axis of the step was refused, so the
+ * body could not move in ANY direction. Fading the slide is the root fix; the
+ * gate alone cannot be made safe while an external force pushes into it.
+ */
+export const WADE_SLIDE_FADE_START = 0.6;
+export const WADE_SLIDE_FADE_END = 1.0;
+/**
+ * P353b: last-resort escape. Past this depth, if every other option for this
+ * tick is refused and the player is pushing toward SHALLOWER water, the body
+ * still hauls itself up the bank along the depth gradient — ignoring the
+ * SLOPE_CLIMB_MAX wall rule, which would otherwise make a >=50 deg trench
+ * wall unclimbable exactly where the slide no longer helps. Only fires in
+ * water at least this deep, so it can never be used to climb a dry cliff.
+ */
+export const WADE_SCRAMBLE_MIN = 1.0;
+export const WADE_SCRAMBLE_SPEED = 0.4;
+/**
+ * A step shorter than this is not a step. Without it the per-axis fallbacks
+ * happily accept float noise (1e-11 m from the slide's rounding) as "moved",
+ * which zeroes the uphill velocity every tick and pins the body — the actual
+ * mechanism behind the P353b trap.
+ */
+const STEP_EPS = 1e-4;
+
+/** 1 on dry ground; falls to WADE_MIN_FACTOR at WADE_DRAG_FULL and below. */
+export function wadeFactor(depth) {
+  if (!(depth > WADE_DRAG_START)) return 1;
+  const t = Math.min(1, (depth - WADE_DRAG_START) / (WADE_DRAG_FULL - WADE_DRAG_START));
+  const base = 1 - (1 - WADE_MIN_FACTOR) * t;
+  if (!(depth > WADE_DRAG_FULL)) return base;
+  // P353: the last stretch before the hard stop. It floors at WADE_DEEP_FLOOR
+  // rather than 0 — the factor is read from the depth at the START of the
+  // tick, so a 0 here would freeze a body that is already too deep and it
+  // could never walk back out.
+  const u = Math.min(1, (depth - WADE_DRAG_FULL) / (WADE_MAX_DEPTH - WADE_DRAG_FULL));
+  return base * (1 - (1 - WADE_DEEP_FLOOR) * u);
+}
+
+/** Water depth at a position, metres; negative on dry ground. */
+export function wadeDepthAt(x, z) {
+  return waterLevel(x, z) - terrainHeight(x, z);
+}
+
+/**
+ * P353: may the body NOT take this step? `d0` is the depth where it stands,
+ * `d1` where the step would end.
+ *
+ * The rule is deliberately asymmetric so it can never trap anyone — a body
+ * that is somehow already too deep (a QA teleport, an obstacle push-out, an
+ * older save) may still move anywhere that is NOT deeper, and a body within
+ * the limit may go anywhere that stays within it:
+ *
+ *   d1 <= WADE_MAX_DEPTH          -> allowed (shallow enough)
+ *   d0 >  WADE_MAX_DEPTH          -> allowed only if d1 <= d0 (never deeper)
+ *   otherwise                     -> blocked
+ */
+export function wadeBlocked(d0, d1) {
+  if (d1 <= WADE_MAX_DEPTH) return false;
+  if (d0 > WADE_MAX_DEPTH) return d1 > d0;
+  return true;
+}
+
 export const EYE_HEIGHT = 1.6;
 export const CAMERA_DISTANCE = 6.4;
 
@@ -315,7 +418,14 @@ export function slopeDegAt(x, z) {
 }
 
 export function stepPlayer(p, input, dt) {
-  const top = PLAYER_SPEED * (input.sprint ? SPRINT_MULT : 1);
+  // P352: how much of the legs is under water HERE, before the move. Both the
+  // drag and the loss of sprint come off the top speed, so the AIM_SPEED and
+  // RIFLE_UP_SPEED caps below still apply on top of it.
+  const wadeDepth = wadeDepthAt(p.x, p.z);
+  const wade = wadeFactor(wadeDepth);
+  const sprintLeft = 1 - Math.min(1, Math.max(0,
+    (wadeDepth - WADE_SPRINT_START) / (WADE_SPRINT_END - WADE_SPRINT_START)));
+  const top = PLAYER_SPEED * (input.sprint ? 1 + (SPRINT_MULT - 1) * sprintLeft : 1) * wade;
   // Speed taxes, most restrictive first: ADS walking crawls at AIM_SPEED
   // (P158), hip fire caps at RIFLE_UP_SPEED, sprint is excluded by `min` —
   // a cap can never make the sprint *faster* than a walk. Aiming + firing
@@ -368,26 +478,103 @@ export function stepPlayer(p, input, dt) {
     const t = smooth01((slopeDeg - SLOPE_SLIDE_MIN_DEG) /
       (SLOPE_CLIMB_MAX_DEG - SLOPE_SLIDE_MIN_DEG));
     const v = SLOPE_SLIDE_SPEED * t;
-    slideVx = -gx / gmag * v;
-    slideVz = -gz / gmag * v;
+    // P353b: no downhill drift in deep water (see WADE_SLIDE_FADE_START).
+    const wade = wadeDepthAt(p.x, p.z);
+    const fade = 1 - smooth01((wade - WADE_SLIDE_FADE_START) /
+      (WADE_SLIDE_FADE_END - WADE_SLIDE_FADE_START));
+    slideVx = -gx / gmag * v * fade;
+    slideVz = -gz / gmag * v * fade;
   }
 
+  const startX = p.x;
+  const startZ = p.z;
+  const d0 = wadeDepthAt(startX, startZ);
   const k = 1 - Math.exp(-dt * (len > 0.05 ? MOVE_ACCEL : MOVE_BRAKE));
-  p.vx += (mx * walkSpeed + slideVx - p.vx) * k;
-  p.vz += (mz * walkSpeed + slideVz - p.vz) * k;
+  const moved = (x, z) => Math.abs(x - startX) + Math.abs(z - startZ) > STEP_EPS;
+  const STAY = { x: startX, z: startZ, vx: 0, vz: 0 };
 
-  const [cx, cz] = clampToWorld(p.x + p.vx * dt, p.z + p.vz * dt, 10);
-  if (cx !== p.x + p.vx * dt) p.vx = 0;
-  if (cz !== p.z + p.vz * dt) p.vz = 0;
-  p.x = cx;
-  p.z = cz;
+  // P353: one candidate step, gated by the deep-water limit. Each axis the gate
+  // (or the world clamp) refuses loses its velocity too, exactly like
+  // clampToWorld has always done — otherwise the body keeps pressing into the
+  // limit and jitters on the boundary. Every fallback must produce a real
+  // displacement (STEP_EPS) or it is not a fallback at all.
+  const tryStep = (vx, vz) => {
+    if (Math.hypot(vx, vz) * dt <= STEP_EPS) return STAY;
+    let x = startX + vx * dt;
+    let z = startZ + vz * dt;
+    const [wx, wz] = clampToWorld(x, z, 10);
+    let nvx = vx;
+    let nvz = vz;
+    if (wx !== x) { x = wx; nvx = 0; }
+    if (wz !== z) { z = wz; nvz = 0; }
+    if (!wadeBlocked(d0, wadeDepthAt(x, z))) return { x, z, vx: nvx, vz: nvz };
+
+    // per-axis: this is what makes the body SLIDE along the shoreline instead
+    // of sticking to it (the same reason the obstacle push-out is position-only)
+    if (Math.abs(x - startX) > STEP_EPS && !wadeBlocked(d0, wadeDepthAt(x, startZ))) {
+      return { x, z: startZ, vx: nvx, vz: 0 };
+    }
+    if (Math.abs(z - startZ) > STEP_EPS && !wadeBlocked(d0, wadeDepthAt(startX, z))) {
+      return { x: startX, z, vx: 0, vz: nvz };
+    }
+
+    const e = 0.25;
+    const dgx = (wadeDepthAt(startX + e, startZ) - wadeDepthAt(startX - e, startZ)) / (2 * e);
+    const dgz = (wadeDepthAt(startX, startZ + e) - wadeDepthAt(startX, startZ - e)) / (2 * e);
+    const gm = Math.hypot(dgx, dgz);
+    if (gm <= 1e-4) return STAY;
+    const refX = len > 0.05 ? mx : vx;
+    const refZ = len > 0.05 ? mz : vz;
+    const sp = Math.hypot(vx, vz);
+
+    // P353b: neither axis survives — walk the CONTOUR, i.e. keep only the
+    // component perpendicular to the depth gradient. Without this a body on a
+    // diagonal bank has no legal move at all and the stop reads as a wall.
+    let tx = -dgz / gm;
+    let tz = dgx / gm;
+    if (tx * refX + tz * refZ < 0) { tx = -tx; tz = -tz; }
+    {
+      const [ux, uz] = clampToWorld(startX + tx * sp * dt, startZ + tz * sp * dt, 10);
+      if (moved(ux, uz) && !wadeBlocked(d0, wadeDepthAt(ux, uz))) {
+        return { x: ux, z: uz, vx: tx * sp, vz: tz * sp };
+      }
+    }
+
+    // P353b: last resort — haul out toward shallower water, ignoring the climb
+    // wall rule. Only in water at least WADE_SCRAMBLE_MIN deep, and only when
+    // the player is actually pushing that way.
+    if (d0 > WADE_SCRAMBLE_MIN && refX * -dgx + refZ * -dgz > 0) {
+      const sx = -dgx / gm;
+      const sz = -dgz / gm;
+      const [ux, uz] = clampToWorld(
+        startX + sx * WADE_SCRAMBLE_SPEED * dt,
+        startZ + sz * WADE_SCRAMBLE_SPEED * dt, 10);
+      if (moved(ux, uz) && !wadeBlocked(d0, wadeDepthAt(ux, uz))) {
+        return { x: ux, z: uz, vx: sx * WADE_SCRAMBLE_SPEED, vz: sz * WADE_SCRAMBLE_SPEED };
+      }
+    }
+    return STAY;
+  };
+
+  const step = tryStep(
+    p.vx + (mx * walkSpeed + slideVx - p.vx) * k,
+    p.vz + (mz * walkSpeed + slideVz - p.vz) * k,
+  );
+
   // P142: trunks and rocks block the body. Position-only push-out — the
   // velocity keeps pointing into the obstacle, so the next tick's push-out
   // makes the body SLIDE along the trunk instead of sticking to it. Both the
   // server's authority and the client's prediction run this identical code.
-  const [ox, oz] = resolveObstacles(p.x, p.z, PLAYER_RADIUS);
-  p.x = ox;
-  p.z = oz;
+  const [ox, oz] = resolveObstacles(step.x, step.z, PLAYER_RADIUS);
+  // P353: a push-out may itself land in too-deep water, so the gate runs again
+  // on the FINAL position. There is no axis fallback here — (startX, startZ)
+  // was a valid post-obstacle position on the previous tick, so falling back to
+  // it can never put the body inside a trunk.
+  const out = wadeBlocked(d0, wadeDepthAt(ox, oz)) ? STAY : { x: ox, z: oz, vx: step.vx, vz: step.vz };
+  p.x = out.x;
+  p.z = out.z;
+  p.vx = out.vx;
+  p.vz = out.vz;
   p.y = terrainHeight(p.x, p.z);
   if (typeof input.yaw === 'number') p.yaw = input.yaw;
   if (typeof input.pitch === 'number') p.pitch = input.pitch;

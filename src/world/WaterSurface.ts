@@ -16,8 +16,7 @@
 
 import { BufferAttribute, BufferGeometry, Group, Mesh, Vector2, Vector4 } from 'three';
 import type { PerspectiveCamera } from 'three';
-import type { StorageTexture } from 'three/webgpu';
-import type { ProbeGI } from '../gpu/passes/ProbeGI';
+import type { StorageTexture } from 'three/webgpu';import type { ProbeGI } from '../gpu/passes/ProbeGI';
 import type { NV2, NV4 } from '../gpu/TSLTypes';
 import { waterMaterial } from '../render/WaterMaterial';
 import type { Atmosphere } from '../sky/Atmosphere';
@@ -68,6 +67,14 @@ interface Level {
 export class WaterSurface {
   readonly group = new Group();
   private readonly lvls: Level[] = [];
+  private readonly geo: BufferGeometry;
+  /** Kept so `setAblate` can rebuild the six materials with a different term
+   *  set (QA only: `tools/probe-fps-water-terms.mjs` measures the marginal GPU
+   *  cost of each shader term inside ONE page, because opening a second page
+   *  lets Chrome throttle the first and every cross-load number turns to noise). */
+  private readonly src: {
+    hf: Heightfield; atm: Atmosphere; canopyTex: StorageTexture | null; gi: ProbeGI | null;
+  };
 
   constructor(
     hf: Heightfield,
@@ -75,27 +82,53 @@ export class WaterSurface {
     canopyTex: StorageTexture | null,
     gi: ProbeGI | null,
   ) {
-    const geo = gridGeometry();
+    this.src = { hf, atm, canopyTex, gi };
+    this.geo = gridGeometry();
     for (const cell of LEVEL_CELL) {
       const origin = runiform(new Vector2());
       const innerRect = runiform(new Vector4(1e9, 1e9, -1e9, -1e9));
-      const mat = waterMaterial(hf, atm, canopyTex, gi, {
-        origin: origin as unknown as NV2,
-        innerRect: innerRect as unknown as NV4,
-        cell,
-        far: cell >= 12, // ≥ ±384 m: min-reduced field
-      });
-      const mesh = new Mesh(geo, mat);
-      mesh.frustumCulled = false; // positions are shader-driven
-      mesh.castShadow = false;
-      mesh.receiveShadow = true;
-      this.group.add(mesh);
-      this.lvls.push({
+      const lvl: Level = {
         origin: origin as unknown as Level['origin'],
         innerRect: innerRect as unknown as Level['innerRect'],
         cell,
-      });
+      };
+      const mat = waterMaterial(hf, atm, canopyTex, gi, {
+        origin: lvl.origin as unknown as NV2,
+        innerRect: lvl.innerRect as unknown as NV4,
+        cell,
+        far: cell >= 12, // ≥ ±384 m: min-reduced field
+      }, new Set());
+      const mesh = new Mesh(this.geo, mat);
+      mesh.frustumCulled = false; // positions are shader-driven
+      mesh.castShadow = false;
+      mesh.receiveShadow = true;
+      mesh.userData.cell = cell;
+      this.group.add(mesh);
+      this.lvls.push(lvl);
     }
+  }
+
+  /** Rebuild one level's material for a given ablation set (mesh already exists). */
+  private materialFor(lvl: Level, ablate: Set<string>): void {
+    const { hf, atm, canopyTex, gi } = this.src;
+    const mat = waterMaterial(hf, atm, canopyTex, gi, {
+      origin: lvl.origin as unknown as NV2,
+      innerRect: lvl.innerRect as unknown as NV4,
+      cell: lvl.cell,
+      far: lvl.cell >= 12,
+    }, ablate);
+    const mesh = this.group.children.find((o) => (o as Mesh).userData?.cell === lvl.cell) as Mesh | undefined;
+    if (mesh) mesh.material = mat;
+  }
+
+  /**
+   * QA: rebuild the six level materials with the given `?wablate=`-style term
+   * set. Recompiles pipelines on the next frame (~1 s hitch) — measure after
+   * letting it settle.
+   */
+  setAblate(flags: readonly string[]): void {
+    const set = new Set(flags);
+    for (const lvl of this.lvls) this.materialFor(lvl, set);
   }
 
   update(cam: PerspectiveCamera): void {

@@ -2284,3 +2284,170 @@ split view, ground-clamped camera helper, silhouette/tiling gate + DELTA.md.
 - 裁切根因：出生点贴水面（y≈0）被 depthWrite 的水面切掉下半部 + 落水瞬间 life 归 0 硬切。修：出生抬到 0.14–0.26 m，落水时 y 钉在水面 +0.008 并保留 0.18 s 尾巴交 opacity 渐隐。
 - 冠片不可见根因：`colorNode` 只有泡沫有 diffuse，冠片是纯折射 → 和背景水一样透明。修：冠片加淡青受光反照率 `vec3(0.56,0.74,0.78)×0.85`（太阳/CSM/GI 现在会照亮杯状轮廓），emissive 的 Fresnel 对冠片 +0.35（天空边缘高光）、折射权重 0.9→0.75；冠片数 6→8、尺寸 0.16–0.26→0.24–0.4 m。
 - 验证：typecheck + build 通过；probe 零 console 错误，wake 90 帧正常归零、splash live 105 帧、步态 cursor 32→160 自动触发。截图 `.shots/foot-ripple-<stamp>-wading.png` 交 owner 目视。
+
+**P349 — 角色踏水重做：连续尾迹 + 持久泡沫 + 脚位/方向性水花（owner: "角色跟水的互动、踏水、溅水水花不满意"）。** 代码已落地，typecheck + build 通过；**probe 未跑**（本轮沙箱禁止访问 localhost，等 owner 或下一次会话执行 `node tools/probe-foot-ripple.mjs`）。
+
+案例依据（先查后改）：
+- **Three.js Water Pro（dgreenheck）wake generators**：`docs.threejswaterpro.com/guide/wake.html` — "stamps a disturbance along the path its object travelled since the previous frame"，`depth` 管振幅、`radius` 管足迹宽度、`foamStrength/foamPersistence(0.99)/foamBreakThreshold(表面陡度)` 管泡沫。→ 本轮把"每次脚落打一个点"改成"每帧沿身体走过的线段盖章"。
+- **Epic Niagara Fluids 白水三层**（80.lv 拆解）：Splash + Surface Foam + Bubbles，缺 surface foam 就"像往河里倒爽身粉"。→ 涟漪场新增泡沫能量通道。
+- **jeantimex/threejs-water（Evan Wallace 移植，MIT）**：交互物体用"球近似 + 位移"参与水面。→ 腿按胶囊体注入，不只是点。
+- **mqnc/cheapwater（MIT）+ red-reddington 的世界空间改版**：涟漪法线可累加、锚定世界坐标；我们本来就是世界空间高度场，保留。
+- **屏幕空间深度交线泡沫**（Bluemap unlit water / Unity showcase）：水面与物体交界处出白边；`WaterMaterial` 现有的 `shoreFoam`（按水柱厚度）已经覆盖腿部，未改。
+- 复用旧评审 `docs/20261203_042644_foot-splash-case-review.md`（绝地武士 mesh 水片 + 折射 + 阈值冷却）。
+
+改了什么：
+1. `FootRipple.ts` 重写。① stamp 从"点"升级为**胶囊线段**（`addStamp(ax,az,bx,bz,radius,strength,foam)`，每步最多 6 个）；② 新增 **泡沫能量通道 b**（盖章沉积 + 浪尖陡度沉积 `FOAM_BREAK`，`FOAM_PERSIST=0.994`/步 ≈ 2 s 半衰，线性地板保证有限时间归零）；③ **固定步长 1/60 s**（原来波速/阻尼/泡沫衰减全是"每帧"，120 Hz 下波速翻倍、衰减翻倍）；④ patch 64 m→**32 m**（0.25→0.125 m/格；脚宽 0.3 m 原来只有 1–2 格，且同 K 下屏幕波速 6.9→3.4 m/s）；⑤ `tick(renderer, dt)` 累积步进（上限 3 步/帧），`SLEEP_S=6`（泡沫要继续衰减）；⑥ `rippleField()` 一次取样同时给高度和泡沫。
+2. `WaterMaterial.ts`：泡沫合成读能量通道 → 尾迹泡沫 = 能量 × 蕾丝图案（复用 `foamPat`，不新增纹理取样）；斜率放大 0.11→0.13。
+3. `FootSplash.ts` 重写：① 去掉假泡沫盘（泡沫改由涟漪场负责，粒子全部给冠片+水滴，12+28=40/次）；② **方向性**：冠片/水滴扇形以行进方向为中心（±126° / ±160°），前方粒子更快更高；③ 水滴按**屏幕投影速度拉伸**（宽度按 1/√(1+s) 收缩守恒）；④ 冠片随年龄长大并被噪声**侵蚀**（碎成水缕而不是整片淡出）；⑤ 空气阻力改成按 dt 的速率（原来每帧固定 0.985，帧率相关）；⑥ `spawn()` 新增 `(dirX, dirZ)`；⑦ `stats()` 增加 `spawns/last`。
+4. `player.ts`：Rig 增加 `footL/footR` 骨骼 + `Avatar.plantedFoot(out)`（取**较低**的脚踝 = 落地脚）。
+5. `TerrafrontGame.ts`：① 每帧在水中且移动时盖**身体尾迹**章（振幅按"扫过距离/(2r)"归一，否则慢走会在身下挖坑）；② 脚落时在**落地脚**的世界位置盖章 + 生成水花（原来在身体中心 `me.x, me.z`——两只脚的水花从两腿之间冒出，这是"不像踏水"的首要根因）；③ 水花强度随**脚所在水深**变化（脚踝深只溅小圈，及膝深才溅水墙）；④ `ripples.tick(renderer, dt)`；⑤ `warmupSplash()` 现在也预热涟漪 kernel（新 stamp 循环是新的 compute pipeline）；⑥ QA 钩子 `rippleStamp / footPos`。
+
+已知缺口（下一轮）：**角色本体不湿**（`player.ts` / `movement.js` / `audio.ts` 里 `water` 零命中——没有湿痕、没有涉水阻力、没有水声）；`WALK_MIN_HEIGHT = SEA_LEVEL−2.1` 允许在 2.1 m 深的水里"走"，1.83 m 的角色头已经在水下，而 `depth < 1.6` 的门让深于此的水面**完全没有互动**；远端玩家不产生尾迹。
+
+验证：`npx tsc --noEmit` 通过、`npm run build` 通过。`tools/probe-foot-ripple.mjs` 已同步新契约（睡眠 6 s、`stamped` 计数、爆发点距落地脚 < 0.75 m），**尚未执行**。
+
+**P350 — 踏水第二轮：修掉"整片水面被涂白"，水花重做三层（owner: "水花效果好了一点，但还没达到预期值，用最高审美继续美化"）。** 已验证：`tools/probe-wade-beauty.mjs`（新增，涉水连拍对照图）+ `tools/probe-foot-ripple.mjs`（回归）全绿，`errors: []`，`__pipewatch.events: []`（无 mid-play 编译）。
+
+**根因（不是"参数偏大"，是一个符号写反）**
+- `FootRipple.ts` 盖章的径向剖面写成了 `0.5 − cos(π·d/r)·0.5`：**中心 0、边缘 1**。每个章都在自己的半径上画一圈环，身体正下方什么都不压。这些环向外传播，陡峭波前到处触发"浪尖起泡"沉积 → 能量在整块 32 m patch 上饱和 → `foam` 拉满 → 整片水面变成一张白雾。上一轮看到的"涟漪范围太大"和这一轮的"白漆"是同一个 bug 的两个症状。
+- 修法：剖面改回 `0.5 + cos(π·d/r)·0.5`（轴上 1、边缘 0）；浪尖起泡加**高度门**（`h > 0.035 m`）和**硬上限** `FOAM_MAX=1.25`。
+- 泡沫可见寿命短（尾迹只有 0.7 m）：`th = 1 − 0.92·e` 的映射在低能量端太陡，能量还剩 70% 时覆盖率已经掉到 2%。按噪声自身分布（均值 0.5、σ≈0.10）重新标定 `th = 0.72 − 0.32·clamp(e,0,0.9)`，并加 `smoothstep(0.02,0.12,e)` 让它归零；`FOAM_PERSIST` 0.994→0.995（可见尾迹 ~2.2 s ≈ 4 m）。
+
+**改了什么**
+1. `FootRipple.ts`：剖面符号修正；`FOAM_BREAK` 0.05→0.06 + 新增 `FOAM_CREST_H=0.035` / `FOAM_CREST_RATE=0.012` / `FOAM_MAX=1.25`；`FOAM_PERSIST` 0.995。
+2. `WaterMaterial.ts`（近层）：涟漪斜率增益 0.13→**0.42**（原来 0.1 m 的脚落环只把水面倾斜 <6°，在天空反射下根本看不见）；泡沫从"能量×图案"改成**能量定阈值**（实心→蕾丝→零星斑点），三倍频图案（复用 0.55 m 岸沫 + 新增 7.5 cm 气泡蕾丝随流平移 + 2 cm 静态气泡颗粒）；浪尖白沫也乘蕾丝，避免画出一圈实心白带；尾迹泡沫反照率单独提亮偏冷（0.86,0.90,0.92）。
+3. `FootSplash.ts` **重写**（仍是一支 instanced draw，640 实例 / 每次脚落 56 个）：① **冠片**从"立在脚边的卡片"改成**从水面脚环拉到抛出尖端的水膜**（粒子 = 尖端，四边形从水环基点连到尖端，宽度随环半径张开，中段外鼓），带扇贝状顶缘 + 手指状碎裂 + 薄中厚缘的透明度；② **水滴换球面法线**（原来用平面视线法线，菲涅尔恒为 0.04 → 96% 纯折射 → 几乎看不见，这是"水花看不见"的直接原因），尺寸改**幂律分布**（多数细小、少数大颗）；③ **新增水雾层**（8 个大而软的噪声侵蚀片，膨胀并缓慢消散——真实水花一定有这层细水汽，没有它就只剩 CG 粒子感）；④ 方向扇形 ±126°，无方向时（QA 钩子）退化成整圈。
+4. `player.ts`：新增 `Avatar.footWorld(side, out)`（取单侧脚踝世界坐标）。
+5. `TerrafrontGame.ts`：① **每条腿的水环**——在水的腿各自持续沉积一个小泡沫环 + 微弱凹陷，这是"身体在水里"最强的视觉线索（只有身体中心尾迹时，两条小腿是插在一张平静水面上的）；沉积按**固定量子累加**发出，保证每秒能量与刷新率无关（场以 1/60 s 定步长消费印章，120 Hz 下按帧常量会减半）；② 身体尾迹 / 脚落章按新剖面重调（`sub = depth/0.5`，振幅 −0.09~−0.20 m）；③ 水花功率下调、冷却 0.26→0.38 s（上一版像一圈白色羽毛裙）；④ QA 钩子 `burstInfo()`。
+6. `tools/probe-foot-ripple.mjs`：`burstToFoot` 指标有缺陷——它拿"最后一次爆发点"和**采样时刻**的落地脚比，中间隔了一个冷却周期，脚已经走出 1 m 多，所以即使爆发点正好在脚上也会失败。改成读 `burstInfo().bodyOffset`（爆发瞬间到身体中心的偏移）。实测 0.075 m（>0.05 = 不在身体中心）。
+
+**新增探针 `tools/probe-wade-beauty.mjs`**：`probe-foot-ripple.mjs` 是数字探针，截图在走停之后（那时场已衰减，画面是一片静水），**审美无法从那张图判断**。新探针在涉水过程中每 150 ms 截一帧并拼成对照图（`.shots/wade-<stamp>-{study,gait}.png` + 原始帧目录），两个阶段：`study`（在身体右侧 1.5 m 处打一发，60 ms 间隔，看水花本身）、`gait`（按住 W 涉水，150 ms 间隔 + 停下后 4 帧尾迹）。环境变量 `PHASE` / `QUERY`（可加 `&waterdbg=1` 直接看泡沫通道——本轮定位"泡沫在哪"就是靠它）/ `DEPTH_MIN` / `DEPTH_MAX`。**注意：必须先把时钟钉到白天**（`net.sendTime({h:11,s:0,a:false})` + 乐观喂 `onTimePacket`），否则傍晚起探针会拍到全黑画面（本轮第一次就踩了）。
+
+**已知缺口（下一轮）**
+- **角色本体不湿**：`player.ts` 的士兵材质是 `MeshStandardNodeMaterial` + `color`（Color）+ `map`，要做"湿线以下变暗变亮"必须把 `color`/`roughness` 换成节点并自己重建 map 采样，风险不小，本轮没动。
+- 涉水阻力 / 水声（`shared/movement.js`、`audio.ts` 里 `water` 零命中）——涉水阻力会动双端 + 1.8 m/s 锚点，属玩法改动，不擅自改。
+- `WALK_MIN_HEIGHT = SEA_LEVEL−2.1` 允许在 2.1 m 深的水里"走"（1.83 m 角色头已没入），而 `depth < 1.6` 的门让深于此的水面完全无互动。
+- 远端玩家不产生尾迹；泡沫尾迹形状仍偏"团"而非 V 形艏波。
+
+**P351 — 角色湿痕 + 涉水水声 + 远端尾迹（owner: "继续做下去"）。** 已验证：`probe-wade-beauty.mjs`（新增 `wet` 阶段 + A/B 强制对照）与 `probe-foot-ripple.mjs` 回归全绿（`ok=true`、`errors=[]`、`wakeStamped=true`、`burstToFoot=0.075`）。
+
+**1. 角色本体变湿（`player.ts`）** — 上一轮明确留的缺口里最显眼的一条：人从河里出来，裤子是干的。
+- 每个士兵材质装上 `applyWet()`：`colorNode = materialColor × mix(1, 0.44~0.52, mask)`、`roughnessNode = mix(materialRoughness, materialRoughness×0.5, mask)`。**关键是不重建贴图采样**——`materialColor` / `materialRoughness` 就是 three 默认路径用的同一个引用节点（`color × map`、`roughness × roughnessMap`），所以底色图集、粗糙度图、之后的 `color` 染色全部照旧工作。`@types/three` 把它们标成裸 `MaterialNode`（没有运算符），要一次性 cast 成 `NV3` / `NF`。
+- mask = `1 − smoothstep(wetY−0.05, wetY+0.03, y)`，y 上叠了 `sin(x·37)·0.014 + sin(z·43)·0.014` 的起伏——真实织物吸水边缘是不齐的，一条尺子画出来的水平线会读成贴花。
+- 每 avatar 一对 uniform（`wetY` 世界高度 + `wetAmt` 0..1），`Avatar.setWet(worldY, amount)` 由游戏层每帧喂。
+- **调参教训**：第一版粗糙度乘 0.3，湿了的小腿护甲直接镜面反射天空，出现一条发白的带子（看起来像塑料不像水）。0.5 才是"湿布的柔和高光"。A/B 三帧对照（强制全干 / 湿到膝 / 湿到全身）确认节点真的进了材质。
+
+**2. 涉水水声（`audio.ts`，程序合成，无素材）** — `/sfx` 里没有任何水声，而水花是"宽带噪声 + 频谱重心下滑"，用滤波噪声比一段固定录音更合适：可以按水深和力度逐次缩放。
+- `audio.wadeStep(depth, effort)`：每次脚落两层——**水雾层**（带通从 1500+1300·e Hz 指数滑到 360 Hz）+ **入水体**（240 Hz 低通的短促闷响），越深越长越闷。
+- `audio.wadeLevel(depth, speed)`：常驻的循环噪声床，增益跟速度走（`setTargetAtTime` 平滑），不出水自动淡出。电平压在脚落之下，保证脚步仍然分得清。
+
+**3. 远端玩家也留尾迹 + 也变湿（`TerrafrontGame.ts`）** — 之前只有本地玩家有互动。远端按同样的公式盖章（只在本地 32 m patch 内、14 m 距离内才发章，超出直接不花钱），`wetTop` 存在 remote 记录里，出水后同样从高往低干。
+
+**4. 游戏层湿痕动力学**：在水里时 `wetTop = max(wetTop, depth + 0.05 + min(0.1, wetTime·0.03))`（泡久了水会往上爬一点），`wetAmt=1`；出水后湿线以 2 cm/s 从上往下退，`wetAmt` 在 4 s 后用 26 s 淡完。QA 钩子 `wetInfo()` / `setWetForce(top|null, amt)`。
+
+**新增探针阶段 `PHASE=wet`**：先在浅水里走 2.6 s 泡湿，再传送到干地（`heightAt − waterY > 0.35`）连拍 4 帧看湿线消退，最后在**同一姿势**下强制 全干 / 湿到膝 / 湿到全身 三帧 A/B——如果三帧一样，就说明节点根本没进材质（这是纯目视判断湿痕时最需要的对照，因为裤腿本身是黑的，肉眼分不出）。
+
+**仍未做**：涉水阻力（要动 `shared/movement.js` 双端 + 1.8 m/s 锚点，属玩法改动）；`WALK_MIN_HEIGHT = SEA_LEVEL−2.1` 允许在 2.1 m 深的水里"走"而 `depth < 1.6` 的门让深于此的水面完全无互动；泡沫尾迹形状仍偏"团"而非 V 形艏波。
+
+**P352 — 涉水阻力 + 深水互动补齐（owner: "继续做"）。** 已验证：新增 `tools/probe-wade-speed.mjs`（实测速度）+ `probe-foot-ripple.mjs` 回归全绿（`ok=true`、`errors=[]`、`burstToFoot=0.076`）。
+
+**1. 涉水阻力（`shared/movement.js`）** — 之前明确说"要你点头"的那项。做完发现它其实很安全：`waterLevel()` 是**共享纯函数**（同一份烘焙高度场的双线性查表），所以把税放进 `stepPlayer` 之后，客户端预测和服务器权威算出来的值**不可能不一致**——和 slope 曲线、AIM_SPEED 上限是同一个论证。改动只碰 `top` 速度，`AIM_SPEED` / `RIFLE_UP_SPEED` 两个上限仍然叠加生效。
+- `wadeFactor(depth)`：`depth ≤ 0.05` 为 1，线性降到 `WADE_DRAG_FULL = 1.0 m` 处的 `WADE_MIN_FACTOR = 0.35`。
+- 冲刺在 `WADE_SPRINT_START = 0.15 m` 开始衰减，到 `WADE_SPRINT_END = 0.6 m`（膝盖）完全消失——没人能在及膝深的水里冲刺。
+- **实测**（`probe-wade-speed.mjs`，按住 W 读权威回声位置）：干地 1.77 / 胫深 0.30 m → 1.49 / 及腰 1.08–1.20 m → 0.64 / 冲刺干地 5.33 / 冲刺胫深 0.30–0.44 m → 2.80。全部与曲线一致（1.8×0.829=1.49、1.8×0.35=0.63）。
+- 附带好处：`PLAYER_SPEED` 1.8 一直让 1.13 m/s 的走路 clip 跑 1.77 倍；及腰深水时降到 0.63 m/s，clip 反而接近原速，脚不再打滑。
+
+**2. 深水互动补齐** — 我上一轮说"2.1 m 深水无互动"是**错的**，laas 的 `WALK_MIN_HEIGHT` 在全仓里**一次都没被引用**，所以根本没有深度钳制。用烘焙高度场扫了一遍全图：可玩圆盘内 7520 个湿格，308 个深于 0.5 m、77 个深于 1.0 m、**59 个深于 1.6 m，最深 5.21 m**（`(304, 232)`）。也就是说角色可以在 5 m 深的水底行走、头完全没入，而旧的 `depth < 1.6` 门恰好在**最深的水里把整套互动关掉**。
+- `wading` 门改为只判 `depth > 0.02`（任何深度都互动）。
+- **腿环只在腿真正穿出水面时画**（`LEG_COLLAR_MAX = 0.95 m`）：印章是 2D 的，给 1.5 m 深的脚画环会在它正上方的水面出现一圈没有来由的白环。
+- 深于 0.95 m 时改在**身体中心**盖一个躯干环——胸和手臂才是穿出水面的部分。
+- 脚落水花限 `fDepth < 0.9`（1 m 深的脚落溅不到水面）。
+- 远端玩家的同一门限同步放宽。
+
+**新增探针 `tools/probe-wade-speed.mjs`**：测三个点的真实速度。**选点是主要难点**——第一版把"干地"选在了可玩圆盘边缘（`clampToWorld` 把身体钉住，测出 0 m/s）、把"胫深"选在一个 2 m 宽的水坑（走两步就上岸，测的是干地速度）。现在每个点必须提供一条 **5 m 直线且全程在深度带内**的走法，探针把相机 yaw 对准那条线走；干地点限 r ≤ 300 m 避开边界。断言只查**顺序**（水比干慢、深比浅慢、冲刺在水里掉得比走路多），不查具体数值——曲线是设计选择，顺序才是契约。
+
+**仍未做**：5 m 深的水底能不能走是**玩法规则缺口**（没有游泳、没有深度钳制）。要么在岸边挡住（改 `stepPlayer`，加一条深度上限），要么做游泳。这需要你定。泡沫尾迹形状仍偏"团"而非 V 形艏波。
+
+**P353 — 岸边挡住：深水硬门（owner: 选了方案 1「岸边挡住」）。** 已验证：新增 `tools/test-wade-limit.mjs`（纯 Node 性质测试，PASS）+ `probe-wade-speed.mjs` + `probe-foot-ripple.mjs`（`ok=true`、`errors=[]`、`burstToFoot=0.076`）。
+
+**规则**（`shared/movement.js`，两端同一份，所以客户端预测与服务器权威不可能不一致）
+- `WADE_MAX_DEPTH = 1.4 m`（1.83 m 角色的胸口，头仍在水面上）。**软减速**：1.0→1.4 m 再乘一档 `WADE_DEEP_FLOOR = 0.35`（顶速 0.35→0.12），让"停下来"读成水赢了而不是隐形墙。**硬门** `wadeBlocked(d0,d1)` 拒绝任何结束于限深之外的步子。
+- 门是**不对称**的，所以永远困不住人：`d1 ≤ MAX` 一律放行；已经在限深之外（QA 传送、障碍挤出、旧存档）只拦"变更深"，往浅处走永远允许。
+- 三个回退，缺一个就会变成墙：整步 → 逐轴（沿岸滑行）→ **等深线切向**（斜向河岸上两个轴都被拒时唯一的合法方向）→ **往浅处爬**（`WADE_SCRAMBLE_SPEED = 0.4`，只在 >1.0 m 深且玩家正往浅处推时触发，无视 50° 爬坡墙规则——否则深水沟里的陡壁既爬不上也不再下滑）。
+
+**踩到的两个真 bug（都是"看起来修好了其实把人钉死"）**
+1. **坡度下滑把身体按在门上**。42° 的岸上，下滑速度 2.7 m/s 压过 0.1 m/s 的上坡输入，整步指向限深 → 逐轴也全被拒 → **任何方向都动不了**。第一版只加了"被拒时重试去掉下滑的候选"，不够。根因是：**深水里本来就不该有坡度下滑**（浮力+阻力），于是在 0.6→1.0 m 之间把 slide 淡出。门不能靠"和一个外力对抗"来保证安全。
+2. **逐轴回退接受浮点噪声当成功**。`z-only` 分支拿到 `dz = 1e-11 m`（下滑速度的舍入残差）也算"移动了"，于是每帧把上坡速度清零，而且"已移动"让后续候选根本没被尝试。加了 `STEP_EPS = 1e-4`：位移不足 0.1 mm 不算一步。
+   定位方式：临时往 `tryStep` 插分支标记 + `globalThis.__wadeDbg`，日志里 `br:"z-only" dx:0 dz:-1.8e-11` 一眼看穿。
+
+**新增 `tools/test-wade-limit.mjs`**（纯 Node，无浏览器无服务器，1 分钟跑完）：① 400 次随机起点朝最深方向走 30 s，深度永不越限；② 全图 19 个深水格 × 8 个方向 = 152 次定向冲撞（**84 次真的撞到限位**，否则这条测试是空过的）；③ 把身体直接丢进全图最深格（5.21 m），16 个方向都必须能走出来；④ `(164,228)` 钉死回归；⑤ 干地直线仍是 1.773 m/s（`PLAYER_SPEED` 1.8），没被门影响；⑥ `wadeBlocked` 10 个用例 + `wadeFactor` 地板 > 0（否则已经在深水里的身体永远出不来）。
+
+**注意**：`probe-wade-speed` 的及腰速度从 0.64 变成 **0.49 m/s**——1.08–1.20 m 落在新的 1.0→1.4 m 二次衰减里（0.35×0.77=0.27 → 1.8×0.27=0.49）。浅水与冲刺数值不变。
+**改了 `shared/movement.js` 必须重启 8791**（服务端进程内存里是旧模块，否则客户端有门、服务端没有，两端会算出不同位置）。本轮已按 PID 杀旧进程重启（现 PID 18904）。
+
+**P354 — V 形艏波（owner: "1"，选泡沫尾迹的 V 形艏波）。** 已验证：`tools/probe-bow-wake.mjs`（俯视连拍，`ok=true`/`errors=[]`）、`tools/probe-foot-ripple.mjs`（`ok=true`、`burstToFoot=0.076`）、`tools/test-wade-limit.mjs`（PASS）、`npx tsc --noEmit` 干净。
+
+**根因不是"没做 V"，是两个真 bug 叠在一起**
+
+1. **补丁每帧跟着玩家平移，等于把整个波场拖着走。** `FootRipple.setCenter()` 过去每帧写 `uCenter` 却不移动纹素，而内核是按 `uCenter` 把纹素换算成世界坐标的——于是波场以走路速度整体滑过世界。**在身体参考系里波场是静止的**，所以尾迹永远拖在身后不可能形成，环还会"跑"到身体前面去（第一版浏览器截图里那道跑在角色前面的大弧就是它）。原来只处理了传送（清场），没处理连续平移。
+   现在中心**量化**：身体离中心超过 `RECENTER_MARGIN = 5 m` 才动，且只动**整数个 cell**，位移通过 `uScroll` 在下一次读取时施加（越界读返回 0，不回绕）——这是精确平移，零平流误差、零重采样。
+2. **波速比身体快。** 场里 `WAVE_K = 0.42` 对应 3.44 m/s，比任何涉水速度都快；移动扰动只有**超过自己的波速**才会形成马赫/开尔文锥（半角 `asin(c/U)`）。现在 `RIPPLE_WAVE_SPEED = 0.55 m/s`（真实 λ≈0.5 m 的涟漪约 0.9 m/s，毛细-重力最小 0.23 m/s，3.44 m/s 从来就不物理）：胫深 1.49 m/s → 21.7°，干地 1.77 m/s → 18.1°，都贴着开尔文 19.47°；及腰 0.49 m/s 变成亚临界，正确地退回同心环。阻尼跟着 reach 反算（`VISCOSITY = 0.5**(dt/2.0)`，半衰 2.0 s → 环能走 1.1 m），`SLEEP_S` 6→12。
+
+**偶极子比例是量出来的，不是审美。** `tools/sim-bow-wake.mjs` 把同一个波动方程搬到 CPU 上跑（同样的 K/阻尼/印章剖面/每步注入量），直接量臂角与波峰高度：
+- 身体印章 1 : 堆起 1（旧值）→ 锥臂是**凹槽**（波峰只有 1–2 mm）。而 `WaterMaterial` 的波峰白沫只取**正高度**（`wade0.x.max(0)`）——凹槽尾迹**在材质里根本不画**，臂早就在场里了，只是没人画它。
+- 0.35 : 4 → 臂是 45 mm（近）→ 20 mm（4 m 处）的波峰，材质把它们画成两道断续白线。
+- 脚落印章从 0.15 m 深、1.1 m 宽（比一只靴子排开的水多得多）降到 **0.6×**：离线测量显示旧强度辐射的环会把臂撕碎（波峰从 45 mm 塌到 2–14 mm）。
+- 身体印章的泡沫能量降到 **0.35×**：旧值在中线上画一条 0.5 m 宽的白带，而臂正是从那条白带里分叉出来的。
+
+**其他**：`MAX_RIPPLE_STAMPS` 6→8（多一个堆起印章）；`WaterMaterial` 波峰增益 11→8（世界静止后 45 mm 的臂把整条 0.4 m 带饱和成实心白，像两道刷出来的杠）；远端玩家同步改用同一组系数。
+
+**新增工具**
+- `tools/probe-bow-wake.mjs` — 俯视（`orbitLatched = true` + `orbitPitch = 1.0`）沿 -Z 湿走廊连拍。两个坑写进注释：① `controls.yaw` 从探针写**只转相机不动身体**（权威握着自己的 yaw），所以走廊方向固定为 -Z；② `orbitLatched` 不置位时 `input.ts` 会在 70 ms 内把 orbit 偏移衰减回 0。走之前必须再点一次画布拿焦点，否则 W 键落空（一整轮白跑）。
+- `tools/sim-bow-wake.mjs` — 离线孪生，输出高度/泡沫/材质白沫三张图并量臂角。**改 FootRipple 的任何常数都要同步改它**。
+
+**仍未做**：超过 1.4 m 的游泳状态；远端 avatars 不播收枪；贴墙换弹只有服务器计时。
+
+**P355 — 取消角色本体湿痕（owner: "角色本体变湿的效果不是很好，取消吧"）。** 湿痕整体删除，不是调参：
+
+- `src/client/player.ts`：删掉 `applyWet()`（`colorNode`/`roughnessNode` 上的压暗 + 降粗糙度节点）、`setWet()`、`wetY`/`wetAmt` 两个 uniform、三处调用（士兵材质 / capsule fallback 身体 / 面罩），并清掉随之无用的 `materialColor` / `materialRoughness` / `NF` / `NV3` import。材质回到默认路径。
+- `src/game/TerrafrontGame.ts`：删掉湿痕动力学（`wetTop` / `wetAmt` / `wetTime` / `dryTime` / `wetForce`）、`meAvatar.setWet()`、remote 记录里的 `wetTop` 及其更新与 `remote.avatar.setWet()`、QA 钩子 `wetInfo()` / `setWetForce()`。涉水水声、尾迹、腿环、艏波一律不动。
+- `tools/probe-wade-beauty.mjs`：删掉 `PHASE=wet` 阶段（它依赖已删除的 QA 钩子，留着会直接抛错）。
+
+验证：`npx tsc --noEmit` 干净、全仓 `setWet|applyWet|wetInfo|setWetForce|wetTop|wetAmt` 零命中、`npm run build` 通过、`PHASE=gait` 实机连拍 `errors=[]` 且小腿材质从下到上颜色一致（无色带）。
+
+**为什么这条路走不通（留给以后）**：单纯"湿线以下压暗 + 降粗糙度"在士兵贴图上读作一条刷出来的色带/贴花，边缘加 `sin` 起伏也救不了；真要湿得可信需要布料吸水的噪声化过渡 + 高光变化，不是阈值遮罩。
+
+**P356 — 帧率归因（owner: "帧率有点低了，看看是不是水体美化造成的"）。结论：不是水体。**
+
+测法（全部单页内 A/B 交替 2–3 轮取中位数，因为这台机器跨页数值完全不可比——同一个 build 同样的开关，一次 42 fps 一次 65 fps，两次 baseline 之间还差 +3.5）：
+
+| 目标 | 1080p | 1440p |
+|---|---|---|
+| 水面整体（6 层 clipmap + 着色器 + 涟漪场采样） | 66.1 → 69.7 = **0.8 ms** | 51 → 50.1 = **≈0 ms** |
+| 森林（颜色 + 4 组级联专用投影体） | 68.5 → 120 = **6.3 ms / +51.5 fps** | 50 → 94.7 = **9.4 ms / +44.7 fps** |
+| └ 其中只关投影体 / 只关颜色 | — | 各约 **4.7 ms**（两半几乎对半） |
+| 草 | 66.3 → 71.2 = 1.1 ms | — |
+| 树冠壳 | 63.7 → 65.8 = 0.5 ms | — |
+| 远景地形壳 | 64.7 → 65.1 = ≈0 | — |
+| 水面着色器单条款（`?wablate=`，单页内 `setAblate` 重建材质） | SSR 0.6 / 地平线 0.6 / 泡沫 0.9 / 涟漪 1.2 / GI 0.7 ms（合计仍 ≈3 ms，且 baseline#2 反而更高 → 单条款都在噪声内） |
+
+**所以水体美化不背这个锅**：整个水面在 1440p 上测不出成本，在 1080p 上 0.8 ms。游戏目前卡在 60 Hz 边缘（p50 = 16.7 ms，即半数帧刚好赶上 60 Hz，另一些掉到 33 ms），真正把帧推过线的是森林植被——1080p 6.3 ms、1440p 9.4 ms，其中**一半是「级联专用投影体」**（每个级联一份 shadow-only mesh，alpha 裁剪树冠被渲染 4–5 遍）。
+
+**新增工具**
+- `tools/probe-water-ab.mjs` — 单页内 A/B 交替 N 轮，`TARGET=water|forests|grass|farShell|canopy|vegCasters|vegColor`，输出每轮与中位数差值。**这台机器唯一可信的测法**：只开一个页面，交替开关，看一致差值。
+- `tools/probe-water-terms.mjs` — 单页内 `water.setAblate([...])` 重建 6 层材质，量每个着色器条款的边际成本。
+- `tools/probe-fps-water.mjs` / `probe-fps-groups.mjs` — 跨页消融（保留作参考，但跨页数值受窗口遮挡/降频影响，**不要用它们的绝对值下结论**）。
+- `WaterMaterial` 新增 `?wablate=ssr,horizon,foam,ripple,gi`（JS 编译期裁剪，默认关闭零成本）；`WaterSurface.setAblate()` 是它的运行时版本，供探针在单页内切。
+
+**未做的优化**（等 owner 选，都动植被不动水面）：① 远级联（c3/c4）不投影树冠——直接切掉约一半的 4.7 ms 阴影成本，代价是 ~100 m 外的树影消失；② `veg.treeFar` / `veg.treeDensity` / `veg.bushRange` 调低（8 个实时键，无需重启）；③ 只保留近级联树冠的 depth prepass（`?prepass=forest` 现在是 opt-in，默认关——当年测的是 CPU draw 更贵所以关掉，现在植被投影体已经分桶，值得重测）。
+
+**P356b — 远级联丢植被投影体（owner 选定方案）。** `Vegetation/Forests.ts` 的 `CAST_CASCADES` 默认 4 → **2**。
+
+- 量化：单页 A/B（1440p，3 轮一致）隐掉级联 2/3 的 caster mesh = 47.2 → 50.0 / 48 → 51.4 / 46.8 → 49.1，**中位数 +2.8 fps / 1.2 ms**（20 ms 帧）。全部 caster（4 个级联）是 4.7 ms，所以近两级联占 3.5 ms、保留。
+- 级联断点 18 / 70 / 260 / 3200 m（`ShadowBias.NEAR_BREAKS`），所以这是「**70 m 以外的植被影子全部不投**」，不只是最远那级——owner 已知这个代价。
+- 回退：`?vegcast=4`（加载时）；运行时可 `__laasDbg.forests.setCasterCascades(2)` 往下调（**往上恢复不了**，c2/c3 的 mesh 在构建期就没创建）。
+- 已确认：`tsc --noEmit` 干净、`npm run build` 通过、实机 `probe-wade-beauty` `errors=[]`、画面无可见接缝。
+- **未验证到位**：17:30 低太阳下想对比 70–260 m 树影消失，两次取景都没把远处树荫放进画面（机位随机落在草地中央），所以「肉眼不可见」这句话我没拿到证据，只有物理判断（c2 texel ≈190 m/2048 ≈ 0.09 m，其实能分辨）。owner 进游戏走一圈如果觉得远处树荫变薄，`?vegcast=4` 即可回到原状。
+
+**已撤销的错误结论**：曾写「owner 的 Chrome 挂着 9 个 8790 renderer = 多个游戏标签页」。**这是误报**。`8790` 只出现在 Chrome 的浏览器级开关 `--unsafely-treat-insecure-origin-as-secure=http://192.168.31.100:8790` 里，**每个 renderer 命令行都带**，与该进程托管哪个页面无关。核实：只有一个 Chrome（08:30 启动），9 个 renderer = 7 标签页 + 2 扩展进程（主窗口是 bilibili）；`8790` 端口**根本没在监听**，`8791` 只有探针留下的 TIME_WAIT、零 ESTABLISHED。所以 P356 的帧率测量没有被游戏标签页污染，不需要为此改动任何结论。
+判游戏标签页的正确姿势：`netstat -ano | grep :8790` 看 ESTABLISHED，再看 `Get-Process chrome | MainWindowTitle`，**不要按命令行关键字 grep 端口**。

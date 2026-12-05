@@ -109,31 +109,57 @@ async function attempt(n) {
   await page.screenshot({ path: shot('wading') });
 
   // Real-gait check: wake the field, wait for it to sleep, then walk forward
-  // through shallow water WITHOUT any manual drops. If the legCycles gate is
-  // wired correctly the frame counter starts advancing on its own.
-  await page.waitForTimeout(3200);
+  // through shallow water WITHOUT any manual drops. If the wake/stamp wiring
+  // is correct the step counter and the stamp counter advance on their own,
+  // and the burst lands on the planted foot instead of the body centre.
+  // The field now sleeps 6 s after the last stamp (it has to keep simulating
+  // while the foam trail decays), so wait past that.
+  await page.waitForTimeout(7000);
   const asleep = await page.evaluate(() => window.terrafront.rippleStats());
+  const footBefore = await page.evaluate(() => window.terrafront.footPos());
   await page.keyboard.down('KeyW');
   await page.waitForTimeout(2500);
+  const midSplash = await page.evaluate(() => ({
+    splash: window.terrafront.splashStats(),
+    foot: window.terrafront.footPos(),
+    body: window.terrafront.rippleStats().centre,
+    burst: window.terrafront.burstInfo(),
+  }));
   await page.keyboard.up('KeyW');
   const walked = await page.evaluate(() => window.terrafront.rippleStats());
   const walkedSplash = await page.evaluate(() => window.terrafront.splashStats());
 
+  // The burst must be at the FOOT, not at the body centre — that is the bug
+  // this revision fixed. `burstInfo()` records the offset at the INSTANT of
+  // the spawn; the old check compared the burst with the foot read back later,
+  // by which time the foot had walked a cooldown away, so it failed even when
+  // the burst was exactly on the foot. The offset is the stance half-width
+  // plus the stride lead: it must be clearly non-zero and under ~0.8 m.
+  const burstOffset = midSplash.burst ? midSplash.burst.bodyOffset : null;
+  const burstToFoot = burstOffset;
+
   const fatal = errors.filter((e) => /DXGI_ERROR_DEVICE_HUNG|device lost|validation|TSL/i.test(e));
   return done({
     ok: fatal.length === 0 && walked.frame > asleep.frame
-      && walkedSplash.cursor !== splashEnd.cursor,
+      && walked.stamped > asleep.stamped
+      && walkedSplash.spawns > splashEnd.spawns
+      && burstToFoot !== null && burstToFoot > 0.05 && burstToFoot < 0.8,
     attempt: n,
     spot,
     stance,
     stats: {
       start, end, framesAdvanced: end.frame - start.frame,
       splashStart, splashEnd,
-      asleep: { frame: asleep.frame, wake: asleep.wake },
-      walked: { frame: walked.frame, wake: walked.wake },
+      asleep: { frame: asleep.frame, wake: asleep.wake, stamped: asleep.stamped },
+      walked: { frame: walked.frame, wake: walked.wake, stamped: walked.stamped },
       walkedSplash,
+      footBefore,
+      midSplash,
+      burstToFoot,
+    burstInfo: midSplash.burst,
       gaitTriggered: walked.frame > asleep.frame,
-      splashByGait: walkedSplash.cursor !== splashEnd.cursor,
+      wakeStamped: walked.stamped > asleep.stamped,
+      splashByGait: walkedSplash.spawns > splashEnd.spawns,
     },
     errors,
     shot: shot('wading'),

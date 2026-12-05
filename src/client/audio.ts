@@ -353,6 +353,32 @@ function play(buffer: AudioBuffer, when: number, gain: number, chain: AudioNode[
   }
 }
 
+// ------------------------------------------------------------- wading water
+/**
+ * There is no recorded splash asset in /sfx, and a synthetic one is actually
+ * the better fit here: a splash is broadband noise with a falling spectral
+ * centroid, which is exactly what a filtered noise burst gives us — and it can
+ * be scaled per footfall by depth and effort instead of playing one fixed take.
+ */
+let noiseBuf: AudioBuffer | null = null;
+function noiseBuffer(): AudioBuffer | null {
+  const c = ctx;
+  if (!c) return null;
+  if (!noiseBuf) {
+    const n = Math.floor(c.sampleRate * 2);
+    noiseBuf = c.createBuffer(1, n, c.sampleRate);
+    const d = noiseBuf.getChannelData(0);
+    for (let i = 0; i < n; i++) d[i] = Math.random() * 2 - 1;
+  }
+  return noiseBuf;
+}
+
+/** Persistent slosh bed: one looping noise source whose gain follows the
+ *  wading speed. Created on first use and then left running at gain 0. */
+let wadeSrc: AudioBufferSourceNode | null = null;
+let wadeGain: GainNode | null = null;
+let wadeBand: BiquadFilterNode | null = null;
+
 // ----------------------------------------------------------------- public API
 export const audio = {
   /** Warm the context early (called once at boot). */
@@ -413,6 +439,88 @@ export const audio = {
   /** Speed-of-sound delay ceiling, seconds. 0 = every shot is instant. */
   setMaxDelay(seconds: number): void {
     MAX_DELAY_S = Math.max(0, Math.min(3, seconds));
+  },
+
+  /**
+   * One footfall in water. `depth` is how much of the leg is under the surface
+   * (m) and `effort` is 0..1 from the travel speed.
+   *
+   * Two layers, because a real step into water is not one sound: a bright
+   * spray whose band falls as the sheet collapses, and a dull low plunge from
+   * the displaced volume. The deeper the leg, the longer and duller both are.
+   */
+  wadeStep(depth: number, effort: number): void {
+    const c = ensureCtx();
+    if (!c || c.state !== 'running' || !master) return;
+    const buf = noiseBuffer();
+    if (!buf) return;
+    const t = c.currentTime;
+    const d = Math.max(0, Math.min(1, depth / 0.6));
+    const e = Math.max(0, Math.min(1, effort));
+    const dur = 0.2 + 0.24 * d;
+
+    // --- spray: bandpass sweeping down
+    const s1 = c.createBufferSource();
+    s1.buffer = buf;
+    s1.playbackRate.value = 0.85 + Math.random() * 0.4;
+    const bp = c.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.Q.value = 0.9;
+    bp.frequency.setValueAtTime(1500 + 1300 * e, t);
+    bp.frequency.exponentialRampToValueAtTime(360, t + dur);
+    const g1 = c.createGain();
+    const peak = (0.05 + 0.15 * e) * (0.4 + 0.6 * d);
+    g1.gain.setValueAtTime(0.0001, t);
+    g1.gain.exponentialRampToValueAtTime(peak, t + 0.014);
+    g1.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    s1.connect(bp); bp.connect(g1); g1.connect(master);
+    s1.start(t, Math.random() * 1.3, dur + 0.05);
+    trackVoice(s1, g1, t);
+
+    // --- plunge: the body of displaced water
+    const s2 = c.createBufferSource();
+    s2.buffer = buf;
+    s2.playbackRate.value = 0.6 + Math.random() * 0.2;
+    const lp = c.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 240 + 120 * e;
+    const g2 = c.createGain();
+    g2.gain.setValueAtTime(0.0001, t);
+    g2.gain.exponentialRampToValueAtTime(peak * 1.5, t + 0.02);
+    g2.gain.exponentialRampToValueAtTime(0.0001, t + 0.14 + 0.1 * d);
+    s2.connect(lp); lp.connect(g2); g2.connect(master);
+    s2.start(t, Math.random() * 1.3, 0.3);
+    trackVoice(s2, g2, t);
+  },
+
+  /**
+   * Per-frame wading bed: a continuous slosh whose level follows how fast the
+   * legs are moving through the water. Call every frame; `depth` 0 (or not
+   * wading) fades it out. Kept well under the footfalls so the steps still
+   * articulate.
+   */
+  wadeLevel(depth: number, speed: number): void {
+    const c = ctx;
+    if (!c || c.state !== 'running' || !master) return;
+    if (!wadeSrc) {
+      const buf = noiseBuffer();
+      if (!buf) return;
+      wadeSrc = c.createBufferSource();
+      wadeSrc.buffer = buf;
+      wadeSrc.loop = true;
+      wadeBand = c.createBiquadFilter();
+      wadeBand.type = 'bandpass';
+      wadeBand.Q.value = 0.7;
+      wadeBand.frequency.value = 520;
+      wadeGain = c.createGain();
+      wadeGain.gain.value = 0;
+      wadeSrc.connect(wadeBand); wadeBand.connect(wadeGain); wadeGain.connect(master);
+      wadeSrc.start();
+    }
+    const sp = Math.max(0, Math.min(1, speed / 2.2));
+    const level = depth > 0.02 ? Math.min(1, depth / 0.6) * (0.25 + 0.75 * sp) : 0;
+    wadeGain!.gain.setTargetAtTime(level * 0.07, c.currentTime, 0.09);
+    wadeBand!.frequency.setTargetAtTime(430 + 620 * sp, c.currentTime, 0.12);
   },
 
   /** Per-frame: point the Web Audio listener with the render camera. */
