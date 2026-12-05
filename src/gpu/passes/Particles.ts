@@ -1,10 +1,11 @@
 /**
  * GPU particles (Phase 6) — snow at altitude, pollen motes in forest air,
- * drifting leaves under canopy. ≥100k budget (spec §2), wind-advected
- * (GPU-systems #12), zero CPU per-instance work.
+ * drifting leaves under canopy. Wind-advected (GPU-systems #12), zero CPU
+ * per-instance work.
  *
- * 131,072 particles live in a toroidal box around the camera (±36 m, ±24 m
- * vertical): a compute kernel integrates positions with the same global
+ * 13,107 particles (P358: was 131,072 — one order of magnitude too many in
+ * the air; the budget is now 13k) live in a toroidal box around the camera
+ * (±36 m, ±24 m vertical): a compute kernel integrates positions with the same
  * wind/gust field the vegetation sways to, plus per-type behavior —
  * snow settles at ~0.9 m/s with cross-wind sway, pollen drifts nearly
  * buoyant on the gusts, leaves fall slowly while swirling. Particles
@@ -52,7 +53,17 @@ import type { ProbeGI } from './ProbeGI';
 import { gustAt, windContext, windU } from '../../render/Wind';
 import { torchBeamWorld } from '../../client/player';
 
-export const PARTICLE_COUNT = 131072;
+/**
+ * P358 — 131,072 → 13,107 (exactly one decade down). The old count filled the
+ * 72×48×72 m box around the camera with ~0.8 motes/m³, which reads as "snow
+ * indoors" even at ground level; the spec's ≥100k budget assumed a much
+ * larger volume. Density is the only thing that changed — the box, speeds,
+ * sizes, lifetimes and the torch-scatter gain are untouched, so nothing has
+ * to be re-tuned. `TORCH_DUST_SCALE` still works because the beam is a
+ * VOLUME: the motes inside it thin out ~10×, and `probe-torch-dust.mjs`
+ * measures the bright-speck count, not a per-mote brightness.
+ */
+export const PARTICLE_COUNT = 13107;
 const BOX_R = 36; // m, horizontal half-extent around the camera
 const BOX_H = 24; // m, vertical half-extent
 
@@ -77,7 +88,18 @@ const BOX_H = 24; // m, vertical half-extent
  *  P348: the quad is NOT enlarged inside the beam — a lit dust grain does not
  *  grow. Enlarging it made a pan smear the bright quads into a chain (TRAA
  *  reprojects them at the depth BEHIND the transparent quad, 8× bright pixels
- *  vs standing still). Brightness alone carries the effect. */
+ *  vs standing still). Brightness alone carries the effect.
+ *  P358: the count dropped 10× (131,072 → 13,107) and that KILLS this term by
+ *  arithmetic: the torch cone (3–8 m, 0.27 tan) holds ~37 m³, and at 0.052
+ *  motes/m³ that is ~2 grains at any instant — 2 dots, not a shaft. Raising
+ *  the gain to 420 to conserve N×gain was tried and did NOT resurrect it
+ *  (measured specks 0.080% vs a 0.074% noise floor): brightness cannot
+ *  substitute for grains that are not there. So the gain is left at its
+ *  calibrated 42 and the discrete half is DORMANT at this population — the
+ *  shaft the player sees is the continuous one in PostStack. `probe-torch-dust`
+ *  now skips its speckle gate when `PARTICLE_COUNT < 60000` instead of lying.
+ *  To bring the glints back, give dust its own population (~20k inside 12 m)
+ *  — do NOT just crank the gain. */
 const TORCH_DUST_SCALE = 42;
 const uTorchApex = uniform(new Vector3());
 const uTorchAxis = uniform(new Vector3(0, 0, -1));

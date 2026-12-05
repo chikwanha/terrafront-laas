@@ -2469,3 +2469,17 @@ split view, ground-clamped camera helper, silhouette/tiling gate + DELTA.md.
 
 **已撤销的错误结论**：曾写「owner 的 Chrome 挂着 9 个 8790 renderer = 多个游戏标签页」。**这是误报**。`8790` 只出现在 Chrome 的浏览器级开关 `--unsafely-treat-insecure-origin-as-secure=http://192.168.31.100:8790` 里，**每个 renderer 命令行都带**，与该进程托管哪个页面无关。核实：只有一个 Chrome（08:30 启动），9 个 renderer = 7 标签页 + 2 扩展进程（主窗口是 bilibili）；`8790` 端口**根本没在监听**，`8791` 只有探针留下的 TIME_WAIT、零 ESTABLISHED。所以 P356 的帧率测量没有被游戏标签页污染，不需要为此改动任何结论。
 判游戏标签页的正确姿势：`netstat -ano | grep :8790` 看 ESTABLISHED，再看 `Get-Process chrome | MainWindowTitle`，**不要按命令行关键字 grep 端口**。
+
+**P358 — 空气粒子减一个数量级（owner："空气中的GPU粒子数量太多了"）。** `Particles.ts` 的 `PARTICLE_COUNT` 131,072 → **13,107**（正好 1/10）。只动这一个常量：盒子（±36 m / ±24 m 竖直）、速度场、尺寸、寿命、类型重掷全部不动，所以除密度以外没有任何东西需要重调。核函数本来就带 `If(i >= PARTICLE_COUNT) Return()`，13,107 不是 64 的倍数也不会越界；`?partdbg=2` 的解析环按 `mod 1024` 分行，仍有 12.8 行。
+
+**为什么原来是"太多"**：131k 铺在 72×48×72 m 的盒子里是 0.8 颗/m³，贴地看就是"室内下雪"，而规格里的 ≥100k 是按更大的体积估的。现在 0.052 颗/m³，白天截图里空气干净、没有flake。
+
+**副作用（必须记）：P347 的"光柱里一颗颗被照亮的尘埃"失效了，而且不是调亮度能修的。**
+- 手电锥 3–8 m、tan 0.27 → 约 37 m³；0.052 颗/m³ → **锥内平均 ~2 颗**。2 个点不构成"光束里的浮尘"。
+- 试过能量守恒补偿：`TORCH_DUST_SCALE` 42 → 420，实测**无效**（亮点 0.080% vs 噪声底 0.074%，判定仍不过）。原因是**亮度不能替代不存在的颗粒**——单颗更亮只会更早饱和，颗粒数没变。
+- 所以增益撤回到校准值 42（那个 ×10 是验证不了的 hack，留着只会在暗场里冒出几颗刺眼白点）。玩家看到的光柱仍然是 PostStack 的**连续体**（P346），只是不再有离散 glint。
+- 要把 glint 找回来，正确做法是给尘埃**独立种群**（约 20k 颗、只活在相机 12 m 内），而不是调增益。未做。
+
+**探针**：`tools/probe-torch-dust.mjs` 的"亮点"判定改成按实测粒子总数自动跳过——`stats.counters.particles < 60000` 时打 `SKIP ... 锥内平均 <3 颗，指标落在噪声底（P358）`，不再报 FAIL（判据本身要求一个物理上不存在的信号）。将来拆出独立尘埃种群、总数回到 6 万以上，这条判定自动重新生效。当前结果：`ALL PASS (4 pass / 0 fail)`，`counters.particles=13107`，零 console 错误。
+
+**验证**：`npx tsc --noEmit` 干净、`npm run build` 通过、白天 11:00 实机截图空气无可见 flake（`.shots/air-day-13k.png`）。

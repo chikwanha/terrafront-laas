@@ -161,7 +161,8 @@ docs/            THREE-NOTES / DELTA / DEVIATIONS
 - Banned：黑灰影、克隆树、平滑剪影、雾当遮挡、`MeshBasicMaterial`、CPU 逐
   实例更新、单文件架构、关卡内 `// TODO`。
 - Floors：森林 hero ≥5M tris / vista ≥3M；4096² 高度场 + ≥500 it 侵蚀；
-  ≥6 树种逐实例唯一；草 ≥800k；粒子 ≥100k；可见 ≥4 km；CSM 4×2048²+PCSS+
+  ≥6 树种逐实例唯一；草 ≥800k；粒子 ≥100k（**P358 起作废：owner 要求空气粒子减一个
+  数量级 → 13,107，见 STATUS P358**）；可见 ≥4 km；CSM 4×2048²+PCSS+
   接触影；Hillaire 大气；体云+云影；probe GI 24×24×6/块。
 - 每阶段关闭流程：build → verification battery → `DELTA.md` top-10 → 修
   top-3 → 重拍。Phase 0–6 已全部 DONE。
@@ -342,6 +343,7 @@ docs/            THREE-NOTES / DELTA / DEVIATIONS
   露出来（P346 实测：门窄到 6°，同轴帧的光柱面积 0.16% → 2.65%），那正是 P340 修掉的
   "准星周围的亮环"。门按 δ=angle(ray,axis) 逐像素算，smoothstep 从 `θ+1.2°` 到 `θ+18.6°`。
 - **P347：尘埃丁达尔是粒子材质里的一项 emissive，不是新光源，也不是 PostStack 的活**。开火之所以能照亮尘埃，是因为 `MuzzleFx` 的 PointLight 照在 `src/gpu/passes/Particles.ts` 的 MeshStandard 粒子上；手电的 SpotLight 在锥顶后 3–5 m，可见柱体大多超出灯的有效射程，亚像素粒子看不出来。现在 `torchBeamWorld.dustGain`（同一份锥体描述符，独立于 `torch.beam` 的 F1 行 `torch.dust`）喂进粒子 uniform，锥内粒子按 `decay^1.6` + 末端 taper 发光。`dustGain` 关灯/白天自动归零。
+- **P358：粒子总数 131,072 → 13,107（正好一个数量级），改动只有 `PARTICLE_COUNT`**。盒子（±36/±24 m）、速度、尺寸、寿命、类型重掷全不动，所以除了密度没有任何东西需要重调。**副作用是 P347 的"光柱里一颗颗尘埃"失效**，而且不是亮度问题：手电锥（3–8 m、tan 0.27）约 37 m³，0.052 颗/m³ → 锥内平均 ~2 颗；把 `TORCH_DUST_SCALE` 从 42 抬到 420 实测也救不回来（亮点 0.080% vs 噪声底 0.074%），因为**亮度不能替代不存在的颗粒**。所以增益留在校准值 42，离散那一半在当前密度下休眠——玩家看到的光柱是 PostStack 的连续体。`probe-torch-dust.mjs` 现在按 `stats.counters.particles < 60000` 自动 SKIP 那条判定，而不是报 FAIL。要把尘埃 glint 找回来必须给它**独立种群**（约 20k、半径 12 m 内），别调增益。
 - **P348：不要放大锥内粒子的 billboard，也不要补 alpha**。曾经放大 ≤4.5× 让亚像素尘埃可见，但转视角时 TRAA 用身后深度重投影这些透明 quad，一串历史帧被拖成亮链——逐帧实测亮点占比 0.01%→0.07%（8×），停下来收敛回 0.01%。用户原话"没必要放大吧"是对的：被照亮的尘埃不会变大。现在只靠 emissive，粒子尺寸进出锥体恒定；代价是远处尘埃看不清（符合物理，近处仍可见）。别再加运动门限去掩盖——那是在给错误方案打补丁。
 - **P347 雷区：`positionWorld` 在粒子片元栈里不是粒子的世界坐标**。NodeMaterial 的片元 varying 来自未位移的原始 plane 顶点，`mat.positionNode` 的模拟缓冲位移不会反映进去。锥体判定（顶点侧算尺寸、片元侧算 emissive）都必须直接读 `P.xyz`。诊断参数 `?partdbg=3` 把锥体项画成红色：用错坐标只有 0.005% 红像素，用对是 11.658%。不要靠"亮度看着差不多"判断，先做这个二分。
 - **沿轴看本来就该是一团软光**：走路时手电沿身体朝向保持水平（P184），抬头/低头就能让锥体
