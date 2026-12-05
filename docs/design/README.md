@@ -1,0 +1,46 @@
+# docs/design — 《亡者之夜：退潮》设计目录
+
+本目录只保留**当前有效**的设计与施工文档。旧稿（v1 / v2 / v3 与 900 m 口径旧图）已于 2026-12-05 删除，需要追溯请查 git 历史。
+
+## 读什么
+
+| 顺序 | 文件 | 作用 | 状态 |
+|---|---|---|---|
+| 1 | `operation_ebbtide_20261205_v4.md` | **唯一需求源**：世界观、地图、职业、尸潮、九幕流程、技术方案、已定项 | 定稿 |
+| 2 | `AGENT_BUILD_PLAN.md` | **施工手册**：数据契约、文件地图、M0–M7 阶段任务与验收 | 现行 |
+| 3 | `ACCEPTANCE.md` | 整体测试与调优方案（验收口径据此执行） | 现行 |
+| 4 | `canon_alignment_20261205.md` | 《亡者之夜》官方设定对照（含被 v4 推翻的历史结论） | 历史资料 |
+
+## 图
+
+| 文件 | 内容 |
+|---|---|
+| `maps/island_topo_20261205.png` | 3.6 × 3.2 km 等高线图：7 个 POI、5 条尸潮走廊、1.3 km 撤离水道 |
+| `maps/island_profile_20261205.png` | 南北 / 东西地形剖面（纵向放大 4×） |
+
+出图脚本：`tools/island_map_v4.py`（Python 3.12 + numpy + matplotlib）。重出：
+
+```
+C:\Users\VOS_User\AppData\Local\Programs\Python\Python312\python.exe tools\island_map_v4.py
+```
+
+## 一句话设定
+
+TerraFront PMC 配属海军陆战队 E 连 3 排，登上拉阿斯岛撤侨；白天修发电机、夜里守教堂，第 54 分钟开闸出海，船冲出海口即结束。**完全 PVE，友伤默认开；没有载具（船除外）、没有第二章、岛上没有任何地下设施。**
+
+## 红线速查
+
+- 不改默认 LAAS 世界与 `laas-heightmap.bin`；海岛走 `?world=island`。
+- 尸潮锁 **700 可见 / 120 全 AI**。
+- Boss 只有执灯者；无 41 号、无核弹、无普洛米休斯。
+- 单局 40–60 分钟，标准 54；单局经验上限 3,000。
+- 1080p 60 fps，死守段 ≥55 fps。
+
+## 常用命令
+
+```
+npm run dev                      # 5173，加 ?world=island
+PORT=8791 node src/server/index.mjs
+npm run typecheck && npm run build
+npm run battery                  # 性能采样
+```

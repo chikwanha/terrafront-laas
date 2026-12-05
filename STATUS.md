@@ -124,6 +124,14 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P339 — 光柱接回：屏幕空间方案在 LAAS 不存在，统一走网格锥（user: "好的，接回光柱"）** DONE.
+- 根因不是"接线掉了"，是**整个 SkySystem 没被移植**：`src/client/sky/atmosphere.ts` 只留了 `torchAirDust` 一个 shim（文件头注释写明"SkySystem 与 LAAS PostStack 冲突，故意不移植"）。所以 `TORCH_BEAM_SCREENSPACE = true` 期间，本地锥体被 `visible=false` 关掉，而 `torchBeamWorld` 这份世界空间锥数据**全仓库没有读者** → 本地玩家只剩地面光斑，队友（远端 avatar）才有光柱。
+- 修法：`TORCH_BEAM_SCREENSPACE` → **false**，本地与远端统一走 `TORCH_BEAM_GEO` 网格锥。P181 担心的"网格与光斑漂移"在 P180/P209 已经解决（`syncTorchBeamLength` 用和 SpotLight 阴影同一条射线把锥缩到首次命中）。
+- 顺带修一个被掩盖的尺寸 bug：轴向淡出长度原本是常量 `TORCH_BEAM_FADE_LEN = 16 m`，射程拉到 60 之后光柱会在 16 m 处就淡没、而光斑照到 60 m。改成 `torchRange × 0.45`（40 m 射程 → 18 m，几乎复现旧观感；60 m → 27 m），随射程一起长。
+- `publishTorchBeam` / `torchBeamWorld` 保留但**永不执行**（标志为 false），注释已写明"要启用必须先移植 composite"，避免下次又误判成可用。
+- 验证：新探针 `tools/probe-torch-beam.mjs` **9 项 ALL PASS**——开灯后本地锥体 `visible` 从 false 变 true（这就是"接回来"本身）、长度随射程上限变化（射程 10 → 0.625×，120 → 2.699×，4.3 倍）、关灯隐藏、零 console。
+- 探针踩坑：站桩探针会被小怪打死（`dead=true / hp=0` → 灯自动灭，读到 false 假失败）。现在先按"离所有怪最远"的候选点传送（本次落到 (240,240)，最近怪 365 m）再测；`__tf` 没有 `refs`，怪在 `__tf.net.mobs`。
+
 **P338 — 手电射程 40 → 60 m + 亮度上 F1（user: "现在把手电照射距离也改一下，现在有点近了，并且加到F1面板里"）** DONE.
 - 面板其实早就有「手电射程 (m)」，但**range 只有 8–40、默认顶格 40**，所以在他那边等于"已经到顶、调不动"。现在默认 **60**、滑块 8–**120**。
 - 光拉窗口不够：`decay = 1.6`，60 m 处亮度 ∝ I/60^1.6，只有 40 m 处的一半。所以同轮把 `TORCH_INTENSITY` **140 → 200 cd**，并新增面板行「手电亮度 (cd)」20–800。
@@ -131,7 +139,7 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 - 亮度必须变活值 `torchIntensity`（uniform），并且**每帧只有 syncTorchAim 一个写入者**。真正的 bug 在 `setPose()` 末尾还有一句 `this.torchSpot.intensity = TORCH_INTENSITY * torchAdaptLevel`，把面板设的 400 当场盖回 200——`applyTorch` 里那句已删、`setPose` 里这句也删。
 - 连带：`shadow.camera.far` 跟射程同步（已有 per-frame 逻辑）；射程越远同一张 512² shadow 覆盖越长、近处越糊，这是既有代价。
 - 验证：新探针 `tools/probe-torch-range.mjs` **15 项 ALL PASS**——默认 60、滑块 max 120、按 F 后 `distance/far/intensity = 60/60/200`、改 100/30 灯立刻跟、亮度 200→400 让 intensity 精确翻倍、关灯 intensity = 0、零 console。
-- **已知缺口（未修，待定）**：本地玩家的锥形光柱没有可见实现。`TORCH_BEAM_SCREENSPACE = true` 让本地网格锥 `visible=false`，而 `torchBeamWorld` 这份世界空间锥数据在全仓库**没有任何读者**（P181 的 composite 接线后来丢了）。现在本地只剩 SpotLight 的地面光斑，远端 avatar 仍有网格锥。
+- **已知缺口（P339 已修）**：本地玩家的锥形光柱没有可见实现。`TORCH_BEAM_SCREENSPACE = true` 让本地网格锥 `visible=false`，而 `torchBeamWorld` 这份世界空间锥数据在全仓库**没有任何读者**（P181 的 composite 接线后来丢了）。现在本地只剩 SpotLight 的地面光斑，远端 avatar 仍有网格锥。
 
 **P337 — 脊柱俯仰行程变成活值 + F1（user: "脊柱（上躯干）转动角度也可以调节吗？可以的话加到F1面板里"）** DONE.
 - 回答：可以调，而且原先**有两份**（`player.ts` 的 `AIM_PITCH_MAX`、`TerrafrontGame` 的 `SPINE_PITCH_MAX`，都写 35°）。两份镜像常数只要一边被调，就会变成"骨头转了、门控还在按旧的 35° 算超差"，所以先合并成一个活值再上面板。

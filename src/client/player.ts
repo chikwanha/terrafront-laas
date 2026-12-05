@@ -822,22 +822,25 @@ const TORCH_INTENSITY = 200;
  *  `syncTorchBeamLength`), which keeps cone and light footprint locked on any
  *  slope; this value is only the upper bound. */
 const TORCH_BEAM_LEN = 16;
-/** P180: opacity fade length in WORLD metres. Decoupled from the geometry
- *  length because the mesh is scaled every frame — the material multiplies the
- *  local z by the current scale, so the profile stays metric. */
-const TORCH_BEAM_FADE_LEN = 16;
+/** P180: opacity fade length as a FRACTION of the throw, not a fixed number of
+ *  metres. The mesh is scaled every frame, and the material multiplies local z
+ *  by that scale, so the profile has to be metric — but a constant 16 m made the
+ *  shaft end at 16 m while the pool reached 40 (P339: with the throw at 60 m the
+ *  mismatch became a visible "光柱比光斑短"). 0.45 keeps the old look at the old
+ *  range (40 → 18 m, was 16) and lets the shaft grow with the panel. */
+const TORCH_BEAM_FADE_RATIO = 0.45;
 /** P178: the shared origin of the SpotLight and the volumetric cone, in the
  *  anchor's frame. Both MUST start at the same point or the cone is shifted
  *  along (and therefore scaled against) the light's own boundary cone — the
  *  "slight offset between the beam and the lit area" the user reported. */
-const TORCH_BEAM_Z = 0.12;/** P181: the volumetric shaft is a screen-space term in the sky composite now
- *  (see SkySystem.setTorchBeam), not a cone mesh. The mesh could only ever be
- *  placed by guesswork — a second approximation of "where does this light land"
- *  — so it drifted from the SpotLight the player sees: P180's terrain march
- *  returned a 1.2 m hit and uniformly scaled the cone into a stub, while the
- *  22 m spot lit a slope somewhere else entirely.
- *  Set false to fall back to the mesh (remotes still use it either way). */
-const TORCH_BEAM_SCREENSPACE = true;
+const TORCH_BEAM_Z = 0.12;/** P181 designed a screen-space shaft inside the old Terrafront SkySystem.
+ *  That whole system was NOT ported to LAAS (see src/client/sky/atmosphere.ts:
+ *  only `torchAirDust` survives as a shim), so the flag had been true while
+ *  nothing consumed `torchBeamWorld` — the local avatar drew NO shaft at all and
+ *  only remotes did (P339). Back to the mesh: it is the one path that exists.
+ *  The mesh/mesh-vs-spot drift P181 worried about is already handled by
+ *  `syncTorchBeamLength` marching the same ray the spot's shadow sees. */
+const TORCH_BEAM_SCREENSPACE = false;
 /** One-shot build stamp, see publishTorchBeam. */
 let beamStamped = false;
 
@@ -1062,10 +1065,13 @@ const torchBeamMat = (() => {
   // Local z runs 0 (lens, buried in the chest) -> -TORCH_BEAM_LEN (tip).
   // P180: dist is in the geometry's LOCAL metres (0..TORCH_BEAM_LEN); the mesh
   // is scaled to the ground hit, so convert to world metres first and fade over
-  // the fixed TORCH_BEAM_FADE_LEN. The cone therefore always ends exactly on the
-  // surface the light lands on, and the density near the torch never changes.
+  // a length that follows the throw. The cone therefore always ends exactly on
+  // the surface the light lands on, and the density near the torch never
+  // changes. P339: the fade length used to be a constant 16 m, which pinned the
+  // shaft to 16 m no matter how far the pool reached.
   const dist = positionLocal.z.negate().mul(torchBeamScaleU);
-  const axial = clamp(float(1).sub(dist.div(TORCH_BEAM_FADE_LEN)), 0, 1).pow(TORCH_BEAM_OPACITY_AXIAL_POWER);
+  const fadeLen = torchRange.mul(TORCH_BEAM_FADE_RATIO);
+  const axial = clamp(float(1).sub(dist.div(fadeLen)), 0, 1).pow(TORCH_BEAM_OPACITY_AXIAL_POWER);
   // P167: soften the apex too — the first half-metre used to hit full opacity
   // right at the chest, which read as a bright spike off the body.
   const tipFade = smoothstep(0.05, 0.8, dist);
