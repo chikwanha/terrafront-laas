@@ -1409,13 +1409,16 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       // every ray that reaches the cone already sits inside the cone's angular
       // width and that gate would never open. One angle per frame instead,
       // folded into the gain so the shader needs no extra input.
-      // Zero below θ+4°, full by θ+16°; `torchAxisFade` blends it away (F1).
+      // Zero below θ+2°, full by θ+20°; `torchAxisFade` blends it away (F1).
+      // P345: LINEAR, not smoothstep. The smoothstep had zero slope at both
+      // ends, so the shaft sat at full brightness, then collapsed through the
+      // middle of the band and lingered — it read as a snap, not a fade.
       const halfAng = Math.atan(tb.tan);
       const axisCos = aimV[0] * tb.dx + aimV[1] * tb.dy + aimV[2] * tb.dz;
-      const cNear = Math.cos(halfAng + (4 * Math.PI) / 180);
-      const cFar = Math.cos(halfAng + (16 * Math.PI) / 180);
+      const cNear = Math.cos(halfAng + (2 * Math.PI) / 180);
+      const cFar = Math.cos(halfAng + (20 * Math.PI) / 180);
       const tGate = Math.min(Math.max((axisCos - cNear) / (cFar - cNear), 0), 1);
-      const gate = 1 - torchAxisFade * (1 - tGate * tGate * (3 - 2 * tGate));
+      const gate = 1 - torchAxisFade * (1 - tGate);
       engine.post.setTorchBeam?.(
         tb.ax, tb.ay, tb.az, tb.dx, tb.dy, tb.dz,
         tb.tan, tb.len, tb.color, tb.on ? tb.gain * gate : 0,

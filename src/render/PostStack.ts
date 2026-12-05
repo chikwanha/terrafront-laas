@@ -101,7 +101,17 @@ const TORCH_BEAM_DESIGN_TAN = Math.tan((14.9 * Math.PI) / 180);
 /** Aerosol asymmetry for the single-scattering phase (Henyey-Greenstein). */
 const TORCH_BEAM_G = 0.62;
 /** Depth taps that truncate the shaft behind a trunk / rock. */
-const TORCH_STEPS = 5;
+const TORCH_STEPS = 8;
+/** P345: how far PAST the first surface the chord is allowed to run, in metres.
+ *  Cutting it exactly at `sceneDist` put a razor edge wherever the depth buffer
+ *  jumps (a trunk's edge, a ridge crest): the chord length stepped and the shaft
+ *  ended on a straight line. Running past it and fading the taps across this
+ *  window turns that cut into a penumbra. */
+const TORCH_SURFACE_FADE = 1.2;
+/** Minimum half-width of a depth tap's in/out ramp, in metres. It used to be
+ *  `max(seg·0.6, 0.2)`, which collapses to 0.2 m as soon as the chord is short
+ *  (i.e. right against a surface) — that is where the hard edge lived. */
+const TORCH_TAP_SOFT = 1.0;
 
 export class PostStack {
   readonly post: RenderPipeline;
@@ -786,7 +796,11 @@ export class PostStack {
       // roots collapse to a point, which gives 0 for A > 0 (line never enters)
       // and slabLen for A < 0 (line never leaves) — both correct, no branch.
       const tA = lo.max(0);
-      const tB = hi.min(sceneDist);
+      // P345: `min(sceneDist)` was a hard clamp, so the chord STEPPED wherever
+      // the depth buffer jumps — a trunk's edge or a ridge crest cut the shaft
+      // on a straight line (1 px, ×1.4 brightness: the "硬边裁切"). Let it run
+      // a metre past the surface; the taps fade out across that metre instead.
+      const tB = hi.min(sceneDist.add(TORCH_SURFACE_FADE));
       const slabLen = tB.sub(tA).max(0);
       const oLo = r0.min(r1).max(tA).min(tB);
       const oHi = r0.max(r1).max(tA).min(tB);
@@ -796,8 +810,15 @@ export class PostStack {
       // The chord is walked between these two: the inside interval for A > 0,
       // the whole slab for A < 0 (where the excluded hole sits at the apex,
       // inside the wearer's own body, and is masked out anyway).
-      const tLo = A.greaterThan(0).select(oLo, tA);
-      const tHi = A.greaterThan(0).select(oHi, tB);
+      // P345: BOTH branches walk the same interval — the axial slab [tA, tB].
+      // Sampling [oLo, oHi] when A > 0 and [tA, tB] when A < 0 put the eight taps
+      // in two different places, so `vis` (the accumulated in-scatter) stepped
+      // across A = 0 even though `chordV` was continuous there: a thin bright
+      // crescent drawn exactly on the cone's own silhouette. Taps outside the
+      // cone are already killed by `core`, so walking the slab costs nothing but
+      // a little resolution and buys continuity.
+      const tLo = tA;
+      const tHi = tB;
 
       // The eye INSIDE the volume: standing in the beam and looking back at the
       // lens punches a black disc with a bright rim (an iris). From inside there
@@ -835,7 +856,11 @@ export class PostStack {
           const uvC = clamp(uvS, 0, 1);
           const dS = texture(depthTex.value, uvC).x;
           const bufV = getViewPosition(uvC, dS, uProjInv);
-          const w = seg.mul(0.6).max(0.2);
+          // P345: a FIXED minimum ramp, not `seg·0.6`. `seg` shrinks with the
+          // chord, so the ramp tightened to 0.2 m exactly where the chord is
+          // clipped short — against a surface — and the beam's own shadow edge
+          // went razor sharp.
+          const w = seg.mul(0.6).max(TORCH_TAP_SOFT);
           // view-space z grows toward the camera, so "buffer closer than the
           // tap point" is a positive difference.
           const clear = float(1).sub(smoothstep(w.negate(), w, bufV.z.sub(pV.z)));
@@ -844,11 +869,16 @@ export class PostStack {
           // its camera IS the eye. LAAS looks through the player's avatar from
           // a chase boom, so the taps that leave the apex project straight onto
           // the character's back in the depth buffer — every one of them read
-          // "occluded" and the shaft measured as pure zero. Anything within a
-          // metre of the apex is the body: legs, torso, head, the gun.
+          // "occluded" and the shaft measured as pure zero.
+          //
+          // P345: that mask used to be a HARD `length < 1.0` sphere, and its
+          // shell drew a bright arc straight across the shaft — a sphere is
+          // exactly the wrong shape to hide a body behind. Ramp it over 0.9 m
+          // instead, and union it with the depth test (`max`) so the switch from
+          // "body" to "world" is a gradient.
           const pRel = p.sub(this.uTorchApex);
-          const selfBody = pRel.length().lessThan(1.0);
-          const v = selfBody.select(float(1), onScreen.select(clear, float(1)));
+          const selfMask = float(1).sub(smoothstep(float(0.9), float(1.8), pRel.length()));
+          const v = onScreen.select(clear, float(1)).max(selfMask);
           // Radial profile matched to the SpotLight's penumbra: brightest on
           // axis, thinning outward. Ramp starts at 0.15 (not the spot's 0.5) so
           // the shaft reads as scattered light rather than a flat slab.
