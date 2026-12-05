@@ -44,6 +44,12 @@ export class Engine {
     meter(renderer: WebGPURenderer): void;
     /** body radius for the boundary mist (PostStack owns the ramp) */
     focusRadius?: number;
+    /** P343: live torch cone for the screen-space shaft (PostStack only) */
+    setTorchBeam?(
+      ax: number, ay: number, az: number,
+      dx: number, dy: number, dz: number,
+      tanHalfAngle: number, length: number, color: number, gain: number,
+    ): void;
   } | null = null;
 
   private updateFns: UpdateFn[] = [];

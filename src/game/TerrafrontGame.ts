@@ -75,7 +75,7 @@ import { reticleTuning } from './reticle';
 import { footRipple } from '../render/FootRipple';
 import { footSplash } from '../render/FootSplash';
 
-import { Avatar, TORCH_ADAPT_MIN, preloadAvatarModel, setStandAimFade, setTorchAdaptation, tintFor } from '../client/player.js';
+import { Avatar, TORCH_ADAPT_MIN, preloadAvatarModel, setStandAimFade, setTorchAdaptation, tintFor, torchBeamWorld } from '../client/player.js';
 import { WEAPON_TYPES } from '../client/weaponRig.js';
 import { MuzzleFx } from '../client/muzzleFx.js';
 import { sunState } from '../sky/dayNight.js';
@@ -747,6 +747,9 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   // before it. `__tf` survives for the whole session.
   (window as unknown as { __tf?: Record<string, unknown> }).__tf = {
     me, netDebug, net, xhair: xhairDbg, holes: bulletHoles, camera, shotLog, avatar: meAvatar,
+    // P343: the live cone handed to PostStack.setTorchBeam — probes read
+    // gain/len/tan here instead of digging through the render pipeline.
+    beam: torchBeamWorld,
     // F1 QA panel + probes share this: `__tf.debug.allTracers(true)`.
     debug: debugApi,
   };
@@ -1392,7 +1395,17 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     // P278b boundary mist keys off the BODY radius, not the boom camera: the
     // camera trails up to ~5 m behind the shoulder, so a camera-based ramp made
     // the same spot read 86 % looking outward and 100 % looking inward.
-    if (engine.post) engine.post.focusRadius = Math.hypot(me.x, me.z);
+    if (engine.post) {
+      engine.post.focusRadius = Math.hypot(me.x, me.z);
+      // P343: the local torch's shaft is a screen-space term in the composite
+      // now (see PostStack.setTorchBeam). Same apex / axis / half-angle / throw
+      // the SpotLight carries, so shaft and pool cannot drift apart.
+      const tb = torchBeamWorld;
+      engine.post.setTorchBeam?.(
+        tb.ax, tb.ay, tb.az, tb.dx, tb.dy, tb.dz,
+        tb.tan, tb.len, tb.color, tb.on ? tb.gain : 0,
+      );
+    }
     camGoal.set(camX, camY, camZ);
     const gdx = camGoal.x - camAnchor[0];
     const gdy = camGoal.y - camAnchor[1];

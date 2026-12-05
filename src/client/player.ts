@@ -54,9 +54,12 @@ import {
   TextureLoader,
   SRGBColorSpace,
   Vector3,
-  AdditiveBlending,
+  AddEquation,
+  CustomBlending,
+  FrontSide,
+  OneFactor,
+  OneMinusSrcAlphaFactor,
   ConeGeometry,
-  DoubleSide,
   MeshBasicNodeMaterial,
   VectorKeyframeTrack,
   type AnimationAction,
@@ -65,7 +68,7 @@ import {
   Material,
 } from 'three/webgpu';
 import { LensflareElement, LensflareMesh } from 'three/addons/objects/LensflareMesh.js';
-import { acos, clamp, dot, float, fract, mix, modelViewMatrix, normalize, normalView, positionLocal, positionView, positionWorld, pow, sin, smoothstep, sqrt, uniform, vec3, vec4 } from 'three/tsl';
+import { acos, clamp, dot, exp, float, fract, mix, modelViewMatrix, normalize, positionLocal, positionView, positionWorld, pow, sin, smoothstep, sqrt, tan, uniform, vec3, vec4 } from 'three/tsl';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { clone as cloneSkeleton } from 'three/addons/utils/SkeletonUtils.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
@@ -828,7 +831,11 @@ const TORCH_BEAM_LEN = 16;
  *  shaft end at 16 m while the pool reached 40 (P339: with the throw at 60 m the
  *  mismatch became a visible "光柱比光斑短"). 0.45 keeps the old look at the old
  *  range (40 → 18 m, was 16) and lets the shaft grow with the panel. */
-const TORCH_BEAM_FADE_RATIO = 0.45;
+/** P342: how far the medium reaches, as a fraction of the throw. Was 0.45
+ *  (27 m at the 60 m throw) — with a real extinction curve the shaft would end
+ *  well short of the pool it is supposed to be inside. 0.75 keeps the lit air
+ *  roughly aligned with the lit ground. */
+const TORCH_BEAM_FADE_RATIO = 0.75;
 /** P178: the shared origin of the SpotLight and the volumetric cone, in the
  *  anchor's frame. Both MUST start at the same point or the cone is shifted
  *  along (and therefore scaled against) the light's own boundary cone — the
@@ -840,7 +847,13 @@ const TORCH_BEAM_Z = 0.12;/** P181 designed a screen-space shaft inside the old 
  *  only remotes did (P339). Back to the mesh: it is the one path that exists.
  *  The mesh/mesh-vs-spot drift P181 worried about is already handled by
  *  `syncTorchBeamLength` marching the same ray the spot's shadow sees. */
-const TORCH_BEAM_SCREENSPACE = false;
+/** P343: the screen-space shaft is back. The whole path lives in
+ *  `PostStack.setTorchBeam` now (ported verbatim from terrafront's
+ *  SkySystem.torchBeam), fed from `torchBeamWorld` by TerrafrontGame once per
+ *  frame — apex, axis, half-angle and throw are the SpotLight's own, so the
+ *  shaft and the lit pool cannot drift. The local avatar's mesh cone is hidden;
+ *  remotes keep the mesh (one beam in the composite, by design). */
+const TORCH_BEAM_SCREENSPACE = true;
 /** One-shot build stamp, see publishTorchBeam. */
 let beamStamped = false;
 
@@ -931,9 +944,23 @@ export function resetTorchMount(): void {
  *     contours in an 8-bit framebuffer; ±1 LSB of world-anchored hash noise
  *     breaks the banding without crawling as the camera moves.
  */
-const TORCH_BEAM_ANGLE_POWER = 1.8; // rim feather exponent (drei `anglePower`); P167 4 -> 2.6, P175 2.6 -> 1.8 = wider, softer rim
-const TORCH_BEAM_OPACITY = 0.068; // overall level (drei `opacity`), P149 dust model; P167 0.3 -> 0.17, P175 0.17 -> 0.085, P179 0.075; P180 0.075 -> 0.068 because the fade length grew to 16 m (near field unchanged)
-const TORCH_BEAM_OPACITY_AXIAL_POWER = 2.8; // P167: 2 -> 2.6; P175 2.6 -> 3.0; P179 3.0 -> 2.8 — the tip is 12 m out now, so the long-axis fade needs less bite to still reach 10 m
+/** P342: extinction coefficient of the beam medium, 1/metre. This replaced the
+ *  additive `TORCH_BEAM_OPACITY = 0.068`, which was a different quantity
+ *  altogether: additive alpha says "how much light to ADD on top of whatever is
+ *  behind", so the terrain behind the shaft got brighter and the whole thing
+ *  read as glowing glass. A scattering medium instead says "how much of the
+ *  background survives": alpha = 1 - exp(-sigma * chord). 0.026/m puts a
+ *  side-on chord at 10 m (7.4 m of medium) at ~0.18 and at 30 m (22 m) at
+ *  ~0.44 — visible at night, never a wall. */
+const TORCH_BEAM_SIGMA = 0.026;
+/** Scattering is brighter than the medium's own coverage (forward-scattered
+ *  torch light), so the premultiplied rgb may exceed alpha slightly. 1.35 is
+ *  the smallest value that still reads as "lit dust" rather than "grey fog". */
+const TORCH_BEAM_BRIGHT = 1.35;
+/** P342: axial falloff exponent. Was 2.8 for additive (a 0.068 level needs a
+ *  steep tail or the far end smears); with a real medium the tail is already
+ *  exponential, so 2.8 only made the shaft die at ~15 m of a 60 m throw. */
+const TORCH_BEAM_OPACITY_AXIAL_POWER = 1.3;
 /** P174/P175: master switch for the volumetric cone. Kept ON (the user wants
  *  the volumetric light itself); P175 answered "改合成方式" with "keep the
  *  geometry, just drop it another notch and feather harder" — so the level and
@@ -993,6 +1020,11 @@ export const torchRange = uniform(TORCH_DISTANCE);
  *  intensity at all: `syncTorchAim` does it every frame so a slider move lands
  *  without a state transition (the P197 bug, one parameter over). */
 export const torchIntensity = uniform(TORCH_INTENSITY);
+/** P343: live master level of the SCREEN-SPACE shaft (PostStack.setTorchBeam).
+ *  terrafront's 0.065 was tuned against its own exposure chain; LAAS meters
+ *  differently, so this is a panel row instead of a constant. It multiplies the
+ *  whole scattered term, so it is the one knob for "how thick is the beam". */
+export const torchBeamGain = uniform(TORCH_BEAM_GAIN);
 /** P199: live half-angle, RADIANS (default TORCH_ANGLE = 0.19 ≈ 10.9°).
  *  Same "one scalar, four consumers" rule as the range: the SpotLight's own
  *  `angle` (three rebuilds the shadow camera's fov from it, see
@@ -1055,12 +1087,24 @@ const torchFxKeep = (() => {
 const torchFxOn = (name: string) => torchFxKeep === null || torchFxKeep.has(name);
 
 const torchBeamMat = (() => {
+  // P342: additive -> premultiplied alpha, DoubleSide -> FrontSide.
+  // Additive can only ADD light, so whatever sat behind the shaft got brighter
+  // and the shaft read as glowing glass; DoubleSide then added the far wall on
+  // top of the near one and doubled it. A scattering medium does the opposite:
+  // it attenuates the background (1 - alpha) and emits its own scattered light.
+  // That is exactly what premultiplied alpha encodes (src = One, dst = OneMinus
+  // SrcAlpha), so the shaft now OCCLUDES what is behind it instead of lifting it.
   const mat = new MeshBasicNodeMaterial({
     color: TORCH_COLOR,
     transparent: true,
-    blending: AdditiveBlending,
+    blending: CustomBlending,
+    blendSrc: OneFactor,
+    blendDst: OneMinusSrcAlphaFactor,
+    blendSrcAlpha: OneFactor,
+    blendDstAlpha: OneMinusSrcAlphaFactor,
+    blendEquation: AddEquation,
     depthWrite: false,
-    side: DoubleSide,
+    side: FrontSide,
   });
   // Local z runs 0 (lens, buried in the chest) -> -TORCH_BEAM_LEN (tip).
   // P180: dist is in the geometry's LOCAL metres (0..TORCH_BEAM_LEN); the mesh
@@ -1075,7 +1119,12 @@ const torchBeamMat = (() => {
   // P167: soften the apex too — the first half-metre used to hit full opacity
   // right at the chest, which read as a bright spike off the body.
   const tipFade = smoothstep(0.05, 0.8, dist);
-  const angular = pow(normalView.z.abs(), TORCH_BEAM_ANGLE_POWER);
+  // P342: the old `angular = pow(|normalView.z|, 1.8)` weight is GONE. It was a
+  // fresnel-style term for additive blending — bright where the wall faces the
+  // camera, dark at grazing angles — which is why the shaft vanished entirely
+  // when seen from the side: a side-on cone wall has its normal perpendicular
+  // to the sight line, so |normalView.z| = 0. A real medium has no such term;
+  // density is a property of the air, not of the surface normal.
   // P149: visibility rides the aerial fog — one slider, one medium.
   const dust = mix(float(TORCH_BEAM_DUST_MIN), float(1), torchAirDust.min(1));
   const dNoise = fract(
@@ -1123,21 +1172,40 @@ const torchBeamMat = (() => {
   // do this: it approaches zero with a finite slope, so the glow ends on a
   // visible circle. This takes the alpha to zero *before* the geometric edge,
   // with zero slope, so no boundary can show at any view angle.
+  // P342: 0.80 -> 0.94. The camera hangs ~3.4 m BEHIND the apex, so a far wall
+  // fragment sits at fragAngle/torchAngle ≈ 0.93-0.95, not 1.0 — the old
+  // threshold was erasing the far half of the shaft, which is the real reason
+  // "the beam is missing at night" (nothing to do with the moon).
   const fragDir = normalize(positionView.xyz);
   const fragAngle = acos(clamp(dot(fragDir, beamDirView), float(-1), float(1)));
-  const rimFeather = float(1).sub(smoothstep(float(0.80), float(1.0), fragAngle.div(torchAngle)));
-  mat.opacityNode = axial
-    .mul(angular)
+  const rimFeather = float(1).sub(smoothstep(float(0.94), float(1.0), fragAngle.div(torchAngle)));
+  // P342: chord length of the sight line through the medium, in metres. The
+  // cone's radius at axial distance `dist` is dist*tan(halfAngle); a ray
+  // cutting the cone at angle θ to its axis crosses 2r/sinθ of medium. That is
+  // the "how much fog did I look through" term the additive version never had —
+  // it is what makes a thin shaft stay thin and a long diagonal read brighter.
+  const radius = dist.mul(tan(torchAngle));
+  const chord = radius.mul(2).div(sinAxis.max(0.10)).min(torchRange);
+  const medium = axial
     .mul(dust)
     .mul(tipFade) // P167: apex softening
     .mul(rimFeather) // P340: no circular boundary at the cone's silhouette
     .mul(viewWeight) // P169: nearly invisible down the axis, full from the side
     .mul(torchAdapt) // P150j: eye adaptation (one shared curve, see above)
     .mul(dayGate) // P165: no beam at all in daylight
-    .mul(nearFade)
-    .mul(TORCH_BEAM_OPACITY)
+    .mul(nearFade);
+  // Beer-Lambert: 1 - exp(-sigma * chord) is the fraction of the background the
+  // medium hides. Multiply by BRIGHT because forward-scattered torch light is
+  // brighter than the medium's own coverage; the premultiplied rgb is colour ×
+  // this same alpha, so light and occlusion can never disagree.
+  const tau = medium.mul(chord).mul(TORCH_BEAM_SIGMA);
+  const alpha = float(1).sub(exp(tau.negate()))
+    .mul(TORCH_BEAM_BRIGHT)
     .add(dither.mul(dayGate)) // dither must not leak past the gate
-    .clamp(0, 1);
+    .clamp(0, 0.85);
+  const tint = new Color(TORCH_COLOR);
+  mat.colorNode = vec3(tint.r, tint.g, tint.b).mul(alpha);
+  mat.opacityNode = alpha;
   return mat;
 })();
 
@@ -2065,7 +2133,7 @@ export class Avatar {
     const dayGate = Math.max(0, Math.min(1, (torchAdaptLevel - 0.10) / 0.35));
     const dust = TORCH_BEAM_DUST_MIN
       + (1 - TORCH_BEAM_DUST_MIN) * Math.min(1, torchAirDust.value);
-    b.gain = torchAdaptLevel * dayGate * dust * TORCH_BEAM_GAIN;
+    b.gain = torchAdaptLevel * dayGate * dust * Number(torchBeamGain.value);
   }
 
   /** P180: size the cone to where the beam actually lands.

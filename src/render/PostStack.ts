@@ -85,6 +85,29 @@ const EDGE_FOG_FULL_INSET = 25;
  */
 const EDGE_FOG_SOLID0 = 0.7;
 
+/**
+ * P343 — screen-space torch shaft. All four constants are ported VERBATIM from
+ * terrafront's `SkySystem.torchBeam` (P181/P186/P188/P190/P192/P203); they are
+ * calibrated against that implementation, not re-derived here.
+ */
+/** Axial falloff exponent, mirrored from the SpotLight's own `decay`. */
+const TORCH_BEAM_DECAY = 1.6;
+/** Normalisation distance: the falloff term equals 1 at 4 m. */
+const TORCH_BEAM_DECAY_REF = 4.0;
+/** Silhouette softness as an ANGLE on the cone (rad). `A = 1 − (cosψ/cosθ)²`
+ *  is zero exactly on the cone surface and ≈ 2·tanθ·δ just outside it, so the
+ *  smoothstep threshold must scale with tan or the feather shrinks as 1/tan
+ *  and the rim reads as a hard cut at wide angles. */
+const TORCH_RIM_ANGLE = 0.031;
+/** Half-angle the shaft's brightness was tuned at (must match player.ts
+ *  TORCH_ANGLE). The chord grows ∝ tanθ, so dividing it out keeps the panel's
+ *  angle slider changing the REACH, not the brightness. */
+const TORCH_BEAM_DESIGN_TAN = Math.tan((14.9 * Math.PI) / 180);
+/** Aerosol asymmetry for the single-scattering phase (Henyey-Greenstein). */
+const TORCH_BEAM_G = 0.62;
+/** Depth taps that truncate the shaft behind a trunk / rock. */
+const TORCH_STEPS = 5;
+
 export class PostStack {
   readonly post: RenderPipeline;
   /** Live grade targets — the QA panel edits these and calls refreshGrade(). */
@@ -145,6 +168,46 @@ export class PostStack {
    * frame; 0 means "no body" (debug scenes) and falls back to the camera.
    */
   focusRadius = 0;
+
+  // ---- P343: live torch cone, fed once per frame by TerrafrontGame ----------
+  // World space, metres. Same apex / axis / half-angle / throw the SpotLight
+  // carries, so shaft and light pool are one cone by construction and cannot
+  // drift the way a separately-placed mesh always did.
+  private readonly uTorchApex = runiform(new Vector3());
+  private readonly uTorchAxis = runiform(new Vector3(0, 0, -1));
+  private readonly uTorchTan2 = runiform(0);
+  private readonly uTorchLen = runiform(60);
+  private readonly uTorchColor = runiform(new Vector3(1, 1, 1));
+  private readonly uTorchGain = runiform(0);
+
+  /**
+   * P343: hand the composite the local player's beam. `gain` is the master
+   * level (eye adaptation × daylight gate × medium density); 0 disables the
+   * whole term, which is also how a torch that is off costs nothing.
+   *
+   * One beam only: remotes still use the mesh cone — a multi-light version
+   * means a uniform array plus a loop in the composite, and the per-frame cost
+   * stops being negligible.
+   */
+  setTorchBeam(
+    ax: number, ay: number, az: number,
+    dx: number, dy: number, dz: number,
+    tanHalfAngle: number, length: number, color: number, gain: number,
+  ): void {
+    this.uTorchApex.value.set(ax, ay, az);
+    this.uTorchAxis.value.set(dx, dy, dz);
+    this.uTorchTan2.value = tanHalfAngle * tanHalfAngle;
+    this.uTorchLen.value = length;
+    // sRGB hex -> 0..1 per channel. The beam is additive light, so only the
+    // ratio between channels has to be right, not a colour-managed conversion.
+    this.uTorchColor.value.set(
+      ((color >> 16) & 0xff) / 255,
+      ((color >> 8) & 0xff) / 255,
+      (color & 0xff) / 255,
+    );
+    this.uTorchGain.value = gain;
+  }
+
   private exposureBuf: StorageBufferNode<'float'>;
   private exposureKernel: Parameters<Renderer['compute']>[0];
 
@@ -642,8 +705,226 @@ export class PostStack {
       ? (withBounce as unknown as ReturnType<typeof traa>)
       : traa(withBounce, depthTex, reprojectedVelocity, camera);
 
+    // --- P343: screen-space torch shaft --------------------------------------
+    // Ported from terrafront's SkySystem.torchBeam (P181/P186/P188/P190/P192/
+    // P203). A cone MESH cannot be placed correctly from inside the mesh: its
+    // length and footprint need a SECOND approximation of "where does this
+    // light land", and that approximation drifts from the SpotLight the player
+    // is looking at — the "光柱和光斑对不上" report. Here the shaft IS the spot's
+    // cone (apex, axis, half-angle and throw come off the same rig), resolved
+    // analytically against the depth buffer:
+    //   · quadratic in t for the radial boundary |p|⟂² = tan²·(p·a)²
+    //   · axial slab s = p·a ∈ [0, len], which also kills the back half of the
+    //     infinite double cone
+    //   · clip at the scene distance, then 5 depth taps truncate the shaft
+    //     BEHIND a trunk/rock — a per-pixel clip alone lets the cone keep
+    //     spreading on the pixels the occluder does not cover, which is the
+    //     "光柱穿过树" look
+    // The chord a sight line cuts through the cone is the scattered radiance,
+    // to first order: a ray skimming the rim crosses nothing, one cutting the
+    // middle crosses the full diameter, and it shortens by itself toward apex
+    // and tip. That replaces the mesh's rim feather, near fade and length hacks.
+    //
+    // Placed AFTER TRAA on purpose: the term is a pure function of the view
+    // ray, so feeding it through temporal history would only smear the shaft as
+    // the camera moves. It is added before bloom/exposure so it is HDR light,
+    // not a screen-space overlay.
+    const torchBeamNode = (rayDir: any, sceneDist: any) => {
+      const axis = this.uTorchAxis;
+      const tan2 = this.uTorchTan2;
+      const tan = tan2.sqrt();
+      const len = this.uTorchLen;
+      const dRef = float(TORCH_BEAM_DECAY_REF);
+
+      // Camera -> apex, split into the cone's axial / radial components.
+      const co = uCamPos.sub(this.uTorchApex);
+      const dv = dot(rayDir, axis);
+      const cv = dot(co, axis);
+      const dPerp2 = dot(rayDir, rayDir).sub(dv.mul(dv)).max(0);
+      const cPerp2 = dot(co, co).sub(cv.mul(cv)).max(0);
+      const cd = dot(co, rayDir).sub(cv.mul(dv));
+
+      // |co + t·r|⟂² = tan²·(cv + t·dv)²  →  A t² + 2B t + C = 0
+      const A = dPerp2.sub(tan2.mul(dv).mul(dv));
+      const B = cd.sub(tan2.mul(cv).mul(dv));
+      const C = cPerp2.sub(tan2.mul(cv).mul(cv));
+      const disc = B.mul(B).sub(A.mul(C));
+      const sq = disc.max(0).sqrt();
+
+      // A -> 0 is the grazing case (sight line parallel to the cone surface).
+      // Force the denominator off zero and discard the result below — a NaN
+      // here punches a black hole in the frame.
+      const den = A.abs().lessThan(1e-4).select(float(1e-4), A);
+      const r0 = B.negate().sub(sq).div(den);
+      const r1 = B.negate().add(sq).div(den);
+
+      // Axial slab: s = cv + t·dv must land in [0, len]. When dv -> 0 the sight
+      // line is PERPENDICULAR to the axis, so s stays at cv for the whole ray:
+      // either inside the slab at every t or at none — a sentinel pair says
+      // exactly that without a branch.
+      const dvS = dv.abs().lessThan(1e-5).select(float(1e-5), dv);
+      const perpAxis = dv.abs().lessThan(1e-5);
+      const slabIn = cv.greaterThanEqual(0).and(cv.lessThanEqual(len));
+      const s0 = cv.negate().div(dvS);
+      const s1 = len.sub(cv).div(dvS);
+      const lo = perpAxis.select(slabIn.select(float(-1e5), float(1e5)), s0.min(s1));
+      const hi = perpAxis.select(slabIn.select(float(1e5), float(-1e5)), s0.max(s1));
+
+      // A > 0: the sight line crosses the cone transversally, so "inside" is
+      // the root interval. A < 0: the line runs closer to the axis than the
+      // half-angle. terrafront dropped that case outright ("you are bathed in
+      // it, there is no silhouette") — true for a FIRST-person camera sitting
+      // at the apex. LAAS is third person and the torch converges on the
+      // crosshair, so the sight line is ALWAYS inside the cone's half-angle:
+      // dropping A < 0 would delete the only case that exists here.
+      //
+      // P343b: and in that regime the quadratic DEGENERATES. The camera sits
+      // ~3.5 m behind the apex on (almost) the axis, so the sight line enters
+      // the cone exactly at the apex — a tangent. `disc` collapses to ~0 and
+      // flips sign frame to frame, which is why the shaft measured as pure
+      // zero. Test the midpoint of the slab instead: if the line is inside
+      // there, the whole slab is inside and the chord is the slab itself.
+      const tSlabLo = lo.max(0);
+      const tSlabHi = hi.min(sceneDist);
+      const tm = tSlabLo.add(tSlabHi).mul(0.5);
+      const eMid = A.mul(tm).mul(tm).add(B.mul(2).mul(tm)).add(C);
+      const degenerate = disc.lessThanEqual(0).and(eMid.lessThan(0));
+
+      const tLoN = r0.min(r1).max(lo).max(0);
+      const tHiN = r0.max(r1).min(hi).min(sceneDist);
+      const tLo = degenerate.select(tSlabLo, tLoN);
+      const tHi = degenerate.select(tSlabHi, tHiN);
+      const chord = tHi.sub(tLo).max(0);
+
+      const ok = degenerate.or(disc.greaterThan(0).and(A.abs().greaterThan(1e-4)));
+      const chordV = ok.select(chord, float(0));
+
+      // Fade the SILHOUETTE. |A| is zero exactly where the sight line runs
+      // along the cone surface, so it is the natural rim coordinate: large when
+      // the line cuts the middle (or runs down the axis), zero on the outline.
+      // The chord alone cannot do this — a grazing line still cuts the far half
+      // of a truncated cone, so it sits at its maximum right up to the rim and
+      // then steps to 0 (that step is the hard straight edge).
+      const rimSoft = tan.mul(2 * TORCH_RIM_ANGLE);
+      const rim = smoothstep(float(0), rimSoft, A.abs());
+
+      // The eye INSIDE the volume: standing in the beam and looking back at the
+      // lens punches a black disc with a bright rim (an iris). From inside there
+      // is no silhouette at all — you are bathed in it — so fade the whole term
+      // by how far the eye sits OUTSIDE the cone's wall, in metres.
+      //
+      // P343 port note: terrafront is first-person, so its camera always sits
+      // AHEAD of the apex (cv > 0) and `clamp(cv, 0, len)` was enough. LAAS runs
+      // a chase camera 3-5 m BEHIND the character: cv is negative there, the
+      // clamp collapses the wall radius to zero, and the whole shaft read as
+      // "eye inside the cone" → multiplied by 0 → invisible. Outside the axial
+      // slab the honest distance to the volume is to the apex (behind) or the
+      // rim of the base (beyond the tip), both positive.
+      const insideAxial = cv.greaterThan(0).and(cv.lessThan(len));
+      const camWall = insideAxial.select(
+        cPerp2.sqrt().sub(tan.mul(cv)),
+        co.length().max(0.001),
+      );
+      const eyeOut = smoothstep(float(-0.30), float(0.70), camWall);
+
+      // Walk the chord and let GEOMETRY cut the shaft. `occl` is a running
+      // mask: after the first tap that hits something the rest of the chord
+      // contributes nothing on this sight line.
+      const vis = float(0).toVar();
+      If(chordV.greaterThan(0.02), () => {
+        const seg = tHi.sub(tLo).div(TORCH_STEPS);
+        const occl = float(1).toVar();
+        for (let i = 0; i < TORCH_STEPS; i++) {
+          const t = tLo.add(seg.mul(i + 0.5));
+          const p = uCamPos.add(rayDir.mul(t));
+          const pV = uView.mul(vec4(p, 1)).xyz;
+          const uvS = getScreenPosition(pV, uProj);
+          const onScreen = uvS.x.greaterThan(0).and(uvS.x.lessThan(1))
+            .and(uvS.y.greaterThan(0)).and(uvS.y.lessThan(1));
+          const uvC = clamp(uvS, 0, 1);
+          const dS = texture(depthTex.value, uvC).x;
+          const bufV = getViewPosition(uvC, dS, uProjInv);
+          const w = seg.mul(0.6).max(0.2);
+          // view-space z grows toward the camera, so "buffer closer than the
+          // tap point" is a positive difference.
+          const clear = float(1).sub(smoothstep(w.negate(), w, bufV.z.sub(pV.z)));
+          // P343c: the WEARER'S OWN BODY must never occlude its beam. terrafront
+          // masked only the first 0.6 m of shaft ("inside the chest") because
+          // its camera IS the eye. LAAS looks through the player's avatar from
+          // a chase boom, so the taps that leave the apex project straight onto
+          // the character's back in the depth buffer — every one of them read
+          // "occluded" and the shaft measured as pure zero. Anything within a
+          // metre of the apex is the body: legs, torso, head, the gun.
+          const pRel = p.sub(this.uTorchApex);
+          const selfBody = pRel.length().lessThan(1.0);
+          const v = selfBody.select(float(1), onScreen.select(clear, float(1)));
+          // Radial profile matched to the SpotLight's penumbra: brightest on
+          // axis, thinning outward. Ramp starts at 0.15 (not the spot's 0.5) so
+          // the shaft reads as scattered light rather than a flat slab.
+          const along = dot(pRel, axis);
+          const radial = dot(pRel, pRel).sub(along.mul(along)).max(0).sqrt();
+          const coneR = tan.mul(along).max(0.02);
+          const ratio = clamp(radial.div(coneR), 0, 1);
+          const core = float(1).sub(smoothstep(float(0.15), float(1), ratio));
+          vis.addAssign(seg.mul(occl).mul(v).mul(core));
+          occl.mulAssign(v);
+        }
+      });
+      const visible = vis.min(chordV);
+
+      // View-angle response. A shaft is only visible because the medium
+      // scatters it SIDEWAYS into the eye: Henyey-Greenstein puts the
+      // looking-down-your-own-beam case at ~0.38 of the side-on case.
+      // cos(scatter) = dot(axis, -rayDir) = -dv.
+      //
+      // terrafront also multiplied by a hard `axisView` gate (zero within
+      // θ+1.2° of the axis, back at θ+18.6°). That gate assumed a first-person
+      // camera that can step OUT of its own beam; here the torch converges on
+      // the crosshair, so the sight line never leaves that band and the gate
+      // would be a permanent black. The phase term already dims the 180°
+      // backscatter case by 62%, which is the honest part of that gate.
+      const g2 = float(TORCH_BEAM_G * TORCH_BEAM_G);
+      const denom = g2.add(1).add(dv.mul(2 * TORCH_BEAM_G));
+      const phase = g2.add(1).div(denom).pow(1.5).min(4);
+
+      // Where along the shaft the VISIBLE part sits, sampled at its midpoint —
+      // that is where the scattered energy visually comes from. Using the
+      // visible length (not the geometric chord) keeps a beam cut short by a
+      // trunk just as bright at the cut.
+      const sMid = clamp(cv.add(tLo.add(visible.mul(0.5)).mul(dv)), 0, len);
+      // Axial falloff MUST be the curve the SpotLight itself uses:
+      //   1 / d^decay × (1 − (d / cutoff)^4)²
+      // or the shaft keeps glowing where the pool has already died.
+      const invDist = dRef.div(sMid.max(0.25)).pow(TORCH_BEAM_DECAY);
+      const cut = clamp(float(1).sub(sMid.div(len).pow(4)), 0, 1);
+      const drop = invDist.mul(cut.mul(cut));
+      // Cancel the chord's geometric growth (∝ tanθ) so opening the angle
+      // slider changes the reach, not the brightness.
+      const angNorm = float(TORCH_BEAM_DESIGN_TAN).div(tan);
+
+      return this.uTorchColor.mul(visible).mul(phase)
+        .mul(drop).mul(rim).mul(eyeOut).mul(angNorm);
+    };
+
+    // Inside a uniform branch so a torch that is off — the common case — costs
+    // literally nothing. Wrapped in its own Fn because `If` needs a build
+    // context: at graph level there is no current stack and `If` throws.
+    const torchBeam = Fn((): NV3 => {
+      const acc = vec3(0).toVar();
+      If(this.uTorchGain.greaterThan(0), () => {
+        const viewDirB = getViewPosition(screenUV, float(0.5), uProjInv).normalize();
+        const dirB = uCamWorld.mul(vec4(viewDirB, 0)).xyz.normalize();
+        const dB = depthTex.x;
+        const skyB = dB.lessThanEqual(1e-7).or(dB.greaterThanEqual(0.9999999));
+        const distB = getViewPosition(screenUV, dB, uProjInv).length();
+        const sceneDistB = skyB.select(float(1e5), distB);
+        acc.assign(torchBeamNode(dirB, sceneDistB).mul(this.uTorchGain));
+      });
+      return acc;
+    })();
+
     // --- bloom -----------------------------------------------------------------------
-    const taaedRgb = (taaed as unknown as NV4).rgb;
+    const taaedRgb = (taaed as unknown as NV4).rgb.add(torchBeam);
     const withBloom = ablate.has('bloom')
       ? taaedRgb
       : taaedRgb.add((bloom(taaed, 0.28, 0.45, 1.5) as unknown as NV4).rgb);
