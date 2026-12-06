@@ -2769,3 +2769,27 @@ feather 从 60 加到 90 会把湖岸填平。
 - 8791 必须由 `WORLD=island` 启动，**别用 `restart_laas_server.bat`**（它不设 WORLD，会把服务端退回默认世界）
 - 冷启动 30–60 s 加载屏 → 点「进入战场」；WASD 移动、鼠标瞄准（点画面锁鼠标）、左键射击、F 手电、F1 调试面板
 - 默认世界对照：`http://127.0.0.1:8792/`（8792 是 `WORLD=laas`）
+
+## 2026-12-06 · 海岛小地图（owner 迷路，要求先加导航）
+
+### 做了什么
+- `src/client/minimap.ts`：北朝上 2D canvas。静态层（海岸谐波轮廓、镜湖双盆、磨坊塘、
+  11 条路、18 个 POI）只画一次到离屏 canvas；每帧只 blit + 画玩家箭头。
+  `islandShorePoint()` 新增在 `src/shared/island.js`，与 `islandShoreParam()` 共用同一组谐波，
+  不从 Python 再抄一份。
+- 玩家朝向直接取 `engine.camera.getWorldDirection()`，不用 `game.getPose().yaw` ——
+  boom 相机环绕时两者不一致。
+- 只在 `?world=island` 安装；默认世界的 HUD 一个像素没动。
+- `M` 键切换放大（177 px → 378 px @1280×720）；caption 实时显示 `X/Z` 与提示。
+- 标签做先到先得的矩形碰撞剔除（POI 数组 mandatory 优先），并加描边。
+  默认 177 px 下村口 5 个标签原本叠成一团，修完可读。
+
+### 验证
+- `npx tsc --noEmit` 干净，`npm run build` 通过。
+- `tools/probe-minimap.mjs`（headed + d3d11）：
+  - island ALL PASS——可见、方形 backing store、1094 个非海面采样/49 种颜色、
+    坐标随行走变化、M 键 177→378、console 零错误。
+  - laas ALL PASS——小地图隐藏、console 零错误。
+- 截图：`.shots/minimap_small_20261206_113403.png`、`.shots/minimap_20261206_113147.png`。
+- 没用 `contrast-color()`：那是 newly available 且这里是 canvas 文本；按指南的 text-stroke
+  兜底做描边。canvas-html 是被 modern-web-guidance 网关拦住的 volatile 特性，没碰。

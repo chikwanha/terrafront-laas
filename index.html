@@ -116,6 +116,25 @@
       #stats { position: absolute; right: 18px; top: 16px; text-align: right; font-size: 12px; color: var(--dim); line-height: 1.7; font-variant-numeric: tabular-nums; }
       #stats b { color: var(--ink); }
       #stats .gpu-why { display: inline-block; max-width: 240px; margin-top: 2px; color: #ff9c6e; font-size: 10px; line-height: 1.5; white-space: normal; text-align: right; }
+      /* Island minimap. Top-left but below #errlog, so a WebGPU error message
+       * never covers the map you need to navigate out of the error. */
+      #minimap-wrap {
+        position: absolute; left: 18px; top: 52px;
+        inline-size: clamp(132px, 14%, 190px); aspect-ratio: 1;
+        display: grid; gap: 4px; color: var(--ink);
+      }
+      #minimap-wrap.big { inline-size: clamp(260px, 34%, 380px); }
+      #minimap-wrap.hidden { display: none; }
+      #minimap {
+        display: block; inline-size: 100%; block-size: 100%;
+        border: 1px solid rgba(160, 190, 205, 0.35); border-radius: 8px;
+        background: rgba(9, 20, 27, 0.82);
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+      }
+      #minimap-caption {
+        font: 10px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+        color: var(--dim); text-align: center; font-variant-numeric: tabular-nums;
+      }
       /* Ammo counter, bottom right: the magazine is the big number, the reserve
        * the small one. Colour drifts orange -> red as the mag runs out so a dry
        * trigger is readable in the corner of the eye. */
@@ -327,6 +346,10 @@
 
     <div id="hud" class="hidden">
       <div id="stats"></div>
+      <div id="minimap-wrap" class="hidden">
+        <canvas id="minimap" role="img" aria-label="海岛小地图：海岸、道路、地点与你的位置，按 M 放大">你的位置、道路与地点地图（需要浏览器支持画布）</canvas>
+        <div id="minimap-caption">M 放大 · 北 ↑</div>
+      </div>
       <div id="vitals">
         <div class="hp-label">ARMOR</div>
         <div id="hp-bar"><div id="hp-fill"></div></div>

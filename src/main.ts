@@ -20,6 +20,7 @@ import { buildTerrainScene } from './debug/TerrainScene';
 import { buildScene, registerScene, type WorldContext } from './debug/Scenes';
 import { installTerrafrontGame } from './game/TerrafrontGame';
 import { initDebugPanel } from './client/debugPanel';
+import { installMinimap } from './client/minimap';
 import { installHeightmap } from './shared/heightmap.js';
 import { installObstacles, obstaclesInfo } from './shared/obstacles.js';
 import { setWorld } from './shared/terrain.js';
@@ -132,6 +133,9 @@ async function boot(): Promise<void> {
   game.bindSceneLights();
   // Terrafront's F1 QA panel, adapted to the systems that exist in this build.
   initDebugPanel(game, engine);
+  // Island-only navigation aid. Lives on a 2D canvas, so it adds no WebGPU
+  // pipeline and cannot perturb the default world's HUD.
+  installMinimap(engine, game, params.world);
 
   if (params.cam !== null) {
     const pose = parseCamString(params.cam);

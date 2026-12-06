@@ -234,6 +234,15 @@ export function islandShoreParam(x, z) {
   return rEll * k;
 }
 
+/** Point on the nominal coastline at polar angle theta (x = a·r·cos, z = b·r·sin).
+ *  Same harmonic sum as islandShoreParam, inverted: shore is rEll·k = 1. */
+export function islandShorePoint(theta) {
+  let k = 1;
+  for (const [n, amp, phase] of ISLAND.shore.harmonics) k += amp * Math.sin(n * theta + phase);
+  const r = 1 / k;
+  return [ISLAND.shore.a * r * Math.cos(theta), ISLAND.shore.b * r * Math.sin(theta)];
+}
+
 /** True when (x,z) is inside the nominal coastline (land side). */
 export function islandIsLand(x, z) {
   return islandShoreParam(x, z) < 1;
