@@ -644,6 +644,33 @@ def build_terrain():
     pit = np.exp(-(((X - 700) / 52.0) ** 2 + ((Z + 300) / 44.0) ** 2))
     relief = relief - 13.0 * pit
 
+    # ------------------------------------ 地形让步（第三轮 owner 决定）------
+    # #8a 磨坊塘西侧 x∈[-130,-60]、z∈[95,175] 的 142 m 平地，是 inland_hole
+    # 把负 relief 抬到 0.4 留下的。溢流溪床 148.8 m 悬在这片平地上 5~7 m，
+    # 岸点量出 35°。整片抬到 149 m（relief 7），宽羽化衔接；只抬不削。
+    _fr = np.sqrt(((X + 95.0) / 50.0) ** 2 + ((Z - 135.0) / 60.0) ** 2)
+    _fw = smoothstep(1.25, 0.55, _fr)
+    relief = relief + np.maximum(0.0, 7.0 - relief) * _fw
+
+    # #10 单独削柳湾台地东侧陡坎。台地内部 (d=0) 不动，外围一圈按 10° 径向坡
+    # 分级；湖侧低地只轻抬（w≤0.35），免得把镜湖东岸填平。
+    _ls = next(v for v in SITES if v[0] == "liuwan")
+    _lx, _lz, _lhw, _lhh, _lrot = _ls[2], _ls[3], _ls[4], _ls[5], _ls[6]
+    _lth = np.deg2rad(_lrot)
+    _lu = (X - _lx) * np.cos(_lth) + (Z - _lz) * np.sin(_lth)
+    _lv = -(X - _lx) * np.sin(_lth) + (Z - _lz) * np.cos(_lth)
+    _ld = np.maximum(np.maximum(np.abs(_lu) - _lhw, np.abs(_lv) - _lhh), 0.0)
+    _ltgt = 27.1 + np.tan(np.deg2rad(10.0)) * _ld
+    _lfade = smoothstep(0.0, 6.0, _ld) * (1.0 - smoothstep(35.0, 110.0, _ld))
+    _lw = _lfade * (0.35 + 0.65 * smoothstep(_ltgt - 1.0, _ltgt + 1.0, relief))
+    relief = relief * (1.0 - _lw) + _ltgt * _lw
+
+    # #8b 湖口：湖面 162 m 到溪床 156 m 原本只在 4 m 内落差（两个岸点量到
+    # 47°/42°）。把湖口一圈削成 graded 出水口（ALT 157.5），湖缘随之小幅外扩。
+    _orr = np.sqrt(((X - 25.0) / 70.0) ** 2 + ((Z - 485.0) / 45.0) ** 2)
+    _ow = smoothstep(1.0, 0.4, _orr)
+    relief = relief - np.maximum(0.0, relief - 15.5) * _ow
+
     # 内陆不积水：除主河与潮汐汊外，低于 0.4 m 抬回 0.4 m（必须在 ALT 之前）
     inland_hole = ((s < 0.94) & (relief < 0.4) & (rd > half_w) & (cd > creek_w)
                     & (~delta_mask))
