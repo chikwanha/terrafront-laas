@@ -1,9 +1,9 @@
 /** Island minimap — north-up 2D canvas inside the Terrafront HUD.
  *
- * Static layer (coast, lake, roads, POIs) is drawn once into an offscreen
- * canvas; the per-frame pass only blits it and draws the player arrow. Nothing
- * here touches the WebGPU renderer — a 2D canvas is enough and cannot add a
- * lazy pipeline compile mid-play.
+ * The island is the DEFAULT map with a sea cut around it, not the parked
+ * Python-baked island. Its old POIs/roads/lake would all sit in the wrong
+ * place, so the static layer is just the real shoreline from
+ * tools/make-coast-island.mjs. One offscreen canvas, one blit per frame.
  *
  * Only installed for ?world=island. The default world keeps its HUD untouched.
  */
@@ -12,27 +12,10 @@ import { Vector3 as Vec3 } from 'three';
 import type { Engine } from '../core/Engine';
 import type { WorldId } from '../core/Params';
 import type { TerrafrontGame } from '../game/TerrafrontGame';
-import {
-  ISLAND, POI, ROADS, islandShorePoint, resampleSpline,
-} from '../shared/island.js';
+import { ISLAND_COASTLINE } from '../shared/island-coast.js';
 
-const ROAD_COLORS: Record<string, string> = {
-  main: '#e0c69a',
-  dirt: '#b79a70',
-  trail: '#86a079',
-  path: '#7b8b73',
-};
-
-/** The two mirror basins of 镜湖, from operation_ebbtide §3.7. */
-const LAKE_BASINS: Array<[number, number, number, number, number]> = [
-  [-120, 665, 205, 150, 18],
-  [75, 615, 175, 130, -9],
-];
-
-const LABELED = new Set([
-  'village', 'gate', 'pier', 'radio', 'lighthouse', 'liuwan', 'shitan',
-  'windmill', 'airfield', 'temple', 'mangrove',
-]);
+/** Map half-extent in metres. Shore radius is 420–512 m; 600 leaves sea rim. */
+const MAP_HALF = 600;
 
 export function installMinimap(engine: Engine, game: TerrafrontGame, world: WorldId): void {
   if (world !== 'island') return;
@@ -62,76 +45,30 @@ export function installMinimap(engine: Engine, game: TerrafrontGame, world: Worl
     bctx.fillStyle = '#0b1a22';
     bctx.fillRect(0, 0, cssSize, cssSize);
 
+    // The boundary IS the coast: one filled polygon, straight from the same
+    // radii the heightmap cutter used. No POIs or roads from the parked island.
     bctx.beginPath();
-    for (let i = 0; i <= 240; i++) {
-      const [x, z] = islandShorePoint((i / 240) * Math.PI * 2);
-      const [px, py] = toMap(x, z);
-      if (i === 0) bctx.moveTo(px, py);
+    for (const [deg, r] of ISLAND_COASTLINE) {
+      const a = (deg * Math.PI) / 180;
+      const [px, py] = toMap(r * Math.cos(a), r * Math.sin(a));
+      if (deg === 0) bctx.moveTo(px, py);
       else bctx.lineTo(px, py);
     }
     bctx.closePath();
     bctx.fillStyle = '#27382c';
     bctx.fill();
-    bctx.lineWidth = 1;
+    bctx.lineWidth = 1.5;
     bctx.strokeStyle = '#7e9d86';
     bctx.stroke();
 
-    // Lake + mill pond. Ellipses are the design basins, not a mask readback —
-    // close enough for navigation, and no terrain data has to reach the client.
-    for (const [cx, cz, hw, hh, rot] of LAKE_BASINS) {
-      const [px, py] = toMap(cx, cz);
-      bctx.save();
-      bctx.translate(px, py);
-      bctx.rotate((-rot * Math.PI) / 180);
+    // 200 m range rings, a cheap sense of distance without fake landmarks.
+    bctx.strokeStyle = 'rgba(160, 190, 170, 0.28)';
+    bctx.lineWidth = 1;
+    for (const r of [200, 400]) {
+      const [cx, cy] = toMap(0, 0);
       bctx.beginPath();
-      bctx.ellipse(0, 0, hw * scale, hh * scale, 0, 0, Math.PI * 2);
-      bctx.fillStyle = '#1d4a60';
-      bctx.fill();
-      bctx.restore();
-    }
-    {
-      const [px, py] = toMap(-34, 130);
-      bctx.beginPath();
-      bctx.ellipse(px, py, 26 * scale, 18 * scale, 0, 0, Math.PI * 2);
-      bctx.fillStyle = '#1d4a60';
-      bctx.fill();
-    }
-
-    for (const road of ROADS) {
-      const pts = resampleSpline(road.pts, 16);
-      bctx.beginPath();
-      pts.forEach(([x, z], i) => {
-        const [px, py] = toMap(x, z);
-        if (i === 0) bctx.moveTo(px, py);
-        else bctx.lineTo(px, py);
-      });
-      bctx.lineWidth = road.kind === 'main' ? 2 : 1;
-      bctx.strokeStyle = ROAD_COLORS[road.kind] ?? '#9aa7a0';
+      bctx.arc(cx, cy, r * scale, 0, Math.PI * 2);
       bctx.stroke();
-    }
-
-    const placed: Array<[number, number, number, number]> = [];
-    bctx.font = '9px ui-monospace, SFMono-Regular, Menlo, monospace';
-    for (const p of POI) {
-      const [px, py] = toMap(p.x, p.z);
-      bctx.beginPath();
-      bctx.arc(px, py, p.kind === 'mandatory' ? 2.8 : 2.2, 0, Math.PI * 2);
-      bctx.fillStyle = p.kind === 'nest' ? '#ff8a5c' : p.kind === 'mandatory' ? '#ffd79a' : '#a8cdda';
-      bctx.fill();
-      if (!big && !LABELED.has(p.id)) continue;
-      // First come, first served: POI is ordered mandatory-first. Without this
-      // the village cluster at (0,0) overprints itself into an unreadable blob
-      // at the default 177 px size.
-      const tw = bctx.measureText(p.name).width;
-      const box: [number, number, number, number] = [px + 3, py - 11, tw, 11];
-      if (placed.some(([x, y, w, h]) => box[0] < x + w && box[0] + box[2] > x
-        && box[1] < y + h && box[1] + box[3] > y)) continue;
-      placed.push(box);
-      bctx.strokeStyle = 'rgba(6, 14, 19, 0.92)';
-      bctx.lineWidth = 2;
-      bctx.strokeText(p.name, box[0], py - 3);
-      bctx.fillStyle = '#dce8ec';
-      bctx.fillText(p.name, box[0], py - 3);
     }
 
     bctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
@@ -151,7 +88,7 @@ export function installMinimap(engine: Engine, game: TerrafrontGame, world: Worl
     }
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     cssSize = css;
-    scale = css / ISLAND.worldSize;
+    scale = css / (2 * MAP_HALF);
     canvas.width = back.width = Math.round(css * dpr);
     canvas.height = back.height = Math.round(css * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);

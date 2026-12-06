@@ -305,7 +305,7 @@ export class PostStack {
       //
       // ISLAND: no boundary at all. The island's edge is its coastline and the
       // open sea beyond it, so a radial fog card at PLAY_RADIUS (470 m) would
-      // wall off most of a 3.6 km island. `isIslandWorld()` is read per frame
+      // sit inside the shoreline and read as a wall. `isIslandWorld()` is read per frame
       // because the preset is installed at boot, after this module is built.
       const camR = this.focusRadius > 0
         ? this.focusRadius

@@ -2806,3 +2806,47 @@ owner 实机试玩后的结论：**岛屿地图很多 bug、效果不好，暂�
   不要凭"效果不好"四个字自行重做地形。
 - 两个本地服务保持现状：8791（`WORLD=island`）与 8792（默认世界）都还在跑，不动它们；
   需要释放资源时单独决定。
+
+## 2026-12-06 · 改用「默认图副本 + 海岸边界」的新岛
+
+owner 决定弃置 Python 烘焙岛后，改为：拷贝默认地图 → 在副本上改成岛屿 → 边界以海岸为准。
+
+### 为什么必须削地形
+
+默认图**不是岛**：采样 `laas-heightmap.bin`，r=560 的 72/72 个方向全是干地，
+35 个方向直到 r=2000 都找不到海；径向高程 180–320 m，连统一海平面都没有。
+所以"改成岛屿"只能是在副本上削出一圈海，不是换个开关。
+
+### 做法（`tools/make-coast-island.mjs`）
+
+- `R_IN=360` 以内 **逐位复制**默认图（探针实测 5 个 texel 中心最大差 0.0000 m）。
+- `R_OUT=600` 以外床面压到 `SEA-8=167 m`、水面设为 `SEA=175 m`（8 m 深，远大于 WALK_DEPTH 1.5）。
+- 中间用 smoothstep 过渡，避免环形悬崖。海岸半径实测 **420–512 m**（72/72 方向闭合，r=700 全深水）。
+- 海岸半径同时输出成 `src/shared/island-coast.js`，小地图不再 fetch 20 MB 的 bin。
+
+### 边界确实按海岸走
+
+- 客户端 `clampToWorld()` 的 island 分支本来就用深水回拉，不动；`PostStack` 的 island 边界雾本来就是关的，不动。
+- 服务端 `spawnPoint()`（限 300 m）和敌人环（310–414 m）本来就按干地判定，且都在最近岸线（420 m）以内 —— **只更新了注释，没改逻辑**。
+- 探针实测：24/24 方向的外海点被拉回岸内；`(700,0) → (438,0)`，不是 470 m 圆盘。
+
+### 小地图适配
+
+旧岛的 POI / 道路 / 镜湖 / 磨坊塘图层在新图上全部错位，已删。
+现在静态层只有真实海岸多边形 + 200/400 m 距离圈；`MAP_HALF=600`，scale 不再用 `worldSize=4096`
+（旧岛半径 1800 m，新岛半径 460 m，沿用旧 scale 会让岛只占图幅 22%）。
+
+### 验证
+
+- `npx tsc --noEmit` 干净，`npm run build` 通过。
+- `probe-island-boot.mjs` island **ALL PASS**：中心逐位副本、全向海岸拉回、出生点干地、帧循环、console 零错误。
+- `probe-island-boot.mjs` laas **ALL PASS**：bin↔GPU 漂移 0.0583 m = 改动前基线，默认世界零回归。
+- `probe-minimap.mjs` island **ALL PASS**（925 非海面采样、22 色、坐标随行走变化、M 177→378）。
+- 截图：`.shots/coast_island_minimap_20261206_120827.png`、`.shots/coast_shore_20261206_121156.png`（山体直接入海，海面正常，无环形断崖）。
+- 8791 已用 `PORT=8791 WORLD=island` 重启（PID 5352），服务端与客户端读同一张新 bin。
+
+### 注意
+
+- `tools/verify_island.mjs` 的 14 项判据属于**已弃置的 Python 岛**（面积/镜湖/溢流溪/跑道/台地），
+  对新岛不适用，别再拿它当 Gate。新岛的自动判据是 `probe-island-boot.mjs`。
+- 重做地形后必须 `node tools/make-coast-island.mjs` 同时刷新 bin 和 `island-coast.js`，否则小地图海岸与实际不符。

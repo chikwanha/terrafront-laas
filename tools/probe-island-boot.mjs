@@ -2,12 +2,13 @@
  * probe-island-boot.mjs — M0 acceptance: `?world=island` boots into the island,
  * and `/` still boots the default LAAS world unchanged.
  *
- * WORLD=island checks that the BAKED heightfield actually reaches the GPU and
- * the CPU:
+ * WORLD=island now boots a COPY of the default map with a sea cut around it
+ * (the earlier Python-baked island was parked). Checks:
  *   - no console errors / pageerrors
- *   - the engine reports a heightfield whose res matches the bin header
- *   - terrainHeight() at known POIs matches the design elevations
- *   - the player spawns on dry ground inside the island
+ *   - the engine reports a heightfield whose res/simRes match the bin
+ *   - the centre is byte-identical to laas-heightmap.bin (it IS a copy)
+ *   - all bearings meet deep water and clampToWorld pulls back from the sea
+ *   - the player spawns on dry ground inside the coast
  *   - the frame loop is actually advancing
  *
  * WORLD=laas is the no-regression check for the default world: it must load
@@ -25,7 +26,10 @@
  * A run that boots on a software adapter reports "0 errors" while the game loop
  * never starts, which is a false negative, not a pass.
  */
+import fs from 'node:fs';
 import { chromium } from 'playwright';
+import { installHeightmap } from '../src/shared/heightmap.js';
+import { setWorld, clampToWorld } from '../src/shared/terrain.js';
 
 const BASE = process.env.BASE ?? 'http://127.0.0.1:8791';
 const WORLD = process.env.WORLD ?? 'island';
@@ -111,12 +115,10 @@ try {
   say(Boolean(hf), 'renderer heightfield exists');
   if (hf) {
     say(hf.res === 2048, `heightfield res 2048 (got ${hf.res})`);
-    // The two worlds are told apart by simRes: the island bake is 2048/2048,
-    // the default LAAS map is 2048/1024. If a future refactor ever makes the
-    // island silently fall back to the default bin, this is the line that
-    // catches it.
-    const wantSim = WORLD === 'island' ? 2048 : 1024;
-    say(hf.simRes === wantSim, `simRes ${wantSim} (got ${hf.simRes}) — ${WORLD} 高度图`);
+    // Both worlds now share the same 2048/1024 grid: the island is a copy of
+    // the default map. simRes alone can no longer tell them apart; the island
+    // branch below proves difference by sampling the cut sea and the centre.
+    say(hf.simRes === 1024, `simRes 1024 (got ${hf.simRes}) — ${WORLD} 高度图`);
     say(hf.hasWater && hf.hasBiome && hf.hasFields && hf.hasNormal && hf.hasNoise && hf.hasFar,
       'all derived maps built (water/biome/fields/normal/noise/farWater)');
     say(hf.cpuLen === hf.res * hf.res, 'CPU mirror matches res²');
@@ -183,41 +185,48 @@ try {
       say(r < 470, `默认世界出生点在 PLAY_RADIUS 470 内 (r=${r.toFixed(0)})`);
     }
   } else {
-    // Sample the same points the baker printed, through the RENDERER's CPU
-    // mirror. (Do not import /src/shared/terrain.js from the page: the probe runs
-    // against the built dist, where that path does not exist and the 404 comes
-    // back as a MIME-type console error.)
-    const samples = await page.evaluate(() => {
-      const pts = [
-        ['松溪村', 0, 0, 147.5],
-        ['柳湾村', 330, 575, 169.1],
-        ['石塘村', 600, -170, 170.5],
-        ['风车山', -620, 720, 207.1],
-        ['林中神殿', -820, -400, 176.5],
-        // 机场随 owner 的"西移 100 m"决定从 (840,-450) 挪到 (740,-450)，
-        // 目标高程也随新位置的地形变成 163.2。
-        ['简易机场', 740, -450, 163.2],
-        ['镜湖心', -20, 640, 158.0],
-      ];
-      const hfDbg = window.__laasDbg?.engine?.heightfield;
-      return pts.map(([name, x, z, want]) => ({
-        name,
-        x,
-        z,
-        want,
-        got: hfDbg?.heightAtCpu?.(x, z) ?? null,
-        water: hfDbg?.waterYAtCpu?.(x, z) ?? null,
-      }));
-    });
+    // The centre must be a byte-for-byte copy of the default map. Sample the
+    // renderer's CPU mirror (fromBaked uploads raw heights, so this really is
+    // exact) against raw texel floats read from laas-heightmap.bin in Node.
+    const dflt = fs.readFileSync('public/terrain/laas-heightmap.bin');
+    const dres = dflt.readUInt32LE(12);
+    const dws = dflt.readFloatLE(20);
+    // Sample at texel CENTRES: heightAtCpu() bilinearly interpolates, while
+    // the file holds one float per texel. Comparing a texel centre against a
+    // nearest-neighbour read elsewhere reports a false ~2 m "difference".
+    const centreIdx = [[1024, 1024], [1084, 984], [924, 1124], [1162, 1024], [944, 944]];
+    const centre = centreIdx.map(([i, j]) => [
+      ((i + 0.5) / dres) * dws - dws / 2,
+      ((j + 0.5) / dres) * dws - dws / 2,
+    ]);
+    const want = centreIdx.map(([i, j]) => dflt.readFloatLE(40 + (j * dres + i) * 4));
+    const got = await page.evaluate((pts) => pts.map(([x, z]) =>
+      window.__laasDbg?.engine?.heightfield?.heightAtCpu?.(x, z) ?? null), centre);
     let worst = 0;
-    for (const s of samples) {
-      const ok = s.got !== null && Math.abs(s.got - s.want) <= 0.5;
-      worst = Math.max(worst, Math.abs((s.got ?? 0) - s.want));
-      say(ok, `${s.name} (${s.x},${s.z}) 高程 ${s.got?.toFixed?.(1)} (设计 ${s.want})`);
-    }
-    console.log(`[probe] 最大高程误差 ${worst.toFixed(2)} m`);
+    centre.forEach(([x, z], k) => {
+      worst = Math.max(worst, got[k] === null ? Infinity : Math.abs(got[k] - want[k]));
+    });
+    say(worst <= 0.01, `中心地形是默认图的逐位副本 (${centre.length} 点，最大差 ${worst.toFixed(4)} m)`);
 
-    // Where did the player end up? Must be dry land, inside the island.
+    // Boundary rule: install the same bin in this process and check the shore.
+    // (Do NOT try to import /src/shared/terrain.js from the browser page — the
+    // probe runs against dist, where that path 404s as a MIME-type console error.)
+    const islandBin = fs.readFileSync('public/terrain/island-heightmap.bin');
+    installHeightmap(islandBin);
+    setWorld('island');
+    let deepBearings = 0;
+    for (let deg = 0; deg < 360; deg += 15) {
+      const a = deg * Math.PI / 180;
+      const x = 700 * Math.cos(a), z = 700 * Math.sin(a);
+      const [cx, cz] = clampToWorld(x, z, 10);
+      if (Math.hypot(cx, cz) < 600) deepBearings++;
+    }
+    say(deepBearings === 24, `全向海岸把外海拉回岸内 (${deepBearings}/24)`);
+    const [bx, bz] = clampToWorld(700, 0, 10);
+    say(Math.hypot(bx, bz) < 600 && Math.hypot(bx, bz) > 200,
+      `外海 (700,0) → (${bx.toFixed(0)}, ${bz.toFixed(0)})，不是 470 m 圆盘`);
+
+    // Where did the player end up? Must be dry land, inside the coast.
     const pose = await page.evaluate(() => window.__laas?.getPose?.() ?? null);
     console.log('[probe] pose:', JSON.stringify(pose));
     if (pose) {
@@ -232,7 +241,7 @@ try {
       const dry = inside.ground !== null && inside.ground > inside.water + 0.05;
       say(dry, `出生点 (${p[0].toFixed(0)}, ${p[2].toFixed(0)}) 是干地 `
         + `(地面 ${inside.ground?.toFixed?.(1)} / 水面 ${inside.water?.toFixed?.(1)})`);
-      say(Math.hypot(p[0], p[2]) < 1800, '出生点在岛内');
+      say(Math.hypot(p[0], p[2]) < 600, '出生点在海岸内');
     }
   }
 

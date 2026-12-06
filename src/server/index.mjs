@@ -221,8 +221,11 @@ function broadcastTime() {
  *  line) and pushed clear of trunks/rocks. If 64 draws cannot honour the
  *  clearance (crowded island), the best-scoring draw wins instead of failing. */
 function spawnPoint() {
-  // P268: stay well inside the disc AND inside the boundary-mist start
-  // (PLAY_RADIUS − 150): a spawn that opens inside the fog band reads as a bug.
+  // P268: a safe inner ring, not the world boundary. For WORLD=island the
+  // boundary is the coastline (clampToWorld pulls back out of deep water) and
+  // this ring sits ~120 m inside the nearest shore; for WORLD=laas it also
+  // stays inside the old disc's fog band. Dry-land rejection below is what
+  // actually keeps a spawn out of the water, so no per-world branch is needed.
   const lim = PLAY_RADIUS - 170;
   let best = null;
   let bestScore = -1;
