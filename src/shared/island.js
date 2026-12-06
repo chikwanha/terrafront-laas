@@ -86,7 +86,7 @@ export const REEFS = [
  */
 export const ROADS = [
   { id: 'north', name: '北线·湖东公路', kind: 'main', halfWidth: 2.25, speedMul: 1.05, cover: 0.0,
-    pts: [[0, 110], [150, 360], [255, 470], [330, 575], [330, 690], [250, 790], [199, 793], [193, 787], [199, 775], [187, 775], [97, 865], [91, 865], [0, 935], [0, 1030]] },
+    pts: [[0, 110], [255, 470], [330, 575], [330, 640], [250, 790], [0, 935], [0, 1030]] },
   { id: 'east', name: '东线·崖下公路', kind: 'main', halfWidth: 2.0, speedMul: 1.05, cover: 0.0,
     pts: [[24, 4], [163, 7], [229, 73], [470, 40], [560, -60], [600, -170], [700, -300], [740, -450], [700, -560], [400, -620], [110, -640]] },
   { id: 'south', name: '南线·河口路', kind: 'main', halfWidth: 2.0, speedMul: 1.05, cover: 0.0,
@@ -104,7 +104,7 @@ export const ROADS = [
   { id: 'seacave', name: '海蚀洞小径', kind: 'path', halfWidth: 0.75, speedMul: 0.85, cover: 0.5,
     pts: [[948, 30], [1050, -60], [1150, -200]] },
   { id: 'karst', name: '溶洞小径', kind: 'path', halfWidth: 0.75, speedMul: 0.85, cover: 0.6,
-    pts: [[330, 690], [307, 715], [307, 787], [319, 799], [300, 900]] },
+    pts: [[330, 640], [331, 655], [283, 703], [277, 841], [289, 853], [289, 889], [301, 901]] },
   { id: 'shitan', name: '石塘村道', kind: 'dirt', halfWidth: 1.5, speedMul: 0.95, cover: 0.4,
     pts: [[560, -60], [600, -170]] },
 ];
@@ -118,6 +118,25 @@ export const ROADS = [
  * ≤ 24 m, MUST have a skylight, and a 12 × 8 m apron (slope ≤ 10°) outside.
  * `dir` is the heading the mouth faces, in degrees.
  */
+/**
+ * Overflow creek (溢流溪), lake → village. Carved INTO the heightmap by
+ * `tools/island_map.py`, unlike the roads.
+ *
+ * This used to live as two independent copies — one in island_map.py, one
+ * hardcoded inside verify_island.mjs — and they drifted: re-routing the creek
+ * in the baker left the checker measuring the old bed, so #8 reported an
+ * identical 47.1° across two bakes. `island_map.py` still carries its own copy
+ * (the baker is standalone Python); keep the two in sync and treat THIS one as
+ * the source of truth for anything on the JS side.
+ */
+export const OVERFLOW_CREEK = [
+  [30, 500], [-10, 410], [-50, 344], [-58, 272], [-46, 202], [-34, 132],
+  [-38, 66], [-44, 10], [-46, -18], [-36, -40], [-26, -58], [-20, -76],
+];
+
+/** Mill pond (磨坊塘) — a widening of the overflow creek, not a separate basin. */
+export const MILL_POND = { x: -34, z: 130, hw: 26, hh: 18 };
+
 export const CAVES = [
   { id: 'seacave', name: '东崖海蚀洞', x: 1150, z: -200, depth: 16, dir: 250, w: 12, h: 8,
     nest: { ghoul: 8, bloater: 2 }, corridor: 'eastcliff' },

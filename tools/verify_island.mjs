@@ -12,7 +12,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  CAVES, CORRIDORS, FIELDS, ISLAND, POI, ROADS, SITES,
+  CAVES, CORRIDORS, FIELDS, ISLAND, POI, ROADS, SITES, OVERFLOW_CREEK,
   insideRect, polylineDistance, resampleSpline,
 } from '../src/shared/island.js';
 
@@ -266,8 +266,7 @@ check('3', '主河连通：村坞 (0,−34) → 口外 (0,−1450)',
   const ok = connected([40, 466], [-8, -32], 0.5);
   // Bank walkability: sample perpendicular to the creek's local direction, not
   // along +x (the creek meanders, so a fixed x offset drifts onto the bed).
-  const creek = resampleSpline([[30, 500], [-10, 410], [-58, 344], [-72, 272], [-66, 202],
-    [-58, 132], [-52, 66], [-52, 10], [-46, -18], [-36, -40], [-26, -58], [-20, -76]], 6);
+  const creek = resampleSpline(OVERFLOW_CREEK, 6);
   let worst = 0;
   for (let i = 1; i < creek.length - 1; i++) {
     const [x, z] = creek[i];
