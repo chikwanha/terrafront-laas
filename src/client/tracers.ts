@@ -385,7 +385,7 @@ const quadGeo = new PlaneGeometry(1, 1);
 
 /** Local result object: `shotOut` is shared with main.ts and must not be
  *  clobbered from inside the render loop. */
-const hitOut = { dist: 0, target: 0, head: false, kind: 0, x: 0, y: 0, z: 0, hx: 0, hy: 0, hz: 0, nx: 0, ny: 0, nz: 0 };
+const hitOut = { dist: 0, target: 0, head: false, zone: 1, mult: 1, kind: 0, x: 0, y: 0, z: 0, hx: 0, hy: 0, hz: 0, nx: 0, ny: 0, nz: 0 };
 
 export class Tracers {
   readonly group = new Group();

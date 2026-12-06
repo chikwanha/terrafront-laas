@@ -84,7 +84,7 @@ import { initGameRecorder } from '../client/recorder.js';
 import { Controls } from '../client/input.js';
 import { Tracers, type FlightTarget } from '../client/tracers.js';
 import { BulletHoles } from '../client/bulletHoles.js';
-import { EnemyAvatar } from '../client/enemyAvatar.js';
+import { EnemyFleet } from '../client/enemyFleet.js';
 import { audio } from '../client/audio.js';
 import { registerLight } from '../client/lightRegistry.js';
 
@@ -105,11 +105,23 @@ const wrapPi = (a: number): number => {
 const NET_DEAD_ZONE = 0.10;
 
 export interface TerrafrontGame {
+  /** P300: called once boot + all warmups finished. Until then the start card
+   *  is inert and the room holds no body for this client. */
+  setClientReady(): void;
   /** LAAS scene has finished building — register its lights for avatars. */
   bindSceneLights(): void;
   update(dt: number): void;
+  /** God-mode camera owns the pose: skip the third-person boom so the LOD /
+   *  streaming systems that run after game.update() read the flying camera. */
+  setFreeCam(on: boolean): void;
   setPose(p: [number, number, number], yaw?: number, pitch?: number): void;
   getPose(): { p: [number, number, number]; yaw: number; pitch: number; fov: number };
+  /** P298: every OTHER body the authority broadcasts, in world xz, plus whether
+   *  it is still up. Read from the snapshot (`net.players`) rather than the
+   *  smoothed avatars so a minimap dot never trails the body it stands for by a
+   *  frame of lerp. Allocates a small array per call — the minimap asks once a
+   *  frame and a session has a handful of peers. */
+  peers(): { id: number; x: number; z: number; alive: boolean }[];
   lowCarry(on?: boolean): boolean;
   /** P291: render all four guns once behind the boot overlay so their WebGPU
    *  pipelines are compiled before the player can swap. */
@@ -243,7 +255,26 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   // armour, ammo and the crosshair were painted around the menu before the
   // player ever pressed play. The HUD belongs to the click, not to the socket.
   let entered = false;
+  /**
+   * P300: the room only gets a body once the client says it can render. The
+   * click is still what asks for it — the server never adds a player on socket
+   * open any more (see server `waiting`), so a slow machine no longer spends a
+   * minute as an untouchable statue that everyone can see and shoot.
+   *
+   * The card stays clickable at ANY time on purpose: probes and tooling click
+   * `#play` to dismiss the menu and expect it gone immediately, and the boot
+   * overlay (z 25) already hides the card from real players while loading. A
+   * click before boot finishes simply arms the request; `setClientReady()`
+   * fires it when the warmups are done.
+   */
+  let clientReady = false;
+  let wantEnter = false;
+  const tryEnter = (): void => {
+    if (clientReady && wantEnter) net.enter();
+  };
+  playBtn.textContent = '加载中…';
   playBtn.addEventListener('click', () => {
+    wantEnter = true;
     entered = true;
     audio.warm();
     overlay.classList.add('hidden');
@@ -253,6 +284,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       const lock = (renderer.domElement as HTMLCanvasElement).requestPointerLock?.() as unknown as Promise<void> | undefined;
       lock?.catch?.(() => { /* iframe / preview may refuse; canvas click retries */ });
     }
+    tryEnter();
     toast(controls.touchMode
       ? '左摇杆走 · 右摇杆瞄 · 按钮开火/机瞄'
       : 'WASD 走 · 鼠标瞄准 · 左键开火 · 右键机瞄');
@@ -327,7 +359,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   const remotes = new Map<number, {
     avatar: Avatar; x: number; y: number; z: number; yaw: number; px: number; pz: number;
   }>();
-  const mobs = new Map<number, { avatar: EnemyAvatar; x: number; y: number; z: number; yaw: number }>();
+  // P360: the mob population is instanced, so the game loop no longer owns a
+  // per-enemy avatar record. `EnemyFleet` keeps interpolation and slot reuse.
+  const mobs = new EnemyFleet();
+  scene.add(mobs.group);
   const tracers = new Tracers();
   tracers.setCamera(camera);
   scene.add(tracers.group);
@@ -360,6 +395,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   const camShake = makeCameraShake();
   let bobPhase = 0;
   let camDistSmooth = cameraSettings.hipBoom ?? 3.4;
+  /** True while the F1 god-mode rig owns the camera. The boom must not write
+   *  camera.position, otherwise every LOD/streaming pass later in the frame
+   *  solves against the BODY and the free camera sees the wrong tile ring. */
+  let freeCam = false;
 
   // Wading interaction field. A local 32 m height+foam patch follows the body:
   // the legs stamp a capsule along the path travelled each frame (wake), and
@@ -485,9 +524,26 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   // ---------------------------------------------------------------- network
   const net = new Net();
   net.connect();
-  net.onWelcome = (id) => {
+  /**
+   * P300: the socket opens during boot, but the room does not hold a body for
+   * us until `enter()` — see Net.enter(). `hello` only tells us where we WILL
+   * land, so the menu camera looks at that spot instead of the world origin
+   * (open water on this island).
+   */
+  net.onHello = (msg) => {
+    const s = msg.spawn;
+    if (Array.isArray(s) && s.length === 3 && s.every(Number.isFinite)) {
+      me.x = s[0];
+      me.y = s[1];
+      me.z = s[2];
+    }
+  };
+  net.onWelcome = (id, spawn) => {
     if (entered) hud.classList.remove('hidden');
     toast('已连接房间');
+    // The body may have been moved between hello and enter (fresh spawn
+    // clearance), and the first snapshot has not arrived yet — trust the
+    // packet's own spawn over a possibly-absent snapshot row.
     const truth = net.players.get(id);
     if (truth) {
       me.x = truth.x;
@@ -495,6 +551,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       me.z = truth.z;
       poseYaw = truth.yaw;
       controls.yaw = truth.yaw;
+    } else if (Array.isArray(spawn) && spawn.length === 3 && spawn.every(Number.isFinite)) {
+      me.x = spawn[0];
+      me.y = spawn[1];
+      me.z = spawn[2];
     }
   };
   net.onTime = (msg) => {
@@ -530,10 +590,13 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       hitTimer = 0.12;
       hitmark.style.opacity = '1';
     }
-    mobs.get(msg.id)?.avatar.hit();
+    mobs.hit(msg.id);
   };
   net.onMobDown = (msg) => {
     if (msg.by === net.id) toast('击杀 +1');
+  };
+  net.onMobAttack = (msg) => {
+    mobs.attack(msg.id);
   };
   net.onAmmo = (msg) => {
     if (msg.w) setWeaponType(msg.w);
@@ -1510,46 +1573,13 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
         }
       }
     }
-    for (const [id, m] of net.mobs) {
-      let mob = mobs.get(id);
-      if (!mob) {
-        const avatar = new EnemyAvatar(id);
-        scene.add(avatar.group);
-        mob = { avatar, x: m.x, y: m.y, z: m.z, yaw: m.yaw };
-        mobs.set(id, mob);
-      }
-      const mobK = 1 - Math.exp(-dt * 13);
-      const dx = m.x - mob.x;
-      const dz = m.z - mob.z;
-      mob.x += dx * mobK;
-      mob.y += (m.y - mob.y) * mobK;
-      mob.z += dz * mobK;
-      const speed = Math.hypot(dx, dz) * mobK / Math.max(dt, 0.001);
-      if (speed > 0.05) {
-        const travelYaw = Math.atan2(-dx, -dz);
-        let dy = travelYaw - mob.yaw;
-        while (dy > Math.PI) dy -= Math.PI * 2;
-        while (dy < -Math.PI) dy += Math.PI * 2;
-        mob.yaw += dy * mobK;
-      } else {
-        let dy = m.yaw - mob.yaw;
-        while (dy > Math.PI) dy -= Math.PI * 2;
-        while (dy < -Math.PI) dy += Math.PI * 2;
-        mob.yaw += dy * mobK;
-      }
-      mob.avatar.setPose(mob.x, mob.y, mob.z,
-        mob.yaw, speed, dt, m.alive);
-    }
+    // P360: the whole mob population is one instanced draw. Interpolation and
+    // slot reuse live in `EnemyFleet`, so this is the only mob call per frame.
+    mobs.sync(net.mobs, dt);
     for (const id of [...remotes.keys()]) {
       if (!net.players.has(id)) {
         scene.remove(remotes.get(id)!.avatar.group);
         remotes.delete(id);
-      }
-    }
-    for (const id of [...mobs.keys()]) {
-      if (!net.mobs.has(id)) {
-        scene.remove(mobs.get(id)!.avatar.group);
-        mobs.delete(id);
       }
     }
 
@@ -1560,6 +1590,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
 
     // Third-person boom. The shot ray uses the original fixed depths; the
     // rendered boom uses cameraSettings, exactly like the source game.
+    // God mode skips this entirely: freeFly runs after game.update, so if the
+    // boom writes the camera here, tiles/forests/grass (which run between the
+    // two) always solve their LOD around the BODY, never the flying camera.
+    if (!freeCam) {
     const camSpeed = mySpeed;
     const sprintMix = Math.min(1, Math.max(0, (camSpeed - PLAYER_SPEED) / (PLAYER_SPEED * (SPRINT_MULT - 1))));
     const sprintEase = sprintMix * sprintMix * (3 - 2 * sprintMix);
@@ -1594,11 +1628,14 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
         break;
       }
     }
-    // P278b boundary mist keys off the BODY radius, not the boom camera: the
+    // P278b boundary mist keys off the BODY, not the boom camera: the
     // camera trails up to ~5 m behind the shoulder, so a camera-based ramp made
     // the same spot read 86 % looking outward and 100 % looking inward.
+    // P297: the bound is the ±PLAY_HALF square, so the number is Chebyshev
+    // distance (max of |x|,|z|) — a radius would fire the fog 792 m early on
+    // the diagonals.
     if (engine.post) {
-      engine.post.focusRadius = Math.hypot(me.x, me.z);
+      engine.post.focusRadius = Math.max(Math.abs(me.x), Math.abs(me.z));
       // P343: the local torch's shaft is a screen-space term in the composite
       // now (see PostStack.setTorchBeam). Same apex / axis / half-angle / throw
       // the SpotLight carries, so shaft and pool cannot drift apart.
@@ -1648,6 +1685,14 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     const camRoll = camShake.roll + camBob.roll;
     if (camRoll) camera.rotateZ(camRoll);
     camera.updateMatrixWorld();
+    } else if (engine.post) {
+      // Boundary mist follows the flying camera, not the parked body.
+      // P297: square bound → Chebyshev distance, same as the grounded branch.
+      engine.post.focusRadius = Math.max(
+        Math.abs(camera.position.x),
+        Math.abs(camera.position.z),
+      );
+    }
 
     // Listener last: matrixWorld is final now, so azimuth/up are exact for the
     // sounds that were fired earlier in this same frame.
@@ -1657,12 +1702,23 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   };
 
   const game: TerrafrontGame = {
+    /** P300: boot + every warmup finished — the room may now be asked for a
+     *  body, and a click that happened during loading is finally sent. */
+    setClientReady: () => {
+      if (clientReady) return;
+      clientReady = true;
+      playBtn.textContent = '进入战场';
+      tryEnter();
+    },
     bindSceneLights: () => {
       scene.traverse((obj: any) => {
         if (obj?.isLight && obj !== (meAvatar as any).torchSpot) registerLight(obj);
       });
     },
     update,
+    setFreeCam: (on) => {
+      freeCam = on;
+    },
     setPose: (p, y, pitch) => {
       me.x = p[0];
       me.y = p[1];
@@ -1681,6 +1737,15 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       pitch: controls.pitch,
       fov: camera.fov,
     }),
+    peers: () => {
+      const out: { id: number; x: number; z: number; alive: boolean }[] = [];
+      for (const p of net.players.values()) {
+        // net.id is OUR socket; the snapshot holds everyone including us.
+        if (p.id === net.id) continue;
+        out.push({ id: p.id, x: p.x, z: p.z, alive: p.alive });
+      }
+      return out;
+    },
     lowCarry: (on) => {
       if (typeof on === 'boolean') lowCarryForce = on;
       return lowCarryForce ?? wallHolstered;
@@ -1736,15 +1801,12 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     // time a zombie is drawn. Put one in front of the camera behind the overlay
     // so later enemies reuse the cached pipelines.
     warmupEnemies: async () => {
-      const dir = new Vector3();
-      camera.getWorldDirection(dir);
-      const gx = camera.position.x + dir.x * 5;
-      const gz = camera.position.z + dir.z * 5;
-      const probe = new EnemyAvatar(0);
-      probe.group.position.set(gx, terrainHeight(gx, gz), gz);
-      scene.add(probe.group);
+      // P361: the zombie GLB + baked bone texture are fetched behind the boot
+      // overlay. This compiles the skinned render + shadow pipelines before
+      // the first live mob appears.
+      await mobs.warmup(scene);
       await engine.settle(3);
-      scene.remove(probe.group);
+      mobs.clearWarmup();
     },
     // P294 — first-wade stutter. `spawn()` and `update()` each dispatch a compute
     // kernel, and a compute pipeline is built on the FIRST dispatch: measured
@@ -1819,6 +1881,9 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     get: () => ({
       ...game.refs,
       audio,
+      /** P300 QA: claim a room body without touching the DOM (probes that never
+       *  click the start card). Safe to call twice. */
+      enterRoom: () => { wantEnter = true; tryEnter(); },
       lowCarry: game.lowCarry,
       faceGateDeg: game.faceGateDeg,
       setFaceGateDeg: game.setFaceGateDeg,

@@ -46,6 +46,8 @@ export interface BiomeSnowOpts {
   normalTex: StorageTexture;
   /** rgba16f fields texture: moisture, flowStrength, riverDepth, W */
   fieldsTex: StorageTexture;
+  /** baked world sea level (m) — null/undefined for the default world */
+  seaLevel?: number | null;
 }
 
 export async function runBiomeSnow(
@@ -138,6 +140,10 @@ export async function runBiomeSnow(
       .toVar();
 
     // --- rock exposure -----------------------------------------------------------
+    // Tried island-only: gate the constant zone terms on altitude and raise the
+    // slope threshold to 26.6°…42.8° so the squashed coastal banks would read as
+    // grass. Measured WORSE (patchy moss clumps + vertical streaking returned),
+    // so the numbers are back to the shared default. See 2026-12-06 memory.
     const rockSlope = smoothstep(0.75 * RELIEF_SCALE, 1.45 * RELIEF_SCALE, slope);
     const rockExposure = clamp(
       rockSlope
@@ -187,7 +193,12 @@ export async function runBiomeSnow(
       .mul(smoothstep(-2.5, 1.5, temp))
       .mul(smoothstep(0.05, 0.25, moisture.add(0.15)))
       .mul(smoothstep(1.9 * RELIEF_SCALE, 1.1 * RELIEF_SCALE, slope));
-    const dens = clamp(densBase.sub(snow.mul(0.7)), 0, 1);
+    const densRaw = clamp(densBase.sub(snow.mul(0.7)), 0, 1);
+    // island only: the dry beach band above the waterline stays bare
+    const dens =
+      typeof opts.seaLevel === 'number'
+        ? densRaw.mul(smoothstep(opts.seaLevel + 1.0, opts.seaLevel + 3.2, h))
+        : densRaw;
 
     const DIAG_COMPONENTS = false; // temp bisect: write snow components
     textureStore(

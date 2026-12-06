@@ -71,20 +71,21 @@ for (const [w, h, why] of sizes) {
   );
 }
 
-// the dpr slider path: setPixelRatio + applyFrame must keep the frame
+// the resolution-slider path (was `render.dpr`, now percent `res.scale`):
+// setPixelRatio + applyFrame must keep the frame
 await page.setViewportSize({ width: 2000, height: 800 });
 await page.waitForTimeout(500);
 const before = await read();
-await page.evaluate(() => document.querySelector('input[data-key="render.dpr"]')?.dispatchEvent(
+await page.evaluate(() => document.querySelector('input[data-key="res.scale"]')?.dispatchEvent(
   new Event('input', { bubbles: true }),
 ));
 await page.evaluate(() => {
-  const el = document.querySelector('input[data-key="render.dpr"]');
-  if (el) { el.value = '1.0'; el.dispatchEvent(new Event('input', { bubbles: true })); }
+  const el = document.querySelector('input[data-key="res.scale"]');
+  if (el) { el.value = '100'; el.dispatchEvent(new Event('input', { bubbles: true })); }
 });
 await page.waitForTimeout(700);
 const after = await read();
-console.log(`dpr 1.0   canvas ${before.canvas.slice(0, 2)} → ${after.canvas.slice(0, 2)}  ` +
+console.log(`res 100%  canvas ${before.canvas.slice(0, 2)} → ${after.canvas.slice(0, 2)}  ` +
   `${after.canvas[0] === before.canvas[0] && after.canvas[1] === before.canvas[1] ? 'OK' : 'BAD'}`);
 
 // daylight, so the bars are visible as bars rather than "night"

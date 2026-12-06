@@ -9,6 +9,7 @@
     "build": "vite build",
     "preview": "vite preview --port 5174 --strictPort",
     "typecheck": "tsc --noEmit",
+    "probe": "node tools/run-probe.mjs",
     "serve": "node src/server/index.mjs",
     "start": "npm run build && node src/server/index.mjs",
     "shoot": "tsx tools/shoot.ts",

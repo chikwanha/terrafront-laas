@@ -8,6 +8,7 @@
  * server exposes at /api/debug-settings.
  */
 import type { Engine } from '../core/Engine';
+import { frameBox } from '../core/frame';
 import type { TerrafrontGame } from '../game/TerrafrontGame';
 import {
   MUZZLE_FWD, MUZZLE_RIGHT, MUZZLE_UP, muzzleOffset, setMuzzleOffset,
@@ -79,7 +80,11 @@ const CSS = `
   cursor:pointer;font:11px ui-monospace,monospace;writing-mode:vertical-rl}
 `;
 
-export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanelApi {
+export function initDebugPanel(
+  game: TerrafrontGame,
+  engine: Engine,
+  freeFly: import('./freeFly').FreeFlyControls | null = null,
+): DebugPanelApi {
   const controls = game.refs.controls as { setPanelMode(on: boolean): void };
   const net = game.refs.net as {
     id: number;
@@ -135,6 +140,14 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
         set: (v) => { cameraSettings[k] = v; },
       });
     });
+
+  // God-mode flight speed. Session-only: a debug camera setting must never
+  // leak into debug-settings.json (same rule as perf/quality knobs).
+  add({
+    key: 'fly.speed', label: '飞行速度 (m/s)', min: 1, max: 300, step: 1, persist: false,
+    get: () => freeFly?.speed ?? 40,
+    set: (v) => { if (freeFly) freeFly.speed = v; },
+  });
 
   // --- ballistics / mount ----------------------------------------------------
   // P332: the global 「后坐 每发 MOA」 row is GONE. The burst is no longer a fixed
@@ -302,6 +315,12 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     canopyShell?: { visible: boolean } | null;
     terrainFarShell?: { visible: boolean } | null;
     forests?: { setCasterCascades(n: number): number } | null;
+    /** P301: the sun CSM rig. `maxFar` is the shadow budget in metres; `camera`
+     *  stays null until the node's first render, so it is the guard for whether
+     *  `updateFrustums()` may be called. */
+    shadowRig?: {
+      csm?: { maxFar: number; camera: unknown; updateFrustums(): void } | null;
+    } | null;
     post?: {
       grade: { saturation: number; contrast: number; shadowAmt: number; highlightAmt: number };
       refreshGrade(): void;
@@ -405,10 +424,13 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
   }
 
   // canopy far-forest shell on/off (P252e: its dither-fade band reads as a
-  // black hole-punched blob at dusk when backlit — user A/B toggle)
+  // black hole-punched blob at dusk when backlit — user A/B toggle). P301: now
+  // session-only, because the low render tier switches it off and the autosave
+  // bakes every persisted row — a weak client would otherwise write its own
+  // quality cut into the room's shared debug-settings.json.
   const cshell = laas?.canopyShell;
   if (cshell) {
-    add({ key: 'terrain.canopyShell', label: '远景森林壳(0关1开)', min: 0, max: 1, step: 1,
+    add({ key: 'terrain.canopyShell', label: '远景森林壳(0关1开)', min: 0, max: 1, step: 1, persist: false,
       get: () => (cshell.visible ? 1 : 0),
       set: (v) => { cshell.visible = v > 0.5; } });
   }
@@ -462,11 +484,15 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
   }
   add({ key: 'wind.strength', label: '风 强度', min: 0, max: 2, step: 0.01, persist: false,
     get: () => Number(windU.strength.value), set: (v) => { windU.strength.value = v; } });
-  add({ key: 'render.dpr', label: '像素比 (dpr)', min: 0.5, max: 2, step: 0.05, persist: false,
-    get: () => engine.renderer.getPixelRatio(),
-    // P311: keep the 16:9 frame — sizing to the window here would letterbox-break
-    // the picture until the next resize event.
-    set: (v) => { engine.renderer.setPixelRatio(v); engine.applyFrame(); } });
+  // Render resolution as a PERCENT of the boot pixel ratio. The old `render.dpr`
+  // row asked for a raw ratio ("1.5 of what?"), and a ratio means something
+  // different on every display scale. Percent + the real buffer size next to it
+  // answers the only question that matters: how many pixels am I paying for.
+  // P311: `setSize` must stay on the 16:9 frame — sizing to the window here
+  // would letterbox-break the picture until the next resize event.
+  add({ key: 'res.scale', label: '渲染分辨率', min: 30, max: 100, step: 5, persist: false,
+    get: () => Math.round(resScale * 100),
+    set: (v) => { applyRes(v / 100, true); } });
   // Speed-of-sound delay ceiling: 0 = every shot instant, 3 s = full realism
   // (343 m/s, uncapped across the 940 m map).
   add({ key: 'snd.maxDelay', label: '声音延迟上限 (s)', min: 0, max: 3, step: 0.05, persist: false,
@@ -530,6 +556,82 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     get: () => vegLodScale,
     set: (v) => { vegLodScale = v; setVegLodScale(v); } });
 
+  // --- render tiers (P301) ---------------------------------------------------
+  // owner: "F1 面板里加入 3 档渲染档位". One dropdown that moves the four levers
+  // that actually cost GPU time on this build — they are the same knobs the
+  // sliders below drive, so a tier is just a named preset, not a second system:
+  //   • vegetation shadow casters (4 → 1 cascade): ~half of all draw calls
+  //   • vegetation LOD ring distance: the only knob that moves VERTEX count
+  //   • CSM far budget: shorter = fewer casters AND sharper near cascades
+  //   • render resolution: the one lever that scales EVERYTHING, coast included
+  // Persisted per machine in localStorage (not debug-settings.json, which is
+  // shared by the whole room — a weak client must not change the host's画面).
+  type RenderTier = 'high' | 'mid' | 'low';
+  // `res` is a FRACTION of the boot pixel ratio, not a dpr cap. As a cap
+  // (2 / 1 / 0.7) 高 and 中 were the SAME picture on a 1× display — the exact
+  // machines that need the middle step — while both scaled on a 1.5× one.
+  const TIER_INFO: Record<RenderTier, { label: string; cast: number; lod: number; csmFar: number; canopy: boolean; res: number }> = {
+    high: { label: '高（原生，默认）', cast: 4, lod: 1.0, csmFar: 3200, canopy: true, res: 1 },
+    mid: { label: '中（弱独显 / 2K）', cast: 2, lod: 0.85, csmFar: 1700, canopy: true, res: 0.85 },
+    low: { label: '低（核显 / 先保帧）', cast: 1, lod: 0.62, csmFar: 900, canopy: false, res: 0.7 },
+  };
+  const TIER_KEY = 'laas.renderTier';
+  const RES_KEY = 'laas.resScale';
+  const bootDpr = engine.renderer.getPixelRatio();
+  const readTier = (): RenderTier => {
+    try {
+      const v = localStorage.getItem(TIER_KEY);
+      if (v === 'mid' || v === 'low' || v === 'high') return v;
+    } catch { /* private mode */ }
+    return 'high';
+  };
+  const readRes = (): number | null => {
+    try {
+      const v = Number(localStorage.getItem(RES_KEY));
+      if (Number.isFinite(v) && v >= 0.3 && v <= 1) return v;
+    } catch { /* private mode */ }
+    return null;
+  };
+  const storedRes = readRes();
+  /** Fraction of `bootDpr` the frame is rendered at (1 = native CSS pixels). */
+  let resScale = storedRes ?? 1;
+  /** Repaints the "画面 W×H → 渲染 W×H" line; a no-op until the row exists. */
+  let paintResInfo: () => void = () => undefined;
+  let renderTier = readTier();
+  /** Set once the DOM rows exist, so a tier change re-syncs the sliders. */
+  let afterTier: (() => void) | null = null;
+  const applyRes = (scale: number, persist: boolean): void => {
+    resScale = Math.min(1, Math.max(0.3, scale));
+    engine.renderer.setPixelRatio(bootDpr * resScale);
+    engine.applyFrame();
+    if (persist) {
+      try { localStorage.setItem(RES_KEY, String(resScale)); } catch { /* private mode */ }
+    }
+    paintResInfo();
+  };
+  const applyTier = (t: RenderTier, persist = true): void => {
+    renderTier = t;
+    const p = TIER_INFO[t];
+    castCascades = p.cast;
+    laas?.forests?.setCasterCascades(p.cast);
+    vegLodScale = p.lod;
+    setVegLodScale(p.lod);
+    const csm = laas?.shadowRig?.csm;
+    if (csm) {
+      csm.maxFar = p.csmFar;
+      // `camera` is null until the node's first render (_init assigns it). The
+      // first `_init` runs `updateFrustums()` itself, so setting maxFar before
+      // that already lands — calling it early would throw on a null camera.
+      if (csm.camera) csm.updateFrustums();
+    }
+    if (laas?.canopyShell) laas.canopyShell.visible = p.canopy;
+    applyRes(p.res, persist);
+    if (persist) {
+      try { localStorage.setItem(TIER_KEY, t); } catch { /* private mode */ }
+    }
+    afterTier?.();
+  };
+
   // --- weapon rig ------------------------------------------------------------
   (['px', 'py', 'pz', 'rx', 'ry', 'rz', 'scale', 'mtx', 'mty', 'mtz'] as const).forEach((k) => {
     add({
@@ -557,8 +659,22 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
   panel.innerHTML = `
     <h3>QA 面板 · F1</h3>
     <div class="grp"><div class="stat" id="qa-stat"></div></div>
+    <div class="grp"><h3>渲染档位</h3>
+      <select id="qa-tier">${(Object.keys(TIER_INFO) as RenderTier[])
+        .map((k) => `<option value="${k}">${TIER_INFO[k].label}</option>`).join('')}</select>
+      <div class="stat" id="qa-tier-info"></div>
+      <label class="hint">一次改四项：植被投影级联 / LOD 距离 / 阴影距离 / 渲染分辨率。只影响本机，记在 localStorage；想细调下面的单行滑块。</label></div>
+    <div class="grp"><h3>渲染分辨率</h3>
+      ${bindings.filter((b) => b.key === 'res.scale').map(rowHtml).join('')}
+      <div class="stat" id="qa-res-info"></div>
+      <label class="hint">100% = 画面原生像素。调低按面积省显卡（70% ≈ 一半像素）；档位会重置这一项。</label></div>
     <div class="grp"><h3>相机</h3>${bindings.filter((b) => b.key.startsWith('cam.') && !b.key.includes('shoulder')).map(rowHtml).join('')}
-      <button class="btn" data-act="cam-reset">复位相机</button></div>
+      <button class="btn" data-act="cam-reset">复位相机</button>
+      <label><input type="checkbox" id="qa-godfly"> 上帝模式（自由飞行；WASD 移动，Space/Ctrl 升降，Shift 加速）</label>
+      <div class="row" data-row="fly.speed"><label title="fly.speed">飞行速度</label>
+        <input type="range" data-key="fly.speed" min="1" max="300" step="1" value="40">
+        <span class="val" data-val="fly.speed"></span></div>
+      <label class="hint">鼠标转向需先点击画面锁定指针；F1 面板打开时飞行按键暂停。</label></div>
     <div class="grp"><h3>弹道 / 挂点</h3>${bindings.filter((b) => b.key.startsWith('wp.') || b.key.startsWith('muzzle.') || b.key.includes('shoulder')).map(rowHtml).join('')}
       <label><input type="checkbox" id="qa-tracers"> 全部曳光弹（每发都画曳光）</label></div>
     <div class="grp"><h3>散布 MOA（按武器）</h3>
@@ -580,7 +696,7 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     <div class="grp"><h3>画面</h3>${bindings.filter((b) => b.key.startsWith('post.')).map(rowHtml).join('')}
       <label class="hint">0 = 干净；改动 1 s 后自动保存</label></div>
     <div class="grp"><h3>地形</h3>${bindings.filter((b) => b.key.startsWith('terrain.')).map(rowHtml).join('')}</div>
-    <div class="grp"><h3>LAAS 渲染 / 音频（仅本次会话）</h3>${bindings.filter((b) => b.persist === false).map(rowHtml).join('')}
+    <div class="grp"><h3>LAAS 渲染 / 音频（仅本次会话）</h3>${bindings.filter((b) => b.persist === false && b.key !== 'res.scale').map(rowHtml).join('')}
       <label><input type="checkbox" id="qa-grade-lock"> 锁定调色（不被时钟覆盖）</label></div>
     <div class="grp"><h3>枪模挂点</h3>
       <select id="qa-weapon">${WEAPON_TYPES.map((w) => `<option value="${w}">${w}</option>`).join('')}</select>
@@ -601,8 +717,37 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
 
   const msg = panel.querySelector('#qa-msg') as HTMLDivElement;
   const stat = panel.querySelector('#qa-stat') as HTMLDivElement;
+  // P301: the render-tier dropdown. The four values it moves are the same
+  // bindings the individual sliders own, so after every change the rows are
+  // re-synced instead of keeping stale thumbs.
+  const tierSel = panel.querySelector('#qa-tier') as HTMLSelectElement;
+  const tierInfo = panel.querySelector('#qa-tier-info') as HTMLDivElement;
+  const resInfo = panel.querySelector('#qa-res-info') as HTMLDivElement;
+  tierSel.value = renderTier;
+  // Resolution is its own row: tiers pick a default, the slider overrides it,
+  // and the line below always states the two numbers the user is trading off.
+  paintResInfo = (): void => {
+    const box = frameBox();
+    const w = Math.round(box.width * bootDpr * resScale);
+    const h = Math.round(box.height * bootDpr * resScale);
+    resInfo.textContent = `画面 ${box.width}×${box.height} → 渲染 ${w}×${h}（${Math.round(resScale * 100)}%）`;
+  };
+  const paintTierInfo = (): void => {
+    const p = TIER_INFO[renderTier];
+    // Two lines: the panel is 328 px wide and one line wraps mid-number.
+    tierInfo.textContent =
+      `投影级联 ${p.cast} · LOD ×${p.lod.toFixed(2)}\n阴影 ${p.csmFar}m · 分辨率 ${Math.round(p.res * 100)}%`;
+  };
+  paintTierInfo();
+  paintResInfo();
+  tierSel.addEventListener('change', () => {
+    applyTier(tierSel.value as RenderTier);
+    paintTierInfo();
+    msg.textContent = `渲染档位 → ${TIER_INFO[renderTier].label}`;
+  });
   const adapt = panel.querySelector('#qa-adapt') as HTMLInputElement;
   const lowCarry = panel.querySelector('#qa-lowcarry') as HTMLInputElement;
+  const godFly = panel.querySelector('#qa-godfly') as HTMLInputElement;
   const weaponSel = panel.querySelector('#qa-weapon') as HTMLSelectElement;
   // P332: the spread dropdown. Rows for the other three guns stay in the DOM
   // (hidden) so `rangeOf`/`syncValues`/the autosave keep working unchanged.
@@ -623,8 +768,27 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
       if (input) input.value = String(v);
       if (val) val.textContent = fmt(v, b.step);
     }
+    // Tooling (hooks.flyCamEnabled) can flip the rig without touching the DOM.
+    godFly.checked = freeFly?.enabled ?? false;
   };
   syncValues();
+  // P301: rows exist → a tier change can now re-sync them, and the saved tier
+  // is applied once. URL overrides win (probes pass ?lodscale / ?vegcast /
+  // ?dpr and must not be silently rewritten by a tier someone left on 'low').
+  afterTier = (): void => { syncValues(); paintTierInfo(); paintResInfo(); };
+  {
+    const q = new URLSearchParams(location.search);
+    // URL params are the probe baseline: a stored tier or a manual scale must
+    // not silently shrink a frame someone pinned with ?dpr / ?lodscale.
+    if (q.has('lodscale') || q.has('vegcast') || q.has('dpr')) {
+      applyRes(1, false);
+    } else {
+      applyTier(renderTier, false);
+      // The tier seeds resolution; a hand-tuned scale outranks it on reload,
+      // and picking a tier again overwrites both (one click = one whole preset).
+      if (storedRes !== null) applyRes(storedRes, false);
+    }
+  }
 
   // P276: the clock is server-authoritative and shared by every client, so a
   // packet can carry a value the local player never dragged. Write it back into
@@ -689,6 +853,7 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
     panel.classList.toggle('hidden', !v);
     tab.style.display = v ? 'none' : '';
     controls.setPanelMode(v);
+    freeFly?.setPanelMode(v);
     if (v) {
       // P332: land the spread dropdown on the gun in hand — the panel is opened
       // to tune what you are holding, not to hunt for it in a list.
@@ -704,9 +869,13 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
   tab.addEventListener('click', () => setVisible(true));
   window.addEventListener('keydown', (e) => {
     if (e.code !== 'F1') return;
-    // Ignore when typing into one of the panel's own text inputs.
+    // Ignore only while typing into a text-like input. Checkboxes, radios and
+    // ranges must NOT swallow F1: after ticking 上帝模式 the checkbox keeps
+    // focus, and the old blanket INPUT guard made the panel impossible to
+    // close (so pointer lock never came back).
     const tag = (e.target as HTMLElement | null)?.tagName;
-    if (tag === 'INPUT' && (e.target as HTMLInputElement).type !== 'range') return;
+    const type = (e.target as HTMLInputElement | null)?.type;
+    if (tag === 'INPUT' && !/^(range|checkbox|radio|button|submit)$/.test(type ?? '')) return;
     e.preventDefault();
     setVisible(!visible);
   });
@@ -746,6 +915,12 @@ export function initDebugPanel(game: TerrafrontGame, engine: Engine): DebugPanel
   lowCarry.addEventListener('change', () => {
     game.lowCarry(lowCarry.checked);
     msg.textContent = lowCarry.checked ? '低姿收枪已钉住' : '低姿收枪已解除';
+  });
+  godFly.addEventListener('change', () => {
+    if (freeFly) freeFly.enabled = godFly.checked;
+    msg.textContent = godFly.checked
+      ? '上帝模式已开：WASD / Space / Ctrl 飞行，Shift×4，点击画面锁定鼠标'
+      : '上帝模式已关：相机交还角色';
   });
 
   const collect = (): Record<string, number> => {

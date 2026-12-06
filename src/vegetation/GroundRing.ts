@@ -68,7 +68,7 @@ import {
   vec2,
   vec3,
 } from 'three/tsl';
-import { canopyAt, cellHash, cellHash2 } from '../gpu/passes/Scatter';
+import { canopyAt, cellHash, cellHash2, shoreFade } from '../gpu/passes/Scatter';
 import { grassTranslucency, rockMaterial } from '../render/VegMaterials';
 import { depthPrepassTwin } from '../render/VegPrepass';
 import { gustAt, windContext, windExposure, windU } from '../render/Wind';
@@ -482,6 +482,11 @@ export class GroundRing {
             smoothstep(0.55 * RELIEF_SCALE, 0.95 * RELIEF_SCALE, ns.w),
           ),
         );
+      // island only: the beach sand band stays bare — density is 0 below
+      // sea + 4.2 and ramps in over the next ~1.5 m (Scatter.shoreFade;
+      // null = default world, graph untouched)
+      const shore = shoreFade(hf, h);
+      if (shore) dens = dens.mul(shore);
       // coverage-conserving continuous LOD ("cheap nanite for aggregates"):
       // accept thins SMOOTHLY with distance — survivors widen by 1/sqrt(thin)
       // in the vertex stage, so screen coverage stays constant and there are
@@ -556,11 +561,15 @@ export class GroundRing {
       // gravel it or it reads as a bare strip along every wash
       const marginK = smoothstep(0.005, 0.06, fl.z).mul(float(1).sub(streamK));
       // organic debris floats off — submerged cells keep only stone classes
-      const dry = smoothstep(
+      const dryBase = smoothstep(
         0.05 * RELIEF_SCALE,
         -0.02 * RELIEF_SCALE,
         submergedBy,
       );
+      // island only: twigs/chips/litter stay off the beach sand band — the
+      // rock classes (cobbles/pebbles) are untouched (Scatter.shoreFade)
+      const shore = shoreFade(hf, h);
+      const dry = shore ? dryBase.mul(shore) : dryBase;
       // channel core (deep scar or submerged) leans hard into cobbles —
       // scene1's bed is packed rounded stone, not occasional rocks
       const coreK = smoothstep(0.25, 1.0, fl.z).max(
@@ -658,7 +667,7 @@ export class GroundRing {
       ).mul(
         float(1).sub(smoothstep(0.2, 1.1, fl.z).mul(0.78)),
       );
-      const dens = byBio(bioId, [0.18, 0.7, 0.62, 0.7, 1.5, 1.1])
+      let dens = byBio(bioId, [0.18, 0.7, 0.62, 0.7, 1.5, 1.1])
         .mul(bank)
         .mul(bio.z.mul(0.85).add(0.15))
         .mul(float(1).sub(bio.w.mul(0.55)))
@@ -669,6 +678,9 @@ export class GroundRing {
             smoothstep(0.55 * RELIEF_SCALE, 0.95 * RELIEF_SCALE, ns.w),
           ),
         );
+      // island only: super-tufts thin out above the beach sand band
+      const shore = shoreFade(hf, h);
+      if (shore) dens = dens.mul(shore);
       // ramp IN over the fine band's dissolve, OUT at the splat handoff
       const fadeIn = smoothstep(FAR_R0 - 16, FAR_R0 + 14, dist);
       const edge = float(1).sub(smoothstep(FAR_R * 0.93, FAR_R, dist));

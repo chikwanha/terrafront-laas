@@ -101,6 +101,14 @@ export interface WaterLevelHandles {
   /** coarse level → sample the min-reduced far field (narrow channels
    *  vanish at distance instead of stretching across whole cells) */
   far: boolean;
+  /**
+   * World-bounds mask: 'in' (default) keeps the clipmap levels inside
+   * ±WORLD_HALF; 'out' keeps only what lies OUTSIDE it — the island's
+   * open-ocean sheet, whose cut is the exact complement of the clipmap's, so
+   * the two surfaces partition the plane at the world edge (no gap, no
+   * overlap, identical shading on both sides).
+   */
+  world?: 'in' | 'out';
 }
 
 export function waterMaterial(
@@ -136,7 +144,7 @@ export function waterMaterial(
     .and(p.x.lessThan(r.z))
     .and(p.y.lessThan(r.w));
   const inWorld = p.x.abs().lessThan(WORLD_HALF - 4).and(p.y.abs().lessThan(WORLD_HALF - 4));
-  mat.maskNode = insideInner.not().and(inWorld);
+  mat.maskNode = insideInner.not().and(lvl.world === 'out' ? inWorld.not() : inWorld);
 
   // ---- flow field --------------------------------------------------------------
   const simRes = hf.simRes;

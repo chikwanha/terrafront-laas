@@ -20,7 +20,9 @@ import {
   clamp,
   exp,
   float,
+  floor,
   instanceIndex,
+  ivec2,
   mix,
   mx_fractal_noise_float,
   mx_worley_noise_float,
@@ -28,6 +30,7 @@ import {
   smoothstep,
   texture,
   texture3D,
+  textureLoad,
   textureStore,
   uniform,
   uvec2,
@@ -288,7 +291,15 @@ export class Clouds {
     // hottest math in the march: 40 steps × 4 sun taps × 3 octaves)
     const wUv = mirrorRepeat2(xz.div(WEATHER_WORLD * 2).add(0.25));
     // contrast-stretch: raw fbm hovers near 0.5 — dense cores + clear lanes
-    const weather = smoothstep(0.3, 0.78, texture(this.weatherMap, wUv, 0).x);
+    // The shadow bake runs in COMPUTE: `texture()` (textureSample) is a
+    // fragment-only WGSL op, so the weather field read there silently produced
+    // 0 → covariage 0 → optical depth 0 → transmittance 1, i.e. a cloud shadow
+    // map that was uniformly "full sun" and therefore invisible no matter how
+    // many clouds the sky had. textureLoad has no stage restriction.
+    const weatherRaw = frozen
+      ? (textureLoad(this.weatherMap, ivec2(wUv.mul(WEATHER_RES).clamp(0, WEATHER_RES - 1)), 0) as unknown as { x: NF }).x
+      : texture(this.weatherMap, wUv, 0).x;
+    const weather = smoothstep(0.3, 0.78, weatherRaw);
     const cov = clamp(weather.sub(float(1).sub(float(this.coverage))), 0, 1).mul(2.2);
     const base = texture3D(
       this.baseNoise,
@@ -334,7 +345,22 @@ export class Clouds {
       .mul(smoothstep(1.0, 0.98, uv.x))
       .mul(smoothstep(0.0, 0.02, uv.y))
       .mul(smoothstep(1.0, 0.98, uv.y));
-    const t = texture(this.shadowMap, clamp(uv, 0, 1)).x;
+    // P359: read with textureLoad + manual bilinear, NOT a sampled texture.
+    // Every lit material pays this sample, and the actor materials already sit
+    // at WebGPU's 16-samplers-per-fragment-stage cap — a sampled read pushed
+    // them to 17 and their pipelines failed to compile (black soldier/weapons).
+    const texel = uv.mul(SHADOW_RES).sub(0.5);
+    const base = floor(texel);
+    const frac = texel.sub(base);
+    const fetch = (dx: number, dy: number): NF => {
+      const ij = ivec2(base.add(vec2(dx, dy)).clamp(0, SHADOW_RES - 1));
+      return (textureLoad(this.shadowMap, ij) as unknown as { x: NF }).x;
+    };
+    const t00 = fetch(0, 0);
+    const t10 = fetch(1, 0);
+    const t01 = fetch(0, 1);
+    const t11 = fetch(1, 1);
+    const t = mix(mix(t00, t10, frac.x), mix(t01, t11, frac.x), frac.y);
     return mix(float(1), t, inside);
   }
 

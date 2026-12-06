@@ -11,6 +11,7 @@ import {
 import { Engine } from './core/Engine';
 import { initHooks } from './core/Hooks';
 import { armPipelineWatch } from './core/PipelineWatch';
+import { armFreezeWatch } from './core/FreezeWatch';
 import { parseCamString, parseParams } from './core/Params';
 import { WorldSeed } from './core/Seed';
 import { buildGalleryScene } from './debug/GalleryScene';
@@ -20,11 +21,14 @@ import { buildTerrainScene } from './debug/TerrainScene';
 import { buildScene, registerScene, type WorldContext } from './debug/Scenes';
 import { installTerrafrontGame } from './game/TerrafrontGame';
 import { initDebugPanel } from './client/debugPanel';
+import { installFreeFly, type FreeFlyControls } from './client/freeFly';
 import { installMinimap } from './client/minimap';
 import { installHeightmap } from './shared/heightmap.js';
 import { installObstacles, obstaclesInfo } from './shared/obstacles.js';
 import { setWorld } from './shared/terrain.js';
-import { ISLAND_HEIGHTMAP } from './shared/island.js';
+
+/** Current island = a cut-down copy of the default map. Only the bin differs. */
+const ISLAND_HEIGHTMAP = 'island-heightmap.bin';
 
 async function boot(): Promise<void> {
   const hooks = initHooks();
@@ -39,7 +43,7 @@ async function boot(): Promise<void> {
   // reintroduces two heightfields and the old submerged-avatar bug.
   //
   // The island world is BAKED, not synthesised: its grid comes from the bin's
-  // own header (2048² heights + 2048² water), and Heightfield.fromBaked()
+  // own header (2048² heights + 1024² water), and Heightfield.fromBaked()
   // ignores `preset` entirely — so it is not forced here either.
   if (params.world === 'laas') params.preset = 'low';
   const bootUI = new BootUI(hooks);
@@ -87,11 +91,10 @@ async function boot(): Promise<void> {
   // Must be installed before the game module: the holster probe queries
   // pointObstacle() on its first frame.
   //
-  // The island has no collision table yet — its vegetation is scattered in M1
-  // (T-1.5). Loading the LAAS table here would put LAAS trunks and rocks in the
-  // middle of the sea, so the island boots with an EMPTY table (obstacles()
-  // degrades to "no collision" with one warning, which is correct for a
-  // treeless island).
+  // The current island still has no collision table of its own. Its terrain is
+  // a copy of the default map but the coast cut moves the land, so loading the
+  // LAAS table would put trunks and rocks in the wrong place (and out at sea).
+  // It boots with an EMPTY table; obstacles() degrades to "no collision".
   bootUI.set(0.09, 'loading baked collision table');
   if (params.world === 'island') {
     bootUI.mark('obstacles skipped (island: none baked yet)');
@@ -131,8 +134,14 @@ async function boot(): Promise<void> {
   // Now that LAAS lights exist, feed them into Terrafront's light registry so
   // soldier/weapon node materials exclude their own torch correctly.
   game.bindSceneLights();
+  // God-mode free camera. Registered AFTER game.update's onUpdate callback, so
+  // its per-frame camera overwrite wins over the normal third-person boom.
+  const viewCanvas = document.querySelector<HTMLCanvasElement>('canvas:not(#minimap)');
+  const freeFly: FreeFlyControls | null = viewCanvas
+    ? installFreeFly(engine, engine.camera, viewCanvas, (on) => game.setFreeCam(on))
+    : null;
   // Terrafront's F1 QA panel, adapted to the systems that exist in this build.
-  initDebugPanel(game, engine);
+  initDebugPanel(game, engine, freeFly);
   // Island-only navigation aid. Lives on a 2D canvas, so it adds no WebGPU
   // pipeline and cannot perturb the default world's HUD.
   installMinimap(engine, game, params.world);
@@ -148,8 +157,8 @@ async function boot(): Promise<void> {
   hooks.setPose = (p) => game.setPose(p.p, p.yaw, p.pitch);
   hooks.getPose = () => game.getPose();
   hooks.settle = (frames?: number) => engine.settle(frames ?? 8);
-  // Flythrough/bookmark tooling has no camera rig in this derivative.
-  hooks.flyCamEnabled = () => {};
+  // God-mode camera is the fly rig for tooling and the F1 checkbox.
+  hooks.flyCamEnabled = (on) => { if (freeFly) freeFly.enabled = on; };
 
   engine.start();
   // The opening frames of a session compile every pipeline the scene needs.
@@ -179,12 +188,18 @@ async function boot(): Promise<void> {
   bootUI.set(0.998, '预热水面');
   await game.warmupSplash();
   bootUI.mark('water warm');
+  // P300: only now may the start card be clicked — that click is what asks the
+  // room server for a body (see Net.enter / server `waiting`). Boot failures
+  // therefore never leave a ghost player standing in the world.
+  game.setClientReady();
   bootUI.hide();
   hooks.ready = true;
   // P294: from here on, any new shader program is a lazy compile the player
   // will feel. The watch logs it with the frame time so the next one is found
   // by measurement instead of by "it stuttered when I did X".
   armPipelineWatch();
+  // P299: boot's own multi-second first frames must not read as freezes.
+  armFreezeWatch();
   // eslint-disable-next-line no-console
   console.log('[terrafront-laas] ready');
 }

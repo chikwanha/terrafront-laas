@@ -185,16 +185,18 @@ try {
       say(r < 470, `默认世界出生点在 PLAY_RADIUS 470 内 (r=${r.toFixed(0)})`);
     }
   } else {
-    // The centre must be a byte-for-byte copy of the default map. Sample the
-    // renderer's CPU mirror (fromBaked uploads raw heights, so this really is
-    // exact) against raw texel floats read from laas-heightmap.bin in Node.
-    const dflt = fs.readFileSync('public/terrain/laas-heightmap.bin');
-    const dres = dflt.readUInt32LE(12);
-    const dws = dflt.readFloatLE(20);
+    // The interior must still be a byte-for-byte copy of the default map.
+    // The current generator deliberately re-cuts the river channels and the
+    // valley lake, so sample points AWAY from those edits. These five texel
+    // centres are untouched in the current bake; if a future river reroute
+    // moves under one of them, pick another — do not relax the exact check.
     // Sample at texel CENTRES: heightAtCpu() bilinearly interpolates, while
     // the file holds one float per texel. Comparing a texel centre against a
     // nearest-neighbour read elsewhere reports a false ~2 m "difference".
-    const centreIdx = [[1024, 1024], [1084, 984], [924, 1124], [1162, 1024], [944, 944]];
+    const dflt = fs.readFileSync('public/terrain/laas-heightmap.bin');
+    const dres = dflt.readUInt32LE(12);
+    const dws = dflt.readFloatLE(20);
+    const centreIdx = [[1024, 1024], [1124, 1024], [1024, 924], [1174, 1174], [874, 874]];
     const centre = centreIdx.map(([i, j]) => [
       ((i + 0.5) / dres) * dws - dws / 2,
       ((j + 0.5) / dres) * dws - dws / 2,
@@ -206,7 +208,7 @@ try {
     centre.forEach(([x, z], k) => {
       worst = Math.max(worst, got[k] === null ? Infinity : Math.abs(got[k] - want[k]));
     });
-    say(worst <= 0.01, `中心地形是默认图的逐位副本 (${centre.length} 点，最大差 ${worst.toFixed(4)} m)`);
+    say(worst <= 0.01, `内部非河谷地形是默认图的逐位副本 (${centre.length} 点，最大差 ${worst.toFixed(4)} m)`);
 
     // Boundary rule: install the same bin in this process and check the shore.
     // (Do NOT try to import /src/shared/terrain.js from the browser page — the
@@ -214,20 +216,80 @@ try {
     const islandBin = fs.readFileSync('public/terrain/island-heightmap.bin');
     installHeightmap(islandBin);
     setWorld('island');
+    // The island is an irregular polar coast, so a fixed ring is land in some
+    // bearings and sea in others. Use the SAME generated coastline the minimap
+    // draws: sample 300 m beyond each shore radius.
+    const { ISLAND_COASTLINE } = await import('../src/shared/island-coast.js');
     let deepBearings = 0;
-    for (let deg = 0; deg < 360; deg += 15) {
+    for (const [deg, shore] of ISLAND_COASTLINE) {
       const a = deg * Math.PI / 180;
-      const x = 700 * Math.cos(a), z = 700 * Math.sin(a);
+      const rr = shore + 300;
+      const x = rr * Math.cos(a), z = rr * Math.sin(a);
       const [cx, cz] = clampToWorld(x, z, 10);
-      if (Math.hypot(cx, cz) < 600) deepBearings++;
+      if (Math.hypot(cx, cz) < rr - 30) deepBearings++;
     }
-    say(deepBearings === 24, `全向海岸把外海拉回岸内 (${deepBearings}/24)`);
-    const [bx, bz] = clampToWorld(700, 0, 10);
-    say(Math.hypot(bx, bz) < 600 && Math.hypot(bx, bz) > 200,
-      `外海 (700,0) → (${bx.toFixed(0)}, ${bz.toFixed(0)})，不是 470 m 圆盘`);
+    say(deepBearings === ISLAND_COASTLINE.length,
+      `全向海岸把外海拉回岸内 (${deepBearings}/${ISLAND_COASTLINE.length})`);
+    // Lake is intentionally OUT: the old SW lake must now be open sea.
+    const lake = await page.evaluate(() => {
+      const h = window.__laasDbg?.engine?.heightfield;
+      return {
+        ground: h?.heightAtCpu?.(-1380, 1290) ?? null,
+        water: h?.waterYAtCpu?.(-1380, 1290) ?? null,
+      };
+    });
+    say(lake.ground !== null && lake.water - lake.ground > 4,
+      `旧湖心 (-1380,1290) 已削成外海，水深 ${(lake.water - lake.ground).toFixed(2)} m`);
+
+    // The minimap river overlay must exist and lie inside the island.
+    // `ISLAND_RIVERS` is { main, river1..riverN }, each an array of runs.
+    const { ISLAND_RIVERS, ISLAND_LAKE } = await import('../src/shared/island-rivers.js');
+    const riverNames = Object.keys(ISLAND_RIVERS);
+    const riverRuns = riverNames.flatMap((name) => ISLAND_RIVERS[name]);
+    const riverPts = riverRuns.flat();
+    // The generator now emits 2° steps (it used to be 5°). Derive the step
+    // instead of hardcoding it, or every river point samples the wrong shore.
+    const coastStep = ISLAND_COASTLINE[1][0] - ISLAND_COASTLINE[0][0];
+    // River mouths are deliberately extended through the beach and a little
+    // offshore (the estuary bed channel), so allow 30 m of overshoot; anything
+    // beyond that means the centreline escaped the island.
+    const outside = riverPts.filter(([x, z]) => {
+      const deg = ((Math.atan2(z, x) * 180 / Math.PI) + 360) % 360;
+      const k = Math.round(deg / coastStep) % ISLAND_COASTLINE.length;
+      return Math.hypot(x, z) > ISLAND_COASTLINE[k][1] + 30;
+    }).length;
+    say(riverNames.length >= 2 && riverRuns.length >= 2 && riverPts.length > 30 && outside === 0,
+      `小地图河道 ${riverNames.length} 条 / ${riverRuns.length} 段 / ${riverPts.length} 点，除入海口外全在岸内`);
+
+    // The new valley lake is a central feature of the beautified island; the
+    // old SW lake is gone, so this is the only inland water body to guard.
+    const lakeX = ISLAND_LAKE.reduce((s, p) => s + p[0], 0) / ISLAND_LAKE.length;
+    const lakeZ = ISLAND_LAKE.reduce((s, p) => s + p[1], 0) / ISLAND_LAKE.length;
+    const newLake = await page.evaluate(([x, z]) => {
+      const h = window.__laasDbg?.engine?.heightfield;
+      return {
+        ground: h?.heightAtCpu?.(x, z) ?? null,
+        water: h?.waterYAtCpu?.(x, z) ?? null,
+      };
+    }, [lakeX, lakeZ]);
+    say(ISLAND_LAKE.length > 20 && newLake.ground !== null && newLake.water - newLake.ground > 1.5,
+      `谷湖 ${ISLAND_LAKE.length} 个轮廓点，中心水深 ${(newLake.water - newLake.ground).toFixed(2)} m`);
+
+    const shore0 = ISLAND_COASTLINE[0][1];
+    const [bx, bz] = clampToWorld(shore0 + 300, 0, 10);
+    say(Math.hypot(bx, bz) < shore0 + 270 && Math.hypot(bx, bz) > 200,
+      `外海 (${shore0 + 300},0) → (${bx.toFixed(0)}, ${bz.toFixed(0)})，不是 470 m 圆盘`);
 
     // Where did the player end up? Must be dry land, inside the coast.
-    const pose = await page.evaluate(() => window.__laas?.getPose?.() ?? null);
+    // getPose() is the CAMERA; the boom can hang over water while the body is
+    // on dry sand, so read the authoritative body from window.terrafront.me.
+    const pose = await page.evaluate(() => {
+      const me = window.terrafront?.me;
+      const cam = window.__laas?.getPose?.() ?? null;
+      return me
+        ? { p: [me.x, me.y, me.z], cam: cam?.p ?? null }
+        : cam;
+    });
     console.log('[probe] pose:', JSON.stringify(pose));
     if (pose) {
       const p = pose.p;
@@ -241,7 +303,7 @@ try {
       const dry = inside.ground !== null && inside.ground > inside.water + 0.05;
       say(dry, `出生点 (${p[0].toFixed(0)}, ${p[2].toFixed(0)}) 是干地 `
         + `(地面 ${inside.ground?.toFixed?.(1)} / 水面 ${inside.water?.toFixed?.(1)})`);
-      say(Math.hypot(p[0], p[2]) < 600, '出生点在海岸内');
+      say(Math.hypot(p[0], p[2]) < 900, '出生点在海岸内');
     }
   }
 

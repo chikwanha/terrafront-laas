@@ -14,3 +14,7 @@ debug-settings.json
 .probe/
 .shots/
 backup/
+# baking scratch dir + pre-edit script backups (kept on disk only)
+.tmp_bake/
+*.bak.*
+*.bak_*

@@ -7,7 +7,7 @@
  * ((x+0.5)/res − 0.5)·WORLD_SIZE on both axes (x→world x, y→world z).
  */
 
-import { FloatType, HalfFloatType, NearestFilter, RedFormat } from 'three';
+import { FloatType, HalfFloatType, LinearFilter, NearestFilter, RedFormat } from 'three';
 import type { ComputeNode, Renderer } from 'three/webgpu';
 import { StorageTexture } from 'three/webgpu';
 import {
@@ -30,6 +30,7 @@ import {
 } from 'three/tsl';
 import type { LaasParams } from '../core/Params';
 import type { WorldSeed } from '../core/Seed';
+import { ISLAND_SEA_LEVEL } from '../shared/island-coast.js';
 import { bilerpFloatBuffer, uvToGrid } from '../gpu/BufferSample';
 import { bakeNoiseTextures } from '../gpu/passes/NoiseBake';
 import type { NF, NI, NV2, NV3 } from '../gpu/TSLTypes';
@@ -86,6 +87,8 @@ export class Heightfield {
   cpuHeights: Float32Array | null = null;
   /** CPU waterY mirror (sim res) — underwater camera guard */
   cpuWaterY: Float32Array | null = null;
+  /** baked-world sea level (m) — null for the synthesised default world */
+  seaLevel: number | null = null;
 
   /** r32float height texture (nearest-sample / textureLoad only) */
   readonly heightTex: StorageTexture;
@@ -132,6 +135,11 @@ export class Heightfield {
 
     const normalTex = new StorageTexture(cfg.heightRes, cfg.heightRes);
     normalTex.type = HalfFloatType;
+    // Nearest-sampled normals turn every texel into a facet; on a grazing slope
+    // that reads as a regular row of pleats. Linear costs nothing and matches
+    // what the height grid actually resolves (2 m for laas, 1 m for the island).
+    normalTex.magFilter = LinearFilter;
+    normalTex.minFilter = LinearFilter;
     normalTex.generateMipmaps = false;
 
     const hf = new Heightfield(cfg, mp, synth, heightTex, normalTex);
@@ -211,9 +219,9 @@ export class Heightfield {
    * Why a separate path instead of a flag in `generate()`: LAAS's default world
    * is GPU-synthesised, and `generate()` must keep behaving identically for it
    * (AGENT_BUILD_PLAN §2.1 — the island may not touch the default world). The
-   * island's terrain is an analytic field produced by `tools/island_map.py`, so
-   * there is nothing to synthesise and nothing to erode; re-running erosion on
-   * it would destroy the designed river beds, terraces and runway.
+   * island bin is the default map copied verbatim inside the coast and cut down
+   * to sea outside it (`tools/make-coast-island.mjs`), so there is nothing to
+   * synthesise or erode; re-running erosion would rewrite the copied terrain.
    *
    * `heights` and `water` are the LAASHM01 payloads, both row-major with
    * `index = z*res + x` and world origin at the grid centre — i.e. exactly the
@@ -271,6 +279,9 @@ export class Heightfield {
 
     const normalTex = new StorageTexture(res, res);
     normalTex.type = HalfFloatType;
+    // see the synth path: nearest normals = per-texel facets
+    normalTex.magFilter = LinearFilter;
+    normalTex.minFilter = LinearFilter;
     normalTex.generateMipmaps = false;
 
     const hf = new Heightfield(cfg, mp, { height, hardness, res }, heightTex, normalTex);
@@ -278,6 +289,7 @@ export class Heightfield {
     hf.waterY = waterY;
     hf.cpuHeights = baked.heights;
     hf.cpuWaterY = baked.water;
+    hf.seaLevel = ISLAND_SEA_LEVEL;
 
     const noise = await bakeNoiseTextures(renderer);
     hf.noiseA = noise.texA;
@@ -291,7 +303,7 @@ export class Heightfield {
     await hf.rebuildDerivedMaps(renderer);
 
     progress(0.7, '地形：水文场');
-    hf.flow = await Heightfield.buildBakedFlow(renderer, height, waterY, simRes);
+    hf.flow = Heightfield.buildBakedFlow(baked.heights, res, baked.water, simRes);
     await hf.buildFieldsTex(renderer);
 
     progress(0.85, '地形：生态与积雪分类');
@@ -301,6 +313,7 @@ export class Heightfield {
       mp,
       normalTex: hf.normalTex,
       fieldsTex: hf.fieldsTex,
+      seaLevel: hf.seaLevel,
     });
 
     progress(1, '地形就绪');
@@ -308,50 +321,114 @@ export class Heightfield {
   }
 
   /**
-   * Minimal hydrology result for a baked world. The island has no simulated
-   * flow, so the fields are derived from the baked water surface instead:
+   * Hydrology fields for a baked world, computed on the CPU from the baked
+   * arrays and uploaded as typed arrays (no compute kernel needed — the baked
+   * world has no simulated flow to derive them from):
    *   - waterSurface: the baked water level where wet, else the ground
    *   - riverDepth:   water depth (m), 0 on dry cells
-   *   - moisture:     wet cells → 1, plus a soft halo so banks read as damp
-   *   - flowStrength: 0 (no flow simulation — rivers are static in v1)
-   *   - flowDir:      zero (Caustics/WaterMaterial read this; zero = still water)
+   *   - moisture:     wet cells → 1, dry cells → 0.35
+   *   - flowStrength / flowDir: derived from the water-surface gradient, so
+   *     the island's rivers actually flow (0 on the flat sea / flat lake)
    *   - waterYRaw:    the baked surface, −1e4 where dry (same sentinel as the
    *                   simulated path, so nothing downstream needs a branch)
+   *
+   * TWO traps here, both of which silently zeroed every tree in the island:
+   *  1. `heights` is a RES² array (2048²) while `water` is SIM² (1024²).
+   *     Indexing both with `i < sim²` reads only the first quarter of the
+   *     heightmap, pairing each cell with the wrong ground. Sample the height
+   *     array bilinearly at the sim cell's world position instead.
+   *  2. Both baked arrays are ALREADY relief-compressed (they come straight
+   *     from the default world's cpu mirror). `buildFieldsTex()` compresses
+   *     `waterSurface` once more, so undo RELIEF_SCALE here first — otherwise
+   *     every shoreline reads as metres of standing water and scatter rejects
+   *     the whole island.
    */
-  private static async buildBakedFlow(
-    renderer: Renderer,
-    height: FloatBuffer,
-    waterY: FloatBuffer,
-    res: number,
-  ): Promise<FlowResult> {
-    const count = res * res;
-    const waterSurface = instancedArray(count, 'float');
-    const flowStrength = instancedArray(count, 'float');
-    const riverDepth = instancedArray(count, 'float');
-    const flowDir = instancedArray(count, 'vec2');
-    const moisture = instancedArray(count, 'float');
-    const waterYRaw = instancedArray(count, 'float');
+  private static buildBakedFlow(
+    heights: Float32Array,
+    heightRes: number,
+    water: Float32Array,
+    simRes: number,
+  ): FlowResult {
+    const count = simRes * simRes;
     const drySentinel = -1e4;
+    const expand = (v: number): number => (v - LAKE_LEVEL) / RELIEF_SCALE + LAKE_LEVEL;
 
-    const kernel = Fn(() => {
-      const i = instanceIndex;
-      If(i.greaterThanEqual(count), () => {
-        Return();
-      });
-      const h = height.element(i);
-      const w = waterY.element(i);
-      const depth = w.sub(h);
-      const wet = depth.greaterThan(0.02);
-      waterSurface.element(i).assign(wet.select(w, h));
-      waterYRaw.element(i).assign(wet.select(w, float(drySentinel)));
-      riverDepth.element(i).assign(wet.select(depth, float(0)));
-      flowStrength.element(i).assign(float(0));
-      flowDir.element(i).assign(vec2(0, 0));
-      moisture.element(i).assign(wet.select(float(1), float(0.35)));
-    })().compute(count);
-    kernel.setName('bakedFlow');
-    await renderer.computeAsync(kernel);
-    return { waterSurface, flowStrength, riverDepth, flowDir, moisture, waterYRaw };
+    const waterSurface = new Float32Array(count);
+    const flowStrength = new Float32Array(count);
+    const riverDepth = new Float32Array(count);
+    const flowDir = new Float32Array(count * 2);
+    const moisture = new Float32Array(count);
+    const waterYRaw = new Float32Array(count);
+    // expanded water surface + wet flags, kept for the gradient pass below
+    const wExp = new Float32Array(count);
+    const wet = new Uint8Array(count);
+
+    for (let y = 0; y < simRes; y++) {
+      // sim-cell centre → continuous grid coords on the full-res heightfield
+      const gy = Math.min(Math.max(((y + 0.5) / simRes) * heightRes - 0.5, 0), heightRes - 1);
+      const y0 = Math.floor(gy);
+      const fy = gy - y0;
+      const y1 = Math.min(y0 + 1, heightRes - 1);
+      for (let x = 0; x < simRes; x++) {
+        const gx = Math.min(Math.max(((x + 0.5) / simRes) * heightRes - 0.5, 0), heightRes - 1);
+        const x0 = Math.floor(gx);
+        const fx = gx - x0;
+        const x1 = Math.min(x0 + 1, heightRes - 1);
+        const row0 = y0 * heightRes;
+        const row1 = y1 * heightRes;
+        const hBaked =
+          (heights[row0 + x0] * (1 - fx) + heights[row0 + x1] * fx) * (1 - fy) +
+          (heights[row1 + x0] * (1 - fx) + heights[row1 + x1] * fx) * fy;
+        // undo the compression applied before the bin was baked
+        const i = y * simRes + x;
+        const h = expand(hBaked);
+        const w = expand(water[i]);
+        const depth = w - h;
+        const isWet = depth > 0.02;
+        wExp[i] = w;
+        wet[i] = isWet ? 1 : 0;
+        waterSurface[i] = isWet ? w : h;
+        waterYRaw[i] = isWet ? w : drySentinel;
+        riverDepth[i] = isWet ? depth : 0;
+        moisture[i] = isWet ? 1 : 0.35;
+      }
+    }
+
+    // Flow field: water-surface gradient over a ±2-cell stencil (8 m at the
+    // island's 4 m sim texel). A neighbour that is NOT wet contributes the
+    // cell's own water value, so a shoreline never prints a fake gradient.
+    const texel = WORLD_SIZE / simRes;
+    const span = 4 * texel; // metres between the two stencil samples
+    for (let y = 0; y < simRes; y++) {
+      for (let x = 0; x < simRes; x++) {
+        const i = y * simRes + x;
+        if (!wet[i]) continue;
+        const wC = wExp[i];
+        const at = (xx: number, yy: number): number => {
+          if (xx < 0 || yy < 0 || xx >= simRes || yy >= simRes) return wC;
+          const ni = yy * simRes + xx;
+          return wet[ni] ? wExp[ni] : wC;
+        };
+        const gx = (at(x + 2, y) - at(x - 2, y)) / span;
+        const gy = (at(x, y + 2) - at(x, y - 2)) / span;
+        const g = Math.hypot(gx, gy);
+        // flat sea / flat lake stay calm
+        if (g < 0.0015) continue;
+        const speed = Math.min(1, g * 12);
+        flowDir[i * 2] = (-gx / g) * speed;
+        flowDir[i * 2 + 1] = (-gy / g) * speed;
+        flowStrength[i] = Math.min(1, speed * 1.3);
+      }
+    }
+
+    return {
+      waterSurface: instancedArray(waterSurface, 'float'),
+      flowStrength: instancedArray(flowStrength, 'float'),
+      riverDepth: instancedArray(riverDepth, 'float'),
+      flowDir: instancedArray(flowDir, 'vec2'),
+      moisture: instancedArray(moisture, 'float'),
+      waterYRaw: instancedArray(waterYRaw, 'float'),
+    };
   }
 
   /** CPU height lookup (bilinear) — camera clamping, bookmarks, tools */

@@ -16,24 +16,36 @@ import { heightAt, waterAt, isWet } from './heightmap.js';
 
 export const SEED = 1; // LAAS default world seed (baked file carries its own seed)
 /**
- * Render/scatter extent only (the 4096 m LAAS world is cropped to this square).
- * It is NOT the movement boundary any more — P268 moved that to PLAY_RADIUS,
- * a disc. Scatter stops at WORLD_HALF − 12, well outside the play disc, so the
- * unreachable rim stays vegetated; the boundary mist hides it anyway.
+ * Legacy 572 m square: the old crop of the 4096 m LAAS world (P297c measured
+ * the scatter, see below — this is NOT the terrain edge any more). Kept only
+ * because a few call sites still reference the "old map" for compatibility.
  */
 export const WORLD_HALF = 572;
 /**
- * P268: the playable area is a DISC of this radius, not the old ±562 m square.
- * A square let the player walk 795 m out along a diagonal and stopped them in
- * the middle of open ground at 562 m on the axes — an invisible wall with no
- * relation to the terrain. A single radius keeps that distance constant in
- * every direction, and the client fades a boundary mist in over the last
- * FOG_BAND metres so the stop reads as thick fog rather than a wall.
+ * P297c: the playable terrain is the WHOLE 4096 m baked world, not a 572 m
+ * crop. Measured with `tools/probe-veg-extent.mjs` (reads the GPU scatter
+ * buffers back): 90 894 trees spanning x,z ∈ [−2048, +2048] — the vegetation
+ * dateline is the heightfield grid itself, and density RISES outward (25 707
+ * trees in the 2000–2200 m radial bin vs 113 in 0–200 m). So a bound anywhere
+ * inside ±2000 stops the player in the middle of a forest they can see.
  *
- * 470 m sits inside the scattered vegetation limit (WORLD_HALF − 12 = 560) and
- * covers the enemy spawn ring (0.66–0.88 × radius). The 39°–53° sector runs
- * into deep lake water as early as 236 m; that is a natural shoreline stop, not
- * a wall, and the radial clamp simply never gets to fire there.
+ * The bound is 1940, not 2048: `TerrainTiles` blends the analytic far shell in
+ * over the last ~100 m (edgeBlend ramps at WORLD_HALF·0.95 = 1945), and the
+ * shell's vertices sit deliberately below the tile mesh — standing on that
+ * blend means feet in the ground. 1940 is the last square metre of PURE baked
+ * tile terrain, so the stop lands on real ground with a real heightfield.
+ *
+ * P297: P268 had shrunk movement to a 470 m disc so the stop always read as
+ * fog; owner asked for the bound to sit on the terrain edge instead, so
+ * clampToWorld is a per-axis square clamp again. The boundary mist (PostStack)
+ * keys off the same square distance with a 70 m band (P297b), so the fog card
+ * arrives only in the last stretch — the cleared, walkable area really is the
+ * whole world now.
+ */
+export const PLAY_HALF = 1940;
+/**
+ * Gameplay-radius (not the movement bound): spawn pickers and the enemy ring
+ * stay in the central 470 m so density does not collapse when the map opens up.
  */
 export const PLAY_RADIUS = 470;
 /** Kept for API compatibility (enemy spawn ring uses it). */
@@ -147,24 +159,31 @@ export function isIslandWorld() {
 }
 
 /**
- * Clamp a point inside the playable disc (P268: radial, was per-axis square).
+ * Clamp a point inside the playable world.
+ *
+ * P297: the default world is a SQUARE again, ±PLAY_HALF — the movement bound
+ * sits on the terrain edge (obstacles ±572, scatters ±560), so the player can
+ * reach every metre of ground that actually exists and is never stopped in
+ * the middle of clear, walked-on terrain (P268's complaint about the old
+ * square was a disc 90 m inside the vegetation, not the square itself).
+ * The boundary mist is square-matched (Chebyshev distance), so it still closes
+ * before the stop.
+ *
  * A target in water deeper than WALK_DEPTH is pulled back along the same ray
  * to the first wadeable point.
  *
- * ISLAND: there is no disc. The island's own boundary is its coastline, and
+ * ISLAND: there is no square. The island's own boundary is its coastline, and
  * the baked water layer already encodes "too deep to wade" — the deep-water
- * pull-back below is the whole boundary rule. Applying PLAY_RADIUS (470 m)
- * here would fence the player out of most of a 3.6 km island.
+ * pull-back below is the whole boundary rule. Applying PLAY_HALF here would
+ * fence the player out of most of a 3.6 km island.
  */
 export function clampToWorld(x, z, margin = 8) {
-  const lim = PLAY_RADIUS - margin;
-  const r = Math.hypot(x, z);
   let cx = x;
   let cz = z;
-  if (!isIslandWorld() && r > lim) {
-    const k = lim / r;
-    cx = x * k;
-    cz = z * k;
+  if (!isIslandWorld()) {
+    const lim = PLAY_HALF - margin;
+    cx = Math.min(lim, Math.max(-lim, x));
+    cz = Math.min(lim, Math.max(-lim, z));
   }
   if (heightAt(cx, cz) >= waterAt(cx, cz) - WALK_DEPTH) return [cx, cz];
   const rr = Math.hypot(cx, cz);

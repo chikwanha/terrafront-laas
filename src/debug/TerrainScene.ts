@@ -112,6 +112,17 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
   }
   (engine as unknown as { heightfield?: Heightfield }).heightfield = hf;
 
+  // Island only: the open sea is a flat sheet that has to REACH the horizon.
+  // From 1 km up the geometric horizon is ~750 km away, so the default 30 km
+  // far plane left a band of below-horizon sky (the sky LUT's "distant land")
+  // above the water. 1000 km puts that band under one pixel; standard-z depth
+  // precision depends on `near` only, so the near field is unaffected, and the
+  // post stack's sky test (depth ≥ 0.9999999) still only fires at the plane.
+  if (hf.seaLevel != null) {
+    engine.camera.far = 1_000_000;
+    engine.camera.updateProjectionMatrix();
+  }
+
   if (hf.cpuHeights) {
     let maxH = -Infinity;
     for (let i = 0; i < hf.cpuHeights.length; i += 7) {
@@ -194,6 +205,7 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
   // shell refs for the panel toggles (declared before the builders that use them)
   let canopyShellRef: Mesh | null = null;
   let terrainFarShellRef: Mesh | null = null;
+  let terrainTilesRef: TerrainTiles | null = null;
   const view = new URLSearchParams(window.location.search).get('view');
   if (view === 'scatter') addScatterDebug(engine.scene, scatter);
   if (view === 'split' && hf.preErosion) {
@@ -211,6 +223,7 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
     });
   } else {
     const tiles = new TerrainTiles(hf, view, { gi, canopyTex });
+    terrainTilesRef = tiles;
     engine.scene.add(tiles.mesh);
     engine.scene.add(tiles.farShell);
     terrainFarShellRef = tiles.farShell;
@@ -345,6 +358,7 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
     terrainSpec,
     canopyShell: canopyShellRef,
     terrainFarShell: terrainFarShellRef,
+    terrainTiles: terrainTilesRef,
     gi,
   };
 

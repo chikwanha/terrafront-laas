@@ -205,7 +205,7 @@ export function rayGround(ox, oy, oz, dx, dy, dz, maxT, step = 0.9) {
  *  `kind` is what stopped the round: 0 terrain/sky, 1 body, 2 trunk, 3 rock —
  *  the client turns 2/3 into a bullet-hole decal (P142). `nx/ny/nz` is the
  *  surface normal for kind 2/3, zeros otherwise. */
-export const shotOut = { dist: 0, target: 0, head: false, kind: 0, x: 0, y: 0, z: 0, hx: 0, hy: 0, hz: 0, nx: 0, ny: 0, nz: 0 };
+export const shotOut = { dist: 0, target: 0, head: false, zone: 1, mult: 1, kind: 0, x: 0, y: 0, z: 0, hx: 0, hy: 0, hz: 0, nx: 0, ny: 0, nz: 0 };
 
 const segOut = { t: 0, s: 0, d2: 0 };
 
@@ -334,6 +334,11 @@ export function castSegment(ox, oy, oz, px, py, pz, targets, out = shotOut, targ
   }
   let target = 0;
   let head = false;
+  // P362: mobs carry their own body-part tiers; players keep HIT_TIERS. Both
+  // write the same zone/mult so the authority stays the only place damage is
+  // decided — a client cannot pick a favourable hitbox by editing a packet.
+  let zone = 1;
+  let mult = 1;
   out.hx = 0;
   out.hy = 0;
   out.hz = 0;
@@ -353,7 +358,8 @@ export function castSegment(ox, oy, oz, px, py, pz, targets, out = shotOut, targ
     let entry = Infinity;
     let pickTier = null;
     let pickS = 0;
-    for (const tier of HIT_TIERS) {
+    const tiers = t.hitTiers ?? HIT_TIERS;
+    for (const tier of tiers) {
       const cy = t.y + tier.y;
       segSeg(ox, oy, oz, px, py, pz, t.x, cy, t.z, t.x + mvx, cy, t.z + mvz, segOut);
       if (segOut.d2 > tier.r * tier.r) continue;
@@ -367,6 +373,8 @@ export function castSegment(ox, oy, oz, px, py, pz, targets, out = shotOut, targ
     best = entry;
     target = t.id;
     head = pickTier.head;
+    zone = pickTier.zone ?? (head ? 0 : 1);
+    mult = pickTier.mult ?? 1;
     kind = 1;
     onx = 0;
     ony = 0;
@@ -381,6 +389,8 @@ export function castSegment(ox, oy, oz, px, py, pz, targets, out = shotOut, targ
   out.dist = best;
   out.target = target;
   out.head = head;
+  out.zone = zone;
+  out.mult = mult;
   out.kind = kind;
   out.nx = onx;
   out.ny = ony;

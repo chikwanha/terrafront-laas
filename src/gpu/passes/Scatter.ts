@@ -45,7 +45,7 @@ import type { WorldSeed } from '../../core/Seed';
 import type { Heightfield } from '../../world/Heightfield';
 import { LAKE_LEVEL, RELIEF_SCALE, TREELINE, WORLD_SIZE } from '../../world/WorldConst';
 import { fbm3 } from '../noise/NoiseTSL';
-import type { NF, NI, NU, NV2, NV4 } from '../TSLTypes';
+import type { NB, NF, NI, NU, NV2, NV4 } from '../TSLTypes';
 
 /** geometry-pool class ids (variant index lives in the low 3 bits of idF) */
 export const enum VegClass {
@@ -239,6 +239,45 @@ function sampleSite(hf: Heightfield, wpos: NV2): SiteSamples {
 
 type AtomicCounter = ReturnType<StorageBufferNode<'uint'>['toAtomic']>;
 
+/**
+ * Island-only shore clearance (m above sea level). The terrain material paints
+ * pale sand up to sea + 3.4 and perturbs that contour by ±1.1 m of noise, so
+ * nothing may be planted below sea + 4.2 — that leaves a clean margin where
+ * the sand is fully opaque.
+ */
+export const SHORE_CLEAR = 4.2;
+/** vegetation thins out over this many metres above the clearance */
+export const SHORE_FADE = 1.5;
+
+/**
+ * Hard shore exclusion: nothing grows below the waterline (island: the sea
+ * level plus the dry-sand band above it). `lakeMargin` keeps each caller's own
+ * default-world margin, so the synthesised world is unchanged.
+ */
+export function belowShore(
+  hf: Heightfield,
+  h: NF,
+  lakeMargin: number = 0.4 * RELIEF_SCALE,
+): NB {
+  const sea = hf.seaLevel;
+  return sea == null
+    ? h.lessThan(LAKE_LEVEL + lakeMargin)
+    : h.lessThan(sea + SHORE_CLEAR);
+}
+
+/**
+ * Soft shore weight (island only): density ramps 0 → 1 over SHORE_FADE above
+ * the clearance so the beach edge thins out instead of ending on a line.
+ * Returns null for the default world — callers must skip the multiply so its
+ * shader graph stays untouched.
+ */
+export function shoreFade(hf: Heightfield, h: NF): NF | null {
+  const sea = hf.seaLevel;
+  return sea == null
+    ? null
+    : smoothstep(sea + SHORE_CLEAR, sea + SHORE_CLEAR + SHORE_FADE, h);
+}
+
 /** append helper: idx = old counter value; write when under cap */
 function append(
   counter: AtomicCounter,
@@ -387,7 +426,7 @@ export async function runScatter(
     const s = sampleSite(hf, wpos);
 
     // hard exclusions: open/standing water, river channels, lake shelf
-    If(s.h.lessThan(LAKE_LEVEL + 0.4 * RELIEF_SCALE), () => {
+    If(belowShore(hf, s.h), () => {
       Return();
     });
     If(
@@ -413,7 +452,12 @@ export async function runScatter(
       .mul(snowFade)
       .mul(s.vegDens.mul(0.85).add(0.15))
       .mul(float(1).sub(s.rockExp.mul(0.65)));
-    If(cellHash(cell, sT ^ 0x1234f).greaterThanEqual(accept), () => {
+    const shore = shoreFade(hf, s.h);
+    If(
+      cellHash(cell, sT ^ 0x1234f).greaterThanEqual(
+        shore ? accept.mul(shore) : accept,
+      ),
+      () => {
       Return();
     });
 
@@ -510,7 +554,7 @@ export async function runScatter(
     const wpos = cell.add(jit).div(underG).sub(0.5).mul(WORLD_SIZE);
     const s = sampleSite(hf, wpos);
 
-    If(s.h.lessThan(LAKE_LEVEL + 0.35 * RELIEF_SCALE), () => {
+    If(belowShore(hf, s.h, 0.35 * RELIEF_SCALE), () => {
       Return();
     });
     If(
@@ -534,7 +578,12 @@ export async function runScatter(
       .mul(float(1).sub(s.snow.mul(0.9)))
       .mul(s.vegDens.mul(0.9).add(0.1))
       .mul(float(1).sub(s.rockExp.mul(0.85)));
-    If(cellHash(cell, sU ^ 0x2477).greaterThanEqual(accept), () => {
+    const shore = shoreFade(hf, s.h);
+    If(
+      cellHash(cell, sU ^ 0x2477).greaterThanEqual(
+        shore ? accept.mul(shore) : accept,
+      ),
+      () => {
       Return();
     });
 
@@ -616,7 +665,7 @@ export async function runScatter(
     const wpos = cell.add(jit).div(extraG).sub(0.5).mul(WORLD_SIZE);
     const s = sampleSite(hf, wpos);
 
-    If(s.h.lessThan(LAKE_LEVEL + 0.3 * RELIEF_SCALE), () => {
+    If(belowShore(hf, s.h, 0.3 * RELIEF_SCALE), () => {
       Return();
     });
     If(
@@ -641,7 +690,12 @@ export async function runScatter(
     );
     const wSum = w0.add(w1).add(w2).add(w3);
     const accept = dens.mul(slopeFade).mul(wSum.min(1));
-    If(cellHash(cell, sE ^ 0x3f21).greaterThanEqual(accept), () => {
+    const shore = shoreFade(hf, s.h);
+    If(
+      cellHash(cell, sE ^ 0x3f21).greaterThanEqual(
+        shore ? accept.mul(shore) : accept,
+      ),
+      () => {
       Return();
     });
 
@@ -735,6 +789,7 @@ export async function runScatter(
     const jit = cellHash2(cell, sS);
     const wpos = cell.add(jit).div(stoneG).sub(0.5).mul(WORLD_SIZE);
     const s = sampleSite(hf, wpos);
+    // NOT shore-gated: rocks and driftwood belong on a beach
     If(s.h.lessThan(LAKE_LEVEL + 0.25 * RELIEF_SCALE), () => {
       Return();
     });

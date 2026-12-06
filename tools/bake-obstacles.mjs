@@ -34,13 +34,13 @@ const OUT = resolve('public/terrain/laas-obstacles.bin');
 const TRUNK_RADIUS_K = [0.017, 0.021, 0.024, 0.015, 0.045, 0.022];
 /** Trunk radius at the top of the capsule, as a fraction of the base radius. */
 const TRUNK_TOP_K = 0.18;
-/** Gameplay is confined to the central ±WORLD_HALF of the 4096 m world
- *  (shared/terrain.js clampToWorld). Obstacles further out can never be
- *  touched, so the bake drops them instead of shipping 125 k records the
- *  server would have to index and hold: the 1144 m square is ~8% of the area.
- *  The margin keeps trees just outside the wall in the table, so a body pressed
- *  against the clamp still collides with what it visibly stands next to. */
-const PLAY_HALF = 572;
+/** P297c: gameplay now spans the whole baked world. The bound is
+ *  shared/terrain.js `PLAY_HALF = 1940` (the terrain edge before the analytic
+ *  far shell starts blending in at 1945), not the old 572 m crop. The margin
+ *  keeps trees just outside the wall in the table, so a body pressed against
+ *  the clamp still collides with what it visibly stands next to.
+ *  Table size: ~89 k rows ≈ 3.2 MB (was 8.9 k / 321 KB at the 572 crop). */
+const PLAY_HALF = 1940;
 const OUTER_MARGIN = 60;
 
 /** Rocks worth colliding with: Boulder 18, Slab 19, StoneL 20. StoneM/S are

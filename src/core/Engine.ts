@@ -12,6 +12,7 @@ import { FRAME_ASPECT, frameBox } from './frame';
 import { installPositionInvariance } from '../render/VegPrepass';
 import { GpuProfiler } from './GpuProfiler';
 import { watchPipelines } from './PipelineWatch';
+import { installFreezeWatch, watchFreeze } from './FreezeWatch';
 import type { EngineStats, LaasHooks } from './Hooks';
 import type { LaasParams } from './Params';
 
@@ -42,7 +43,7 @@ export class Engine {
   post: {
     render(): void;
     meter(renderer: WebGPURenderer): void;
-    /** body radius for the boundary mist (PostStack owns the ramp) */
+    /** body distance to the square world bound (PostStack owns the ramp) */
     focusRadius?: number;
     /** P343: live torch cone for the screen-space shaft (PostStack only) */
     setTorchBeam?(
@@ -123,6 +124,9 @@ export class Engine {
     container.appendChild(renderer.domElement);
 
     const engine = new Engine(renderer, params, hooks);
+    // P299: a frozen frame leaves a line in logs/freeze.log on the room server;
+    // `device.lost` is wired here because onuncapturederror never reports it.
+    installFreezeWatch(renderer, { preset: params.preset, world: params.world, dpr: dprCap });
     engine.timestampsSupported = (hooks.diag?.features ?? []).includes('timestamp-query');
     if (engine.timestampsSupported) engine.profiler = new GpuProfiler(renderer);
     // depth-prepass correctness (see VegPrepass): position math must land
@@ -194,6 +198,8 @@ export class Engine {
     const c2 = performance.now();
     // P294: flag any pipeline that three compiles after boot (lazy = stutter).
     watchPipelines(this.renderer);
+    // P299: rawDt is the true wall gap — a multi-second freeze must reach disk.
+    watchFreeze(rawDt * 1000);
     this.stats.counters['cpu.updateMs100'] = Math.round((c1 - c0) * 100);
     this.stats.counters['cpu.submitMs100'] = Math.round((c2 - c1) * 100);
     this.collectStats(rawDt);

@@ -55,35 +55,45 @@ import { GradeUniforms, gradeParamsAt } from './ColorScript';
 import { runiform } from '../gpu/RenderUniform';
 import { gtaoLayer } from './Gtao';
 import { HalfResMrtNode, type HalfResEntry } from './HalfResMrt';
-import { PLAY_RADIUS, isIslandWorld } from '../shared/terrain.js';
+import { PLAY_HALF, isIslandWorld } from '../shared/terrain.js';
 
 /**
- * P268 boundary mist. The playable area is a disc of PLAY_RADIUS; the last
- * EDGE_FOG_BAND metres before it fade a dense mist in, so the hard stop reads
- * as "I can't see any further" instead of "I hit an invisible wall".
+ * P268 boundary mist. The playable area is the ±PLAY_HALF square (P297: the
+ * terrain edge); the last EDGE_FOG_BAND metres before it fade a dense mist in,
+ * so the hard stop reads as "I can't see any further" instead of "I hit an
+ * invisible wall".
  *
  * The strength ramp is CUBIC (t³): the first half of the band is nearly clear,
  * the last 60 m does most of the work — the fog closes fast right where the
  * clamp starts pushing back, and never reaches the interior.
  */
-const EDGE_FOG_BAND = 150;
+const EDGE_FOG_BAND = 70;
 /**
- * P278d: full strength lands at PLAY_RADIUS − 25, not at the clamp itself.
+ * P278d: full strength lands at PLAY_HALF − 12, not at the clamp itself.
  * Measured with the walk probe: the body is usually stopped by slope/obstacle
- * at r ≈ 457, and with the ramp ending on 460 the strongest reachable reading
- * was 0.92 — i.e. a 16 % see-through screen right where the player is stuck.
- * Ending 25 m short makes the wall of fog arrive BEFORE the wall, with margin
- * in every direction.
+ * a few metres short of the clamp, and with the ramp ending on the clamp the
+ * strongest reachable reading was 0.92 — i.e. a 16 % see-through screen right
+ * where the player is stuck. Ending short makes the wall of fog arrive BEFORE
+ * the wall, with margin in every direction.
+ *
+ * P297b: the band is 70 m, not P268's 150. With the bound moved out to the
+ * terrain edge, a 150 m band started tinting the frame 90 m inside the old
+ * 470 disc — the playable area had grown but the CLEAR area had not, and the
+ * owner read that as "the map did not get any bigger, only the fog did".
+ * 70 m keeps everything inside 490 m untouched and still lands full white
+ * ~4 m before the 552 clamp.
  */
-const EDGE_FOG_FULL_INSET = 25;
+const EDGE_FOG_FULL_INSET = 12;
 /**
- * P278b: optical depth alone can never be a true white-out — the chase camera
- * sits ~4 m behind the character, and even at edge = 1 that reads 81 %, so the
- * player still sees their own body inside the mist. The last stretch of the
- * ramp (edge 0.84 → 1, the final ~8 m before the clamp) is lifted to solid 1.0
- * so "full strength" means literally fog colour and nothing else.
+ * P297f: the card is driven by the ramp DIRECTLY. P278b used to gate it behind
+ * `EDGE_FOG_SOLID0 = 0.7` (nothing below, hard white above) because the old
+ * 150 m in-scene mist left a see-through 8 m at the clamp. With the ramp now
+ * linear over the whole band, that gate turned the last stretch into a binary
+ * pop: measured at the 1930 clamp, edge 0.55 and 0.0 rendered the SAME frame
+ * (mean lum 96 vs 96) and edge 1 jumped to 184 — 9 m of clear air, then a
+ * white wall, which is exactly what "雾墙" describes.
+ * Feeding the cubic ramp straight into the mix gives a 58 m fade instead.
  */
-const EDGE_FOG_SOLID0 = 0.7;
 
 /**
  * P346 — screen-space torch shaft. Every constant below is a verbatim copy of
@@ -182,12 +192,13 @@ export class PostStack {
    */
   readonly exposureComp = runiform(1);
   /**
-   * Horizontal radius of the BODY, not the camera. The chase camera sits up to
-   * ~5 m behind the shoulder anchor, so keying the boundary mist off
-   * `camera.position` makes the same full-strength spot read 0.86 when looking
-   * outward and 1.0 when looking inward — the player could stand in the wall of
-   * fog and see the map. TerrafrontGame writes `hypot(me.x, me.z)` here every
-   * frame; 0 means "no body" (debug scenes) and falls back to the camera.
+   * Boundary distance of the BODY, not the camera (P297: Chebyshev, because
+   * the bound is a square). The chase camera sits up to ~5 m behind the
+   * shoulder anchor, so keying the boundary mist off `camera.position` makes
+   * the same full-strength spot read 0.86 when looking outward and 1.0 when
+   * looking inward — the player could stand in the wall of fog and see the
+   * map. TerrafrontGame writes `max(|me.x|, |me.z|)` here every frame; 0 means
+   * "no body" (debug scenes) and falls back to the camera.
    */
   focusRadius = 0;
 
@@ -304,12 +315,16 @@ export class PostStack {
       // Still body radius, not camera — see `focusRadius`.
       //
       // ISLAND: no boundary at all. The island's edge is its coastline and the
-      // open sea beyond it, so a radial fog card at PLAY_RADIUS (470 m) would
-      // sit inside the shoreline and read as a wall. `isIslandWorld()` is read per frame
+      // open sea beyond it, so a fog card at PLAY_HALF (560 m) would sit inside
+      // the shoreline and read as a wall. `isIslandWorld()` is read per frame
       // because the preset is installed at boot, after this module is built.
+      //
+      // P297: the default world's bound is a SQUARE, so the distance that
+      // matters is Chebyshev (max of |x|,|z|), not the radius — `focusRadius`
+      // carries that number (TerrafrontGame writes it from the body).
       const camR = this.focusRadius > 0
         ? this.focusRadius
-        : Math.hypot(camera.position.x, camera.position.z);
+        : Math.max(Math.abs(camera.position.x), Math.abs(camera.position.z));
       // Full strength lands EDGE_FOG_FULL_INSET metres inside the clamp — see
       // that constant: the body usually stops on slope short of the clamp, and
       // the fog has to be total there or the "wall" reads as translucent.
@@ -319,7 +334,7 @@ export class PostStack {
           1,
           Math.max(
             0,
-            (camR - (PLAY_RADIUS - EDGE_FOG_BAND)) /
+            (camR - (PLAY_HALF - EDGE_FOG_BAND)) /
               (EDGE_FOG_BAND - EDGE_FOG_FULL_INSET),
           ),
         );
@@ -331,9 +346,9 @@ export class PostStack {
         ? Math.min(1, Math.max(0, qaForce))
         : e0 * e0 * e0;
       atmosphere.edgeFog.value = edge;
-      // Same smoothstep, on the CPU, for the opaque end-card (see uEdgeSolid).
-      const st = Math.min(1, Math.max(0, (edge - EDGE_FOG_SOLID0) / (1 - EDGE_FOG_SOLID0)));
-      uEdgeSolid.value = st * st * (3 - 2 * st);
+      // P297f: no extra gate — the ramp is already a smooth cubic (edge = e0^3),
+      // so a second smoothstep would only re-steepen it at both ends.
+      uEdgeSolid.value = edge;
       (window as unknown as { __edgeFogValue?: number }).__edgeFogValue = edge;
     };
     const camPosW = vec3(uCamPos);

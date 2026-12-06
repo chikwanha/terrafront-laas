@@ -13,9 +13,11 @@ import {
   Fn,
   If,
   float,
+  PCFShadowFilter,
   interleavedGradientNoise,
   positionWorld,
   reference,
+  renderGroup,
   screenCoordinate,
   texture,
   vogelDiskSample,
@@ -44,17 +46,31 @@ interface ShadowFilterInputs {
 /**
  * PCSS filter, same calling convention as three's built-in shadow filters.
  * NOTE: typed loosely — the harness passes a plain object at build time.
+ *
+ * `cloudGate` is applied INSIDE this Fn as a closure. Do not wrap it in a
+ * second Fn that forwards `inputs` through: three hands the filter a proxy
+ * object and re-proxying it drops every named field, which fails as
+ * `Cannot read properties of undefined (reading 'camera')` at build time and
+ * leaves every material with an invalid fragment module.
  */
-export const pcssFilter = Fn((inputs: unknown) => {
+const buildPcssFilter = (cloudGate?: (wxz: NV2) => NF): unknown =>
+  Fn((inputs: unknown) => {
   const { depthTexture, shadowCoord, shadow } = inputs as ShadowFilterInputs;
-  const mapSize = reference('mapSize', 'vec2', shadow);
-  const radius = reference('radius', 'float', shadow);
+  // `.setGroup(renderGroup)` is mandatory: three's own ShadowFilterNode declares
+  // every mapSize/radius reference that way. Without it the uniforms are not
+  // bound in the shadow group and the generated WGSL fails module validation
+  // (85 invalid fragment pipelines, no obvious message).
+  const gref = <T>(name: string, type: string, obj: object): T =>
+    (reference(name, type, obj) as unknown as { setGroup: (g: unknown) => unknown })
+      .setGroup(renderGroup) as T;
+  const mapSize = gref<NV2>('mapSize', 'vec2', shadow);
+  const radius = gref<NF>('radius', 'float', shadow);
   const cam = (shadow as { camera?: object }).camera ?? {};
   // cascade ortho extent + depth range → world-metric conversions
-  const camL = reference('left', 'float', cam);
-  const camR = reference('right', 'float', cam);
-  const camN = reference('near', 'float', cam);
-  const camF = reference('far', 'float', cam);
+  const camL = gref<NF>('left', 'float', cam);
+  const camR = gref<NF>('right', 'float', cam);
+  const camN = gref<NF>('near', 'float', cam);
+  const camF = gref<NF>('far', 'float', cam);
   const span = camR.sub(camL).max(1); // world meters across the map
   const depthRange = camF.sub(camN).max(1); // world meters across depth 0..1
   const texel = float(1).div(mapSize.x);
@@ -106,8 +122,39 @@ export const pcssFilter = Fn((inputs: unknown) => {
     }
     result.assign(sum.div(PCF_TAPS));
   });
+  // P359: cloud transmittance gates ONLY the direct sun term, so it multiplies
+  // the visibility instead of being applied in post (terrafront's approach
+  // would darken ambient too).
+  // NaN guard: one bad cloud sample must not erase every cast shadow.
+  if (cloudGate !== undefined) {
+    const c = cloudGate(positionWorld.xz);
+    result.mulAssign(c.equal(c).select(c.clamp(0, 1), float(1)));
+  }
   return result;
 });
+
+/** PCSS standalone (no cloud gate) — the reference filter for this scene. */
+export const pcssFilter = buildPcssFilter();
+
+/**
+ * Cloud gate on top of three's own PCF filter — the shipping path.
+ *
+ * The base filter is invoked with a FRESH plain object, never with the `inputs`
+ * proxy three hands us: re-proxying a proxy dropped `shadow` and threw
+ * `Cannot read properties of undefined (reading 'camera')` at build time.
+ */
+const buildGatedFilter = (cloudGate: (wxz: NV2) => NF): unknown =>
+  Fn((inputs: unknown) => {
+    const { depthTexture, shadowCoord, shadow } = inputs as ShadowFilterInputs;
+    const base = (PCFShadowFilter as unknown as (i: unknown) => NF)({
+      depthTexture,
+      shadowCoord,
+      shadow,
+      depthLayer: (inputs as { depthLayer?: number }).depthLayer,
+    });
+    const c = cloudGate(positionWorld.xz);
+    return base.mul(c.equal(c).select(c.clamp(0, 1), float(1)));
+  });
 
 export interface ShadowRig {
   csm: CSMShadowNode;
@@ -159,24 +206,29 @@ export function setupSunShadows(
   sun.shadow.camera.near = 1;
   sun.shadow.camera.far = lightMargin + maxFar * 2.2;
 
-  if (!ablate.has('pcss')) {
-    const gate = ablate.has('cloudshadow') ? undefined : cloudShadow;
-    const filter = gate
-      ? Fn((inputs: unknown) => {
-          const base = (pcssFilter as unknown as (i: unknown) => NF)(inputs);
-          // clamp + self-equality guard: a single NaN from the cloud-shadow
-          // sample poisons the multiply and erases ALL cast shadows
-          const c = gate(positionWorld.xz);
-          const safe = c.equal(c).select(c.clamp(0, 1), float(1));
-          return base.mul(safe);
-        })
-      : pcssFilter;
-    (sun.shadow as unknown as { filterNode: unknown }).filterNode = filter;
-  }
+  // P359: the filter CANNOT be attached to `sun.shadow.filterNode` alone.
+  // CSMShadowNode._init() does `light.shadow.clone()` per cascade and three's
+  // LightShadow.copy() does not copy `filterNode` (it copies bias/biasNode/
+  // radius/mapSize only), so every cascade silently fell back to the default
+  // PCF filter — the cloud gate and the PCSS override were both dead. The
+  // filter has to be stamped onto the cascade shadows AFTER `_init` runs,
+  // which is lazy (first material build), hence the override below.
+  //
+  // OPT-IN (`?cloudshadow=1`) until the sampler budget is sorted: the gate adds
+  // one texture read to EVERY lit material, and four of them already sit at
+  // WebGPU's 16-samplers-per-fragment-stage hard cap (adapter max is 16 on this
+  // machine — asking for more is not an option). With the gate on, those four
+  // pipelines fail to compile; the scene still draws, but shipping that is not
+  // acceptable. See docs/P359 for the two candidate fixes.
+  const q = new URLSearchParams(window.location.search);
+  const gate = ablate.has('cloudshadow') || q.get('cloudshadow') !== '1' ? undefined : cloudShadow;
+  // ?cloudblack=1 — bisect: if the ground does NOT go black, the filter is not
+  // reaching the material (as opposed to the map reading ≈1).
+  const gateUsed = q.get('cloudblack') === '1' ? (() => float(0)) : gate;
+  const filter = gateUsed === undefined ? undefined : buildGatedFilter(gateUsed);
 
   // shadow-debug bisects: ?csmcasc=1 single cascade, ?csmfade=0 hard splits,
   // ?shadowcache=0 re-renders every cascade every frame (perf A/B)
-  const q = new URLSearchParams(window.location.search);
   // Near-heavy tessellation by default: ?csmsplit=practical restores three's
   // practical split, ?csmnear=12,50,200 retunes the near field (metres).
   const nearBreaks = (q.get('csmnear') ?? '')
@@ -196,6 +248,28 @@ export function setupSunShadows(
       ? new CSMShadowNode(sun, csmOpts)
       : new CachedCsmShadowNode(sun, csmOpts);
   csm.fade = q.get('csmfade') !== '0';
+
+  // Stamp the filter onto the cascade shadows right after CSMShadowNode has
+  // cloned them (see P359 note above). Verified at runtime by
+  // tools/probe-cloudshadow-wiring.mjs — without this, all 4 cascades report
+  // `filterNode === undefined`.
+  if (filter !== undefined) {
+    type CsmInternals = {
+      _init: (builder: unknown) => void;
+      lights: { shadow: { filterNode?: unknown } }[];
+    };
+    const csmI = csm as unknown as CsmInternals;
+    const stamp = (): void => {
+      for (const lw of csmI.lights) {
+        if (lw.shadow.filterNode === undefined) lw.shadow.filterNode = filter;
+      }
+    };
+    const init = csmI._init.bind(csm);
+    csmI._init = (builder: unknown): void => {
+      init(builder);
+      stamp();
+    };
+  }
   // Per-cascade, world-metric bias (ShadowBias.ts). updateFrustums is the only
   // event that changes a cascade's extent, so it is the only place that has to
   // re-derive it — the instance-level wrapper covers both node classes, the

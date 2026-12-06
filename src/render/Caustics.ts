@@ -222,17 +222,26 @@ export function causticTint(wp: NV3, depthIn?: NF): NF {
   const offA = vel.mul(ph1.div(FLOW_CYC));
   const offB = vel.mul(ph2.div(FLOW_CYC)).add(vec2(2.17, 5.31));
 
-  // STATIC domain warp before the tile lookup: ±~0.9 m fbm-gradient
-  // offsets over ~31 m features relabel space per tile instance, so the
-  // repeat never lines up (user: "weird very repetitive pattern close to
-  // the camera"). Time-invariant — the advection still flows through it.
+  // STATIC domain warp before the tile lookup: fbm-gradient offsets relabel
+  // space per tile instance, so the repeat never lines up (user: "weird very
+  // repetitive pattern close to the camera"). Time-invariant — the advection
+  // still flows through it. The island's wide, flat, near-still shallows
+  // (flow ≈ 0, no current to hide it) exposed the 11 m tile's self-repetition
+  // as a coherent ~11 m diamond net on the sand bed: there the warp is pushed
+  // from ±0.9 m to ±2.2 m (2–7 caustic-cell widths of phase drift) and the
+  // tint gain is modulated per tile instance off the same fetch. The default
+  // world keeps its tuned ±0.9 m / no gain modulation (AGENT.md sacred rule).
   let surfW = surf;
+  let tileMod: NF = float(1);
   const nA = hf.noiseA;
   if (nA) {
-    const wgrad = (
-      texture(nA, surf.div(31 * PERIOD_FBM), 0) as unknown as NV4
-    ).zw;
-    surfW = surf.add(wgrad.clamp(-2, 2).mul(0.45)) as typeof surf;
+    const w4 = texture(nA, surf.div(31 * PERIOD_FBM), 0) as unknown as NV4;
+    if (hf.seaLevel != null) {
+      surfW = surf.add(w4.zw.clamp(-2, 2).mul(2.2)) as typeof surf;
+      tileMod = float(0.5).add(w4.x.mul(0.5));
+    } else {
+      surfW = surf.add(w4.zw.clamp(-2, 2).mul(0.45)) as typeof surf;
+    }
   }
 
   // defocus with depth: push down the mip chain (texture is trilinear).
@@ -241,7 +250,34 @@ export function causticTint(wp: NV3, depthIn?: NF): NF {
   const lod = clamp(depth.mul(0.55), 0, 3);
   const tap = (off: NV2): NF =>
     (texture(bake.tex, surfW.sub(off).div(CAUSTIC_TILE)).bias(lod) as unknown as NV4).x;
-  const pat = mix(tap(offA), tap(offB), w2);
+  let pat = mix(tap(offA), tap(offB), w2);
+  if (hf.seaLevel != null) {
+    // The bake is an exactly-tileable 11 m lattice. A 31 m domain warp only
+    // shifts its phase, so wide still shallows still read as a diamond net.
+    // Add a second sample at a rotated, non-integer scale: the two lattices
+    // beat at ~40 m instead of 11 m, which removes the visible grid. One
+    // extra fetch, island only (default world graph unchanged).
+    const cs = Math.cos(0.73);
+    const sn = Math.sin(0.73);
+    const surf2 = vec2(
+      surfW.x.mul(cs).sub(surfW.y.mul(sn)),
+      surfW.x.mul(sn).add(surfW.y.mul(cs)),
+    ).mul(1 / 1.37).add(vec2(3.7, 1.9));
+    const tap2 = (texture(bake.tex, surf2.div(CAUSTIC_TILE)).bias(lod) as unknown as NV4).x;
+    pat = pat.mul(0.62).add(tap2.mul(0.38));
+
+    // Open sea has no current and a wide, flat, pale sand bed: the tile
+    // lattice is most visible exactly there. Keep caustics only where the
+    // water surface is ABOVE sea level (rivers and the valley lake); the
+    // estuary mouth is sea-level water and must lose the grid too. The
+    // default world never enters this branch.
+    const lakeK = smoothstep(
+      hf.seaLevel + 0.35,
+      hf.seaLevel + 1.0,
+      depth.add(wp.y),
+    );
+    pat = pat.mul(lakeK);
+  }
 
   const submerged = smoothstep(0.025, 0.09, depth);
   // FOCAL RAMP (user: "horribly strong in shallow water"): refraction
@@ -251,7 +287,7 @@ export function causticTint(wp: NV3, depthIn?: NF): NF {
   const focal = smoothstep(0.04, 0.5, depth);
   const deepFade = exp(depth.max(0).mul(-0.32));
   const sunUp = smoothstep(0.03, 0.16, sunDir.y);
-  return pat.mul(submerged).mul(focal).mul(deepFade).mul(sunUp);
+  return pat.mul(tileMod).mul(submerged).mul(focal).mul(deepFade).mul(sunUp);
 }
 
 /** lit-graph triage variant: x = gated tint, y = gate product, z = raw pattern */

@@ -886,7 +886,7 @@ const BEAM_TARGETS: { id: number; x: number; y: number; z: number; dead: boolean
 /** Dedicated out object — castSegment's default is the SHARED `shotOut`, and
  *  writing that from a light march would clobber an aim/bullet trace running
  *  in the same frame. */
-const beamCastOut = { dist: 0, target: 0, head: false, kind: 0, x: 0, y: 0, z: 0, hx: 0, hy: 0, hz: 0, nx: 0, ny: 0, nz: 0 };
+const beamCastOut = { dist: 0, target: 0, head: false, zone: 1, mult: 1, kind: 0, x: 0, y: 0, z: 0, hx: 0, hy: 0, hz: 0, nx: 0, ny: 0, nz: 0 };
 
 /** P209: distance along the beam axis to the first terrain/trunk/rock hit, or
  *  -1 when the axis reaches `maxT` clear. Truncating the shaft here is what

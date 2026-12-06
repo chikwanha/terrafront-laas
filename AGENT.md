@@ -52,12 +52,30 @@ Gotchas append-only）；每个 milestone 提交一次 git（见 §4 红线）�
 
 - 端口：8791 = 本项目房间服务器（`PORT=8791 node src/server/index.mjs`，
   同时 serve dist + ws 权威 + `/api/debug-settings`）；5173 = vite dev
-  （proxy `/ws` `/api` `/health` → 8791）；HTTPS 8443 可选（LAN 自签证书，
-  `certs/`）。8790/8240 归 terrafront，别碰。
+  （proxy `/ws` `/api` `/health` → 8791）；HTTPS **8444** 是 LAN 入口（自签
+  证书在 `certs/`，SAN=192.168.31.100）。注意：`src/server/index.mjs` 里
+  `HTTPS_PORT` 默认 8443，但两个启动入口都把它设成 8444 —— 8240 面板的
+  `D:\wangyi-ComfyUI-T90\service_hub\launch_terrafront_laas.py` 与
+  `restart_laas_server.bat`。8443 留给 legacy terrafront 的 TLS，**局域网
+  玩家一律用 `https://<lan-ip>:8444`**；http://<lan-ip>:8791 拿不到 WebGPU
+  （非 secure context，BrowserGate 直接报错，无 WebGL2 兜底）。8790/8240
+  归 terrafront，别碰。
+- **P299 冻结取证**：客户端 `src/core/FreezeWatch.ts` 每帧比对真实 rAF 间隙，
+  任何 >400 ms 的帧（或 GPU `device.lost`）自动 POST `/api/freeze`，服务器把
+  一行 JSON 追加到 `logs/freeze.log`（gapMs / recent 环 / gpu / heapMB /
+  drawCalls / triangles / preset / deviceLost / UA）。玩家什么都不用做，下次
+  卡死直接读这个文件。探针 `?preset=low` 对 laas **无效**：`src/main.ts:48`
+  已强制 `params.preset = 'low'`。
 - 当前常驻：8791 server 与 5173 vite 通常已在跑；改动后如何重启见 §4。
 - 改 `src/server/` 或 `src/shared/` → 必须重启 8791 才生效。
 - probes（`tools/probe-*.mjs`）默认打 **8791（dist 产物）**。前端改完必须
   `npm run build` 再 probe，否则测的是旧包；想即时迭代用 5173 dev。
+- **所有探针必须带硬超时（默认 180 s）**：`node tools/run-probe.mjs 180 node
+  tools/probe-xxx.mjs`（或 `npm run probe -- 180 node tools/probe-xxx.mjs`）。
+  超时会杀掉整棵子进程树并返回 124；不要再裸跑 `node tools/probe-*.mjs`。
+- `?world=island` 是**默认地图的海岸裁剪副本**（`tools/make-coast-island.mjs`），
+  不是已删除的 Python 岛。重新生成会同时写 `public/terrain/island-heightmap.bin`、
+  `src/shared/island-coast.js`、`src/shared/island-rivers.js`；改 bin 后必须重启 8791。
 - Playwright WebGPU 启动配方：`tools/launch.ts` 自动探测
   `headless + channel:'chromium'` → 探测成功缓存在 `.cache/webgpu-flags.json`
   （本机首次跑会现探）。WebGPU 只在 secure context 存在 — 探测地址用
@@ -67,7 +85,8 @@ Gotchas append-only）；每个 milestone 提交一次 git（见 §4 红线）�
   console 才是验收。
 
 npm scripts：`dev`（5173）/ `build` / `preview`（5174）/ `typecheck` /
-`serve`（server，默认 8787 — 记得 PORT=8791）/ `shoot` / `compare` / `battery`。
+`probe`（`run-probe.mjs` 超时包装）/ `serve`（server，默认 8787 — 记得
+PORT=8791）/ `shoot` / `compare` / `battery`。
 
 ---
 
@@ -236,8 +255,19 @@ docs/            THREE-NOTES / DELTA / DEVIATIONS
 
 ### 6.4 网络 / 时钟 / 断线
 
-- 30 Hz tick（`TICK_RATE`）。协议：`welcome/state/hit/mobHit/mobDown/ammo/weapon/shot/
-  impact/spawn/mobSpawn/mobAttack/pong` + 调参包 `time/moa/breath`。
+- 30 Hz tick（`TICK_RATE`）。协议：`hello/welcome/state/hit/mobHit/mobDown/ammo/weapon/
+  shot/impact/spawn/mobSpawn/mobAttack/pong` + 调参包 `time/moa/breath`。
+- **P300 连接 ≠ 入场**：socket 在 boot 一开始就建（时钟/调参要用），但服务器只把它放进
+  `waiting`，**不进 `players`** —— 不模拟、不进快照、不被怪物锁定、也**不占 100 m 出生
+  净空**。客户端唤醒完最后一步（`game.setClientReady()`，main.ts 在 `bootUI.hide()` 前调）
+  才允许「进入战场」把 `{t:'enter'}` 发出去，服务器这时才 `makePlayer` + 重算出生点 +
+  回 `welcome/ammo/time`。boot 失败 = 永远不进场，不会留一具僵尸身体在房里。
+  - `waiting` 座位在 `sweepSeats()` 里只按**年龄**清（`PENDING_MAX_MS=180 s`），不查 pong：
+    主线程可能正卡在某次 pipeline 编译里十几秒，靠 pong 判定会误杀。
+  - 陈旧调参包（muzzle/shoulder/bloom…，`ws.onopen` 会重放）在 `waiting` 阶段进
+    `seat.queue`（上限 32 条），`enter` 时按正常 `handlePacket` 回放；`input` 包直接丢弃。
+  - `#play` **不禁用**：boot 屏 z 25 已经压住菜单，而探针/工具靠点 `#play` 关卡片。
+    boot 完成前的点击只是"记下要进场"（`wantEnter`），`setClientReady()` 时才真正发 `enter`。
 - **所有客户端偏好包必须断线重放**：`net.ts` 存 `lastMoa/lastBreath/lastTime`，重连后
   重发。加新包照这个模式，否则重连后服务器回默认值，玩家看到的和实际不一致。
 - 时钟权威在 `shared/time.js`：服务器 0.5 s 发一次，客户端**每帧预测**、包到只校正
@@ -492,6 +522,24 @@ docs/            THREE-NOTES / DELTA / DEVIATIONS
 - 面板分区按**前缀**过滤：新增控件必须在 HTML 里给它找个分组，否则控件静默消失（P310）。
 - 行数一多就分组，但**别按需重建 DOM**——只切 `display`，否则 `bindings` 里缓存的 input
   引用会集体失效、自动保存和探针全静默（P332）。
+- **P301 渲染档位（`#qa-tier`，高/中/低）**是一个"命名预设"，不是第二套系统：它只写
+  `veg.castCascades` / `veg.lodScale` / `csm.maxFar` / 渲染分辨率四个已有滑块的活值，
+  写完 `syncValues()` 让行跟着动。**存在 localStorage（`laas.renderTier`），不进
+  `debug-settings.json`** —— 那是全房共享的，弱机不该改主机的画质。
+  - **渲染分辨率是独立一行（`res.scale`，百分比），语义是 `bootDpr` 的倍数**，不是 dpr 数字、
+    也不是 dpr 上限。旧的 `render.dpr` 用 2/1/0.7 做**上限**，在 1× 屏上「高」和「中」
+    渲染出的是同一张图（恰恰是最需要中间档的机器），1.5× 屏上又全都缩了。
+    现在 high 100% / mid 85% / low 70%，任何屏都真的是一档一缩。
+  - 手动拖分辨率 → 存 `laas.resScale`（localStorage），刷新后仍生效；**换档位会覆盖它**
+    （一次点击 = 一整套预设）。档位选择本身也把该值写进同一个 key，所以刷新后看到的就是
+    上次的真实分辨率。分辨率行同时显示 `画面 1280×720 → 渲染 1088×612（85%）`。
+  - 带 `?lodscale` / `?vegcast` / `?dpr` 的探针页**不套存档档位、也不套存档分辨率**
+    （URL 优先，分辨率钉 100%），否则旧档位会静默改掉探针基线。
+  - `csm.maxFar` 改了必须 `updateFrustums()`：`CachedCsmShadowNode` 只在太阳移动 ≥2° 时
+    重拟合，不主动失效的话阴影图会一直是旧预算。`csm.camera` 为 null（首帧 `_init` 前）
+    时**别调**，`_init` 自己会用新的 maxFar 跑一遍。
+  - `terrain.canopyShell` 因低档会关它，已改 `persist:false`：自动保存是整文件 collect，
+    否则弱机会把自己的画质裁剪写进全房共享存档。
 
 ### 6.11 验证工具索引
 
@@ -601,8 +649,73 @@ docs/            THREE-NOTES / DELTA / DEVIATIONS
 - **P290（2026-12-03）**：owner 目视「冠片太大不细腻 + 仍裁切」。冠片 0.24–0.4→0.09–0.16 m、8→12 片、矩形改收窄尖片；裁切三处根因：①水滴 pin 高度没算自身半径（下半身沉到 depthWrite 水面下）→ 按 M.z+0.025 抬；②泡沫盘扩散 0.72 m 斜坡沉入 → 扩散收紧 + 抬高；③落水 life 硬砍导致 fade 按 life/ttl 一帧跳到 34% → 改按绝对寿命。详见 STATUS P290。
 - **P289（2026-12-03）**：水花 bug 审计 + 修复（文档 `docs/20261203_124719_foot-splash-bug-audit.md`）。P0：径向 alpha 把冠片杯口抹成全透明，改冠片独立 alpha；P1：`live` 由帧改秒（120fps 下原 105 帧仅 0.875 s < 1.5 s 寿命，粒子冻结）；P1：单例 `uOrigin` 当所有簇 kill plane → 改用空闲的 `meta.w` 存每簇水位；P2：钉扎余量 8→30 mm、roughness 分层；泡沫 fbm 破形 + 冠片 4×4 细分。仍一个 draw call。probe 零报错、秒计递减、步态触发正常。详见 STATUS P289。
 - **P287（2026-12-03）**：踏水水花按绝地武士案例重做（评审 `docs/20261203_042644_foot-splash-case-review.md`）——`FootSplash.ts` 一个 InstancedMesh 分三层（世界空间冠片 + 水滴 + 泡沫），材质接场景管线：MeshStandard lit diffuse + 天空 LUT/屏幕折射 Fresnel emissive + GI irradiance，全 scene-linear 交给 AgX；`bindLighting()` 由 TerrainScene 在首帧前注入。速度阈值 1.1 + 0.26 s 冷却。probe 零报错、步态触发正常，观感待 owner 目视。详见 STATUS P287。
-- **P286（2026-12-03）**：按 owner 要求取消接近边缘的渐变浓雾光程合成，仅保留链路末端的雾色卡滤镜（`uEdgeSolid`/`edgeFogColor`）。边界圆盘夹紧没动。详见 STATUS P286。
+- **P286（2026-12-03）**：按 owner 要求取消接近边缘的渐变浓雾光程合成，仅保留链路末端的雾色卡滤镜（`uEdgeSolid`/`edgeFogColor`）。边界圆盘夹紧没动（P297 才把它改成地形边缘方形）。详见 STATUS P286。
+- **P298（2026-12-06）**：HUD 小地图扩到默认图，并显示所有玩家。
+  - `tools/bake-minimap.mjs` 用 `laas-heightmap.bin` 的高度+水层烘 `public/terrain/laas-minimap.png`（1024²、807 KB、调色板 200 色）；行 0 = z=−2048，与 canvas `centre + z·scale`（北=−z=上）同向，别翻转。
+  - `src/client/minimap.ts` 双世界：island 矢量海岸线不变；laas 用栅格。视野 `±PLAY_HALF(1940)`，边框即移动边界；500/1000/1500 m 环 + 十字轴。
+  - 玩家点来自 `TerrafrontGame.peers()` → 权威快照 `net.players`（id/xz/alive），**别读平滑后的 avatar**（会滞后一帧 lerp）；颜色 = `tintFor(id)`，死亡空心灰环，越界压到边框并画向内短刻线，M 放大时标 id。
+  - **验收必须用真 socket**：客户端 `net.players.set()` 注假玩家会被 `Net.applyState` 在 30 Hz 快照里删掉（活 33 ms）。`tools/probe-minimap.mjs` 在页面里开裸 WebSocket 连 `/ws`，再用 HTTP `/tp?id=&x=&z=` 摆位。
+- **P297（2026-12-06）**：默认图（`?world=laas`）可走边界从 P268 的 470 m 圆盘扩到**可玩地形边缘**（owner 要求）。`terrain.js` 的 `PLAY_HALF` = **1940**（clamp 停 1932），`clampToWorld()` laas 分支回到**逐轴方形夹紧**；`PLAY_RADIUS=470` 降级为"玩法半径"（出生点 300 / 敌人环 0.66–0.88×470 不动）。边界雾（PostStack）用 `PLAY_HALF` + **契比雪夫**距离（`max(|x|,|z|)`），band **70 m**（1870 起雾 / 1928 全白）；`TerrafrontGame` 两处 `focusRadius` 同步改契比雪夫。island 分支不变。
+  - **P297c 教训（当天的返工）**：`WORLD_HALF=572` 不是地形尽头，只是历史裁剪常量。`tools/probe-veg-extent.mjs` 读 GPU scatter 缓冲实测：**90 894 棵树覆盖 x/z ∈ [−2048,+2048]**，且越远越密（2000–2200 m 有 25 707 棵）。第一版按 572 定 560 → owner 立刻回"还是没改大"。**判定地形边界必须实测散布/网格，不能信 shared 常量注释。**
+  - 障碍表随之重烘到 ±1940（`bake-obstacles.mjs`，**107 275 条 / 3.86 MB**，旧 8 933 / 321 KB）；不重烘则 572 m 外所有树可穿。
+  - 雾 band 150→70：150 会在旧盘内 90 m 就开始染色，视觉上等于"可走区没变、只是雾变大了"。
+  - 取 1940 而非 2048：`TerrainTiles` far-shell 混合从 1945.6 起且顶点压低，站上去陷脚。详见 STATUS P297/P297c。
+  - **实测（P297d/e/f）**：`probe-play-bound` 身体在 **±1930** 停住（+x / −x / 对角一致，相机读 1926.6 / 1928.0），600 m 对照照常推进 12 m → 旧 470 墙确已消失；边界 `edge=1`。
+  - **探针必须先 `terrafront.freezeTruth(true)`**：`teleport()` 只改本地预测，服务器权威每 tick 拉回出生点（首跑读到 before=(−221,52)、edge 全 0，纯假数据）。探针须把 `jumpErr` 写进输出并断言 `teleportHeld`。
+  - 传送后第一帧胶囊可能卡在 KCC 接触里（+x z=0 出现 `moved=0.2`，地形斜率仅 2°），每段按 z=0/±160 重试，重试记录进 `tried`。
+  - **边界雾原是硬跳白**：`EDGE_FOG_SOLID0=0.7` 门限让 `force 0.55` 与 `0` 渲染出同一帧（lum 96/96），最后 9 m 直跳 184 —— 即 owner 说的"雾墙"。已删门限，`uEdgeSolid = edge`（ramp 本身 `e0³`），58 m 连续过渡；`probe-edge-tone.mjs` 量到 `68→164→184`。
 - **P285b（2026-12-03）**：踏水水花补齐 —— `src/render/FootSplash.ts`（512 粒子环形池，compute 重力积分，1 个 InstancedMesh lit billboard draw，空闲休眠）+ 同一脚落触发点 spawn。probe 实证：站真浅水 0.295 m、真实走路涟漪与水花均自动触发、零报错。观感待 owner 目视。详见 STATUS P285b。
+- **P360（2026-12-07）敌人 AI 放大到 1024 只**：owner 要求"同屏 100+ 常驻、全图再高一个数量级、非常远的敌人也要能命中"，**明确暂不做远程敌人**。
+  - **全部敌人数字在 `src/shared/enemies.js`**，服务器只消费：`ENEMY_MAX_TOTAL=1024`、`ENEMY_SPAWN_BATCH=8`、`ENEMY_NEAR_RADIUS=150` / `ENEMY_MID_RADIUS=340`、`ENEMY_NEAR_STRIDE=1` / `MID=3` / `FAR=8`、`ENEMY_ATTACK_DAMAGE=6`、`ENEMY_HIT_INTERVAL=0.75`。改密度只动 `ENEMY_MAX_TOTAL` 与生成环（`ENEMY_SPAWN_INNER/OUTER = 0.08/0.98 × ISLAND_RADIUS`）。
+  - **分层模拟是 CPU 的唯一出路**：near（<150 m）每 tick 完整跑（转向 + 网格分离 + `resolveObstacles`）；mid 每 3 tick（有碰撞、无分离）；far 每 8 tick（`solid=false`，只朝玩家走）。相位 `id & 7` 错峰。1024 只带 107k 障碍实测 mean **0.49 ms**/tick（`tools/bench-enemies.mjs`）。
+  - **分离必须走网格**：`buildEnemyGrid` / `collectNeighbors`，cell = `ENEMY_SEPARATION`（1.6 m），key 是整数 `(gx+512)*1024+(gz+512)`。原来的 `mates = enemies.values()` 是 O(n²)，1024 只 = 每 tick 100 万次距离计算。
+  - **快照两级**：near 每 tick 8 列；far 只在 **`mf` 帧**（每 8 tick）出现，4 列 `[id,x,z,alive]`，y 由客户端 `terrainHeight` 反算。客户端删除必须 gated 在 `mf`，否则远景每帧被删再建。
+  - **渲染已全部实例化**：`src/client/enemyFleet.ts`，body/head 各一个 `InstancedMesh`（容量 1400），受击闪白走 `instanceColor`。**不要再给每只敌人 new Group/Mesh**（1024 只 = 2048 draw）。`terrafront.mobs.size/values()` 是兼容 getter，旧探针依赖它。
+  - **受害者侧节流 `ENEMY_HIT_INTERVAL` 是 100+ 尸潮可玩的唯一解**：每只敌人有自己的 `nextAttack`，只靠"同 tick 最多 N 只"没用（30 tick × 3 只 = 每秒 90 次）。现在无论几只贴身都是 8 DPS。
+  - **探针 `tools/probe-mob-swarm.mjs`**：population / far-hit（220 m）/ 同页 A/B 帧时间三合一。三条通用教训见 STATUS P360：①探针里 **pitch 负=抬头**（用 `atan2(dy,dist)` 直给会每发从头顶飞过，impact 落在 400 m 外）②远距要先做 24 步地形 LOS 筛选，否则打在山脊上 ③目标 1.1 s 内走 1.2 m，必须每发重算。
+  - **`renderer.info.render.calls` 在 WebGPU 后端不可信**（隐藏 1024 只敌人后数值反而从 14 839 变 14 959）。性能只认 rAF 中位帧时间同页 A/B：敌人占 **0.8~2.6 ms**。
+- **P361（2026-12-07）丧尸占位符换真 GLB + GPU 蒙皮**：资源在 `public/models/zombie/`，
+  模型 `zombie_lod.glb` 是 `gltf-transform weld+simplify --ratio 0.12` 的低模（3 476 顶点，
+  保留 skin + 4 clip），另有 `zombie_anim.glb` 提供 idle / walk_fwd_loop。
+  - `client/enemyFleet.ts` 加载时把 6 段动画 15 Hz 烘焙成 float 骨骼矩阵纹理；
+    顶点着色器按实例 `zAnim` 取帧并蒙皮，权重重打包 top-2。**1 024 只 1 draw，
+    没有逐只 SkinnedMesh / AnimationMixer**。
+  - **WebGPU 顶点缓冲上限 8**：`InstancedMesh` + instanceColor 会超，改用
+    `Mesh` + `InstancedBufferGeometry` + 自有实例属性 `zXform/zAnim/zColor`。
+    `castShadowPositionNode` 必须单独接蒙皮位置，否则阴影塌到原点。
+  - 探针 `tools/probe-zombie-model.mjs`：模型/时钟/console/帧时间三合一；
+    必须先点「进入战场」按钮，否则截图仍是开始卡片。
+  - `probe-mob-swarm.mjs` 远距 fan 默认步长改 **0.003 rad**：220 m 命中窗只有
+    几米，原 0.01 rad 粗扫会假阴（换模型后首次回归就踩到）。
+  - `mobAttack` 包 → `net.onMobAttack` → `mobs.attack(id)` 触发 attack clip；
+    死亡走 death clip；scream / walk_alt 已烘焙但暂无触发点。
+- **P362（2026-12-07）分部位伤害 + 移动攻击 + 身高 1.75 m**：
+  - `shared/enemies.js` 的 `ENEMY_HEIGHT=1.75` / `ENEMY_HIT_TIERS` 是唯一真值；
+    客户端归一高度和服务器 hitbox 顶端都读它。**tier 数组顺序 = 优先级**（最后
+    接触者胜），所以头放最后、躯干放在手臂之后，否则抬手就是爆头。
+  - `castSegment` 新增 `out.zone/out.mult`，读取 `t.hitTiers ?? HIT_TIERS`；
+    `stepRounds` 对玩家用 `HEAD_MULT`、对 mob 用 `shotOut.mult`，不能双算。
+    新增字段要同步补到 `player.ts` / `tracers.ts` 的局部 `out` 字面量。
+  - 移动攻击是**烘焙期合成**：walk 下半身轨道 + attack 上半身轨道 =
+    `__zombie_walk_attack_fit`（clip 6）。无需第二个 mixer / 顶点属性；
+    站↔走 attack 互切保留 `clipT`，否则挥爪会重播。
+    **P362c 已回退**（owner 实测不行）——现在只有站立攻击，攻击由服务器锁移动
+    `ENEMY_ATTACK_ANIM_SECONDS=2.533`（与客户端 `CLIP_SECONDS[attack]` 同步），
+    `nextAttack=max(cooldown, attackUntil)`，动画播完才能再动/再打。
+    两个通用坑留档：①three 剥轨道名里的 `:`（`mixamorig:Hips`→`mixamorigHips`），
+    按轨道名正则拆分必然 0 匹配；②`stopAllAction` 把未被新 action 绑定的骨骼
+    恢复绑定姿势 → T-pose。合成动画只能双骨架采样（`tools/bake-inspect.mjs`
+    已验证可行）。    **贴脸朝向**：`stepEnemy` 原地时 `atan2(-dx,-dz)` 面向目标，
+    不能用速度向量（为 0 时吸附到全局北向 = 背对玩家）。
+  - **P362d 伤害在命中帧结算**：`ENEMY_ATTACK_HIT_FRAME=0.8`s（< 动画时长）。
+    触发=锁移动+广播+`pendingMobHits.push({at,mobId})`；每 tick drain 按升序
+    消费，结算时重查：丧尸死亡→取消（挥拳途中被打死真的会打断伤害）、
+    `mob.target`（当前最近玩家，= 实际面向的人）死亡/出爪距/高度差→落空。
+    受害者节流 + CONCURRENT 上限在**结算时刻**判定，不在触发时刻。
+    前摇即躲闪窗口：玩家跑出 1.7 m 就躲掉这一拳。
+  - 探针：`probe-enemy-zones.mjs`（纯 Node 4/4）、`probe-zombie-model.mjs`
+    （height/clip/状态机/console）。Node 侧单测要把 `e.y` 抬到 1000 m，
+    否则 `rayGround` 在出发点就判中，看起来像全部位 miss。
 - **Phase 7 未完**：CPU submit ~13 ms 仍是 120fps 的绑定瓶颈，但 P281–P284 已经把
   账做清楚了：GPU 地板 9.8 ms（藏树后 101fps），所以瓶颈是主线程每帧 ~860 次批次
   提交，不是三角形。已落地：静态矩阵 `matrixAutoUpdate=false`、森林深度预通道默认

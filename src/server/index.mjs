@@ -7,7 +7,7 @@
 import { createServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { readFileSync } from 'node:fs';
-import { readFile, stat, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { extname, join, normalize, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
@@ -52,14 +52,25 @@ import {
 import { WEAPONS, WEAPON_ORDER, weaponOf, spreadOffset, spreadRadius, breathFactor, setBreathGain, setBreathPeriod, setHoldScale, setMovePerMs, setMoveExponent, setMoveVertical, setZeroRange, zeroRange, PELLET_SEED_STEP, SWITCH_SECONDS, setBloomPerRecoil, setBaseMoa, setMaxMoa, setConeMoa, setN95, setRecoveryDelay, setRecoveryRate, setResetWindow, resetSpreadMoa, baseMoa, maxMoa, coneMoa, n95Of, recoveryDelayOf, recoveryRateOf, resetWindowOf, curveMoa, newSpreadState, noteShot, spreadMoaAt, stepSpread } from '../shared/weapons.js';
 import { advanceHours, sanitizeTimePatch, timeMessage, timeStateFromSaved } from '../shared/time.js';
 import {
+  buildEnemyGrid,
+  collectNeighbors,
+  ENEMY_ATTACK_CONCURRENT,
   ENEMY_ATTACK_COOLDOWN,
   ENEMY_ATTACK_DAMAGE,
   ENEMY_ATTACK_HEIGHT,
   ENEMY_ATTACK_RANGE,
   ENEMY_CORPSE_SECONDS,
-  ENEMY_MAX_ALIVE,
-  ENEMY_SPAWN_INTERVAL,
+  ENEMY_FAR_STRIDE,
+  ENEMY_ATTACK_ANIM_SECONDS,
+  ENEMY_ATTACK_HIT_FRAME,
+  ENEMY_HIT_INTERVAL,
   ENEMY_HP,
+  ENEMY_MAX_TOTAL,
+  ENEMY_MID_RADIUS,
+  ENEMY_MID_STRIDE,
+  ENEMY_NEAR_RADIUS,
+  ENEMY_NEAR_STRIDE,
+  ENEMY_SPAWN_BATCH,
   makeEnemy,
   sampleEnemySpawn,
   stepEnemy,
@@ -102,6 +113,10 @@ if (WORLD !== 'island') {
 // client POSTs the whole slider/toggle snapshot on every change (debounced); the
 // file is the record, localStorage on the client is only the offline fallback.
 const SETTINGS = join(ROOT, 'debug-settings.json');
+// P299: client freeze reports. One JSON line per event, append-only, so the
+// next freeze can be read from disk long after that player closed the tab.
+const FREEZE_LOG = join(ROOT, 'logs', 'freeze.log');
+const FREEZE_MAX_BODY = 8192;
 const PORT = Number(process.env.PORT || 8787);
 const HTTPS_PORT = Number(process.env.HTTPS_PORT || 8443);
 const TICK_MS = 1000 / TICK_RATE;
@@ -154,6 +169,21 @@ const MIME = {
 
 /** Live players by socket. */
 const players = new Map();
+/**
+ * P300: sockets that are connected but have NOT joined the world yet.
+ *
+ * A client connects at the start of boot (`installTerrafrontGame` runs before
+ * the scene is built) and then spends the better part of a minute compiling
+ * pipelines behind the boot screen. Registering it in `players` there put an
+ * invisible-but-real body in the room: it was snapshotted to everyone, mobs
+ * could shoot it, and `spawnPoint()` kept 100 m clear of a player who was still
+ * looking at a progress bar. A seat now waits here until the client reports it
+ * can render (`{t:'enter'}`); only then does it get a `player` and a seat in
+ * `players`. Nothing simulates, snapshots or targets a waiting seat.
+ */
+const waiting = new Map();
+/** Cap on how long a socket may sit un-entered (dead TCP, abandoned tab). */
+const PENDING_MAX_MS = 180000;
 let nextId = 1;
 /**
  * P223: enemies live in their own Map and their own id space. Reusing either
@@ -163,6 +193,29 @@ let nextId = 1;
 const enemies = new Map();
 const ENEMY_ID_BASE = 1_000_000;
 let nextEnemyId = ENEMY_ID_BASE;
+/**
+ * P360: per-tier working sets, allocated once. A fresh array per tier per tick
+ * would be ~90 000 short-lived arrays a second at a full 1024 population, which
+ * is exactly the kind of GC churn that shows up as a tick-time sawtooth.
+ */
+const enemiesNear = [];
+const enemiesMid = [];
+const enemiesFar = [];
+const enemyGrid = new Map();
+const enemyNeighbors = [];
+const enemyAttackTally = new Map();
+/**
+ * P362d: swings that were announced but have not reached their hit frame yet.
+ * Entries are `{ at, mobId }` and arrive in ascending `at` order (pushes happen
+ * once per tick with a strictly later tick), so the drain can consume from the
+ * front. A swing whose mob dies before contact is dropped at drain time —
+ * shooting a zombie out of its wind-up really does cancel the hit.
+ */
+const pendingMobHits = [];
+/** P360: how often a snapshot carries the far tier. 8 ticks ≈ 3.75 Hz — a mob
+ *  walks 0.31 m between updates, which is readable at 340 m+ and halves the
+ *  wire cost of the far half of the population. */
+const MOB_FULL_EVERY = 8;
 let tick = 0;
 /** P262: authority clock in real seconds — replaces `tick * dt`, which silently
  * assumed every tick lasted exactly 1/30 s. Movement integration now uses the
@@ -221,11 +274,13 @@ function broadcastTime() {
  *  line) and pushed clear of trunks/rocks. If 64 draws cannot honour the
  *  clearance (crowded island), the best-scoring draw wins instead of failing. */
 function spawnPoint() {
-  // P268: a safe inner ring, not the world boundary. For WORLD=island the
-  // boundary is the coastline (clampToWorld pulls back out of deep water) and
-  // this ring sits ~120 m inside the nearest shore; for WORLD=laas it also
-  // stays inside the old disc's fog band. Dry-land rejection below is what
-  // actually keeps a spawn out of the water, so no per-world branch is needed.
+  // P268/P297: a safe inner ring, not the world boundary. The default world's
+  // movement bound is now the terrain edge (±PLAY_HALF = 560 m, P297), and this
+  // picker stays in the central 300 m so spawns never land in the boundary fog;
+  // for WORLD=island the coast is the boundary (clampToWorld pulls back out of
+  // deep water) and this ring sits well inside the nearest shore. Dry-land
+  // rejection below is what actually keeps a spawn out of the water, so no
+  // per-world branch is needed.
   const lim = PLAY_RADIUS - 170;
   let best = null;
   let bestScore = -1;
@@ -270,6 +325,18 @@ function broadcast(message) {
  * `entry.alive` starts true so a fresh connection gets one full cycle to answer.
  */
 function sweepSeats() {
+  // P300: waiting seats are not simulated and never appear in a snapshot, so
+  // their only failure mode is a socket nobody will ever claim. No pong gate
+  // here — a client can have its main thread blocked for tens of seconds inside
+  // a pipeline compile, and the age cap is the honest test.
+  const nowMs = Date.now();
+  for (const [id, seat] of waiting) {
+    if (players.has(id)) { waiting.delete(id); continue; }
+    if (nowMs - seat.at > PENDING_MAX_MS) {
+      waiting.delete(id);
+      try { seat.ws.terminate(); } catch { /* already gone */ }
+    }
+  }
   for (const [id, entry] of players) {
     const { ws } = entry;
     if (entry.alive === false) {
@@ -299,14 +366,32 @@ function snapshot() {
   }
   // P223: mobs ride in their OWN array. Old clients ignore an unknown key, so
   // adding it cannot break the 12-column player shape. [id,x,y,z,yaw,hp,alive,kind]
+  //
+  // P360: the population is a thousand bodies now, and shipping every row at
+  // 30 Hz is ~45 KB per tick of JSON. Rows are therefore split by the same
+  // distance tier the AI uses:
+  //   near tier  — full 8-field row, every tick (this is what you actually see)
+  //   far tier   — 4-field row [id,x,z,alive], only on `mf` (mobile-full) frames
+  // The far row omits y and yaw on purpose: mobs are pinned to `terrainHeight`
+  // and a client has the same baked heightfield, so y is derived locally; yaw
+  // is unreadable at 340 m+. Clients must only drop ids on `mf` frames, or the
+  // six frames in between would delete every far body and rebuild it next frame.
   const mobs = [];
+  const mobileFull = tick % MOB_FULL_EVERY === 0;
   for (const e of enemies.values()) {
-    mobs.push([e.id, +e.x.toFixed(2), +e.y.toFixed(2), +e.z.toFixed(2), +e.yaw.toFixed(2), Math.round(e.hp), e.dead ? 0 : 1, e.kind]);
+    const d = e.targetDist ?? 0;
+    if (e.dead || d < ENEMY_NEAR_RADIUS) {
+      mobs.push([e.id, +e.x.toFixed(2), +e.y.toFixed(2), +e.z.toFixed(2), +e.yaw.toFixed(2), Math.round(e.hp), e.dead ? 0 : 1, e.kind]);
+    } else if (mobileFull) {
+      mobs.push([e.id, +e.x.toFixed(1), +e.z.toFixed(1), e.dead ? 0 : 1]);
+    }
   }
   // No bullets array any more: hitscan means the only thing a client needs to
   // see a tracer is the shot event itself, which is ~10x smaller than a 30 Hz
   // per-bullet position stream.
-  return { t: 'state', tick, players: list, mobs };
+  const msg = { t: 'state', tick, players: list, mobs };
+  if (mobileFull) msg.mf = 1;
+  return msg;
 }
 
 function damagePlayer(target, amount, attackerId) {
@@ -329,10 +414,10 @@ function damagePlayer(target, amount, attackerId) {
  * client sees the death pose. The ragdoll pass will replace that marker with a
  * physics body; the AI and wire format do not need to change for it.
  */
-function damageEnemy(e, amount, attackerId, head) {
+function damageEnemy(e, amount, attackerId, zone = 1) {
   if (e.dead) return;
   e.hp -= amount;
-  broadcast({ t: 'mobHit', id: e.id, by: attackerId, hp: Math.max(0, Math.round(e.hp)), k: head ? 1 : 0 });
+  broadcast({ t: 'mobHit', id: e.id, by: attackerId, hp: Math.max(0, Math.round(e.hp)), k: zone === 0 ? 1 : 0, z: zone });
   if (e.hp <= 0) {
     e.hp = 0;
     e.dead = true;
@@ -642,9 +727,12 @@ function stepRounds(dt) {
       if (victim || mob) {
         hitsLanded++;
         if (shotOut.head) headshots++;
-        const amount = (round.damage ?? BULLET_DAMAGE) * (shotOut.head ? HEAD_MULT : 1);
-        if (victim) damagePlayer(victim, amount, round.owner);
-        else damageEnemy(mob, amount, round.owner, shotOut.head);
+        // P362: players keep the old head multiplier; mobs use their own
+        // per-body-part table from castSegment. Applying HEAD_MULT here as well
+        // would double-count a zombie headshot (2 x 2).
+        const base = round.damage ?? BULLET_DAMAGE;
+        if (victim) damagePlayer(victim, base * (shotOut.head ? HEAD_MULT : 1), round.owner);
+        else damageEnemy(mob, base * shotOut.mult, round.owner, shotOut.zone);
       }
     }
 
@@ -799,54 +887,146 @@ function simulate(dt) {
 }
 
 /**
- * P223: spawn on the island fringe, seek the closest living player, claw at
- * contact. Every decision is authority-side; clients only interpolate the
+ * P360: a standing population over the whole play disc, simulated in three
+ * distance tiers. Every decision is authority-side; clients interpolate the
  * snapshot. Corpses linger for the death pose until the ragdoll pass replaces
  * them (`mobDown` is that future hook).
+ *
+ * Why tiers instead of one flat loop: the far 60 % of a 1024-mob population can
+ * never reach a player inside one tick's worth of interest, so running them at
+ * 30 Hz buys nothing but CPU. Near bodies keep the full steering + separation +
+ * obstacle pass; mid bodies keep collision but skip the neighbour scan; far
+ * bodies just walk towards the nearest player and are re-synced at 4 Hz.
  */
 function simulateEnemies(dt) {
   const livingPlayers = [];
   for (const { player } of players.values()) if (!player.dead) livingPlayers.push(player);
 
-  // Spawn on a cadence, capped. No mobs until somebody is actually online.
-  if (livingPlayers.length && tick % Math.round(ENEMY_SPAWN_INTERVAL * TICK_RATE) === 0) {
-    let alive = 0;
-    for (const e of enemies.values()) if (!e.dead) alive++;
-    if (alive < ENEMY_MAX_ALIVE) {
+  // --- corpse ageing + refill -------------------------------------------------
+  let total = enemies.size;
+  for (const [id, e] of enemies) {
+    if (e.dead && tick - e.downAt > ENEMY_CORPSE_SECONDS * TICK_RATE) {
+      enemies.delete(id);
+      total--;
+    }
+  }
+  // No mobs until somebody is actually online. Batch refill runs every tick so
+  // the disc fills in seconds rather than at the old one-per-three-seconds.
+  if (livingPlayers.length && total < ENEMY_MAX_TOTAL) {
+    const room = Math.min(ENEMY_SPAWN_BATCH, ENEMY_MAX_TOTAL - total);
+    for (let i = 0; i < room; i++) {
       const spot = sampleEnemySpawn(livingPlayers);
-      if (spot) {
-        const id = nextEnemyId++;
-        const e = makeEnemy(id, spot[0], spot[1], tick);
-        enemies.set(id, e);
-        broadcast({ t: 'mobSpawn', id, x: e.x, y: e.y, z: e.z });
-      }
+      if (!spot) break;
+      const id = nextEnemyId++;
+      const e = makeEnemy(id, spot[0], spot[1], tick);
+      enemies.set(id, e);
+      // Spawn announcement is still useful: a client that receives it can show
+      // the body immediately instead of waiting for the next snapshot row.
+      broadcast({ t: 'mobSpawn', id, x: e.x, y: e.y, z: e.z });
     }
   }
 
-  for (const [id, e] of enemies) {
-    if (e.dead) {
-      if (tick - e.downAt > ENEMY_CORPSE_SECONDS * TICK_RATE) enemies.delete(id);
-      continue;
-    }
-    // Closest living player by planar distance (upstream Z3D's choice).
+  // --- tier split ------------------------------------------------------------
+  enemiesNear.length = 0;
+  enemiesMid.length = 0;
+  enemiesFar.length = 0;
+  for (const e of enemies.values()) {
+    if (e.dead) continue;
     let target = null;
     let best = Infinity;
     for (const p of livingPlayers) {
       const d = Math.hypot(p.x - e.x, p.z - e.z);
       if (d < best) { best = d; target = p; }
     }
-    stepEnemy(e, target, enemies.values(), dt, TICK_RATE);
-    // Claw at contact, on the mob's own cooldown. P275: the height gate is not
-    // decoration — `best` is planar, and mobs are pinned to the terrain, so
-    // without it a mob under a ledge or across a river bank damages a player
-    // standing 10 m above the only place its arms could reach.
-    if (target && best <= ENEMY_ATTACK_RANGE
-      && Math.abs(target.y - e.y) <= ENEMY_ATTACK_HEIGHT
-      && tick >= e.nextAttack) {
-      e.nextAttack = tick + Math.round(ENEMY_ATTACK_COOLDOWN * TICK_RATE);
-      damagePlayer(target, ENEMY_ATTACK_DAMAGE, e.id);
-      broadcast({ t: 'mobAttack', id: e.id, by: target.id });
+    e.target = target;
+    e.targetDist = best;
+    if (best < ENEMY_NEAR_RADIUS) enemiesNear.push(e);
+    else if (best < ENEMY_MID_RADIUS) enemiesMid.push(e);
+    else enemiesFar.push(e);
+  }
+
+  // --- near: full step every tick, with grid-based separation ----------------
+  if (enemiesNear.length) {
+    buildEnemyGrid(enemiesNear, enemyGrid);
+    for (let i = 0; i < enemiesNear.length; i++) {
+      const e = enemiesNear[i];
+      // P362c: a swinging body is planted. It may keep facing its target (so
+      // the claw reads), but the animation owns its feet until it ends.
+      if (tick < e.attackUntil) {
+        const t = e.target;
+        if (t && !t.dead) e.yaw = Math.atan2(-(t.x - e.x), -(t.z - e.z));
+        continue;
+      }
+      collectNeighbors(e, enemyGrid, enemyNeighbors);
+      stepEnemy(e, e.target, enemyNeighbors, dt, true);
     }
+  }
+
+  // --- mid: every 3rd tick, collision but no separation ----------------------
+  for (let i = 0; i < enemiesMid.length; i++) {
+    const e = enemiesMid[i];
+    if ((tick + e.phase) % ENEMY_MID_STRIDE !== 0) continue;
+    stepEnemy(e, e.target, null, dt * ENEMY_MID_STRIDE, true);
+  }
+
+  // --- far: every 8th tick, steering only ------------------------------------
+  for (let i = 0; i < enemiesFar.length; i++) {
+    const e = enemiesFar[i];
+    if ((tick + e.phase) % ENEMY_FAR_STRIDE !== 0) continue;
+    stepEnemy(e, e.target, null, dt * ENEMY_FAR_STRIDE, false);
+  }
+
+  // --- land scheduled claws ---------------------------------------------------
+  // P362d: damage arrives at the swing's hit frame, not when the wind-up starts.
+  // The victim gate + concurrent tally used to run at wind-up time; they belong
+  // here now, because this is the moment damage actually happens. A scheduled
+  // hit is cancelled when the mob was shot mid-wind-up, or when its current
+  // target is gone, dead, or left claw range during the swing — that dodge
+  // window is the whole point of the delay.
+  enemyAttackTally.clear();
+  const hitGate = Math.round(ENEMY_HIT_INTERVAL * TICK_RATE);
+  while (pendingMobHits.length && pendingMobHits[0].at <= tick) {
+    const h = pendingMobHits.shift();
+    const mob = enemies.get(h.mobId);
+    if (!mob || mob.dead) continue;
+    // Current nearest player, refreshed every tick by the tier split — whoever
+    // the swinging body is actually facing when the claw connects. A player who
+    // walks INTO a swing takes it; one who dashes out of range during the
+    // wind-up does not.
+    const victim = mob.target;
+    if (!victim || victim.dead) continue;
+    // P275 height gate: `ENEMY_ATTACK_RANGE` is planar and mobs are pinned to
+    // the terrain, so the vertical test still decides reach.
+    if (Math.hypot(victim.x - mob.x, victim.z - mob.z) > ENEMY_ATTACK_RANGE
+      || Math.abs(victim.y - mob.y) > ENEMY_ATTACK_HEIGHT) continue;
+    if (tick - (victim.lastMobHit ?? -999) < hitGate) continue;
+    const n = enemyAttackTally.get(victim.id) || 0;
+    if (n >= ENEMY_ATTACK_CONCURRENT) continue;
+    enemyAttackTally.set(victim.id, n + 1);
+    victim.lastMobHit = tick;
+    damagePlayer(victim, ENEMY_ATTACK_DAMAGE, mob.id);
+  }
+
+  // --- claws: near tier only -------------------------------------------------
+  // P362d: triggering a swing only locks the body, plays the animation and
+  // schedules the damage for ENEMY_ATTACK_HIT_FRAME seconds out. One pending
+  // hit per mob: the nextAttack gate cannot fire again before it lands.
+  for (let i = 0; i < enemiesNear.length; i++) {
+    const e = enemiesNear[i];
+    const target = e.target;
+    // P275: the height gate is not decoration — `best` is planar, and mobs are
+    // pinned to the terrain, so without it a mob under a ledge or across a
+    // river bank damages a player standing 10 m above the only place its arms
+    // could reach.
+    if (!target || e.targetDist > ENEMY_ATTACK_RANGE
+      || Math.abs(target.y - e.y) > ENEMY_ATTACK_HEIGHT
+      || tick < e.nextAttack) continue;
+    // P362c: the swing animation must finish before the body may walk again
+    // or start another swing — cooldown alone was shorter than the clip.
+    e.attackUntil = tick + Math.round(ENEMY_ATTACK_ANIM_SECONDS * TICK_RATE);
+    e.nextAttack = Math.max(tick + Math.round(ENEMY_ATTACK_COOLDOWN * TICK_RATE), e.attackUntil);
+    broadcast({ t: 'mobAttack', id: e.id, by: target.id });
+    pendingMobHits.push({ at: tick + Math.round(ENEMY_ATTACK_HIT_FRAME * TICK_RATE), mobId: e.id });
   }
 }
 
@@ -981,6 +1161,40 @@ const handler = async (req, res) => {
         return;
       }
       res.writeHead(405).end('method not allowed');
+      return;
+    }
+
+    if (url.pathname === '/api/freeze' && req.method === 'POST') {
+      // P299: append one line per reported freeze / device-lost event. The
+      // payload is attacker-reachable (any LAN client), so it is length-capped
+      // and stored as text — never evaluated, never served back as HTML.
+      const chunks = [];
+      let size = 0;
+      for await (const c of req) {
+        chunks.push(c);
+        size += c.length;
+        if (size > FREEZE_MAX_BODY) break;
+      }
+      const raw = Buffer.concat(chunks).toString('utf8').slice(0, FREEZE_MAX_BODY);
+      let parsed = null;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        parsed = { kind: 'unparsed', text: raw };
+      }
+      const line = JSON.stringify({
+        at: new Date().toISOString(),
+        ip: req.socket.remoteAddress,
+        report: parsed,
+      }) + '\n';
+      try {
+        await mkdir(join(ROOT, 'logs'), { recursive: true });
+        await appendFile(FREEZE_LOG, line, 'utf8');
+      } catch (err) {
+        logThrottled('freeze-log', err);
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"ok":true}');
       return;
     }
 
@@ -1178,16 +1392,52 @@ function logThrottled(where, err) {
   console.error(`[room] ${where} failed:`, err, folded ? `(+${folded} more suppressed)` : '');
 }
 
-wss.on('connection', (ws, req) => {
-  const id = nextId++;
+/**
+ * P300: turn a waiting seat into a live player.
+ *
+ * Called on `{t:'enter'}` — the client's "boot done, can render" report. Spawn
+ * clearance is recomputed HERE rather than at socket open so the 100 m rule is
+ * measured against the room as it is now; the connect-time point only feeds the
+ * pre-entry camera so the menu looks at the place the player will land.
+ */
+function enterRoom(seat) {
+  const { id, ws } = seat;
+  if (players.has(id) || !waiting.has(id)) return;
+  waiting.delete(id);
   const [sx, sz] = spawnPoint();
-  const name = `ranger-${id}`;
-  const player = makePlayer(id, name, sx, sz);
+  const player = makePlayer(id, `ranger-${id}`, sx, sz);
   // `elevBlocked` (P326/P336): the last report aimed outside the live window,
   // so its shots must not be banked for a later tick.
   const input = { mx: 0, mz: 0, yaw: 0, pitch: 0, sprint: false, fire: false, reload: false, aiming: false, torch: false, muzzle: null, elevBlocked: false };
   const entry = { ws, player, input, alive: true };
   players.set(id, entry);
+  ws.send(JSON.stringify({ t: 'welcome', id, tick, spawn: [sx, player.y, sz], players: players.size }));
+  ws.send(JSON.stringify(timeMessage(timeState)));
+  // The client can only END a predicted reload on the server's `rl:0`. Every
+  // other ammo push is event-driven (fire/reload/switch/respawn), so a client
+  // that reconnects mid-reload used to keep `reloading=true` forever and go
+  // mute until it happened to switch weapons. Seed the authoritative state.
+  sendAmmo(entry);
+  // Panel tuning that arrived while the client was still booting (replayed on
+  // every socket open, so muzzle/shoulder/bloom land BEFORE `enter`). Replaying
+  // it through the normal handler keeps one code path for validation.
+  const queued = seat.queue.splice(0);
+  for (const raw of queued) {
+    try {
+      handlePacket(entry, id, raw);
+    } catch (err) {
+      logThrottled('packet', err);
+    }
+  }
+}
+
+wss.on('connection', (ws, req) => {
+  const id = nextId++;
+  const [sx, sz] = spawnPoint();
+  // P300: connect ≠ join. This seat is only a socket plus a spawn hint until
+  // the client sends `enter` (see `waiting`).
+  const seat = { id, ws, sx, sz, at: Date.now(), queue: [] };
+  waiting.set(id, seat);
 
   /**
    * P275: `ws` re-emits protocol violations on this object
@@ -1199,23 +1449,41 @@ wss.on('connection', (ws, req) => {
    * this runs, so the only job here is to not die and to free the seat now.
    */
   ws.on('error', () => {
+    waiting.delete(id);
     players.delete(id);
   });
   // P275: the other half of `sweepSeats()`. A browser answers protocol pings
   // from its network stack, so this arrives even when the tab is throttled.
-  ws.on('pong', () => { entry.alive = true; });
+  ws.on('pong', () => {
+    const entry = players.get(id);
+    if (entry) entry.alive = true;
+  });
 
-  ws.send(JSON.stringify({ t: 'welcome', id, tick, spawn: [sx, player.y, sz], players: players.size }));
-  // Seed the clock BEFORE the first render: without this a fresh client would
-  // show its code default until the next half-second broadcast.
+  // `hello` seeds id/spawn/clock WITHOUT creating a body: the menu camera can
+  // point at the landing spot, but the room does not know this client exists.
+  ws.send(JSON.stringify({ t: 'hello', id, tick, spawn: [sx, terrainHeight(sx, sz), sz], players: players.size }));
   ws.send(JSON.stringify(timeMessage(timeState)));
-  // The client can only END a predicted reload on the server's `rl:0`. Every
-  // other ammo push is event-driven (fire/reload/switch/respawn), so a client
-  // that reconnects mid-reload used to keep `reloading=true` forever and go
-  // mute until it happened to switch weapons. Seed the authoritative state.
-  sendAmmo(entry);
 
   ws.on('message', (raw) => {
+    const entry = players.get(id);
+    if (!entry) {
+      // Not in the world yet. `enter` is the only packet that changes that;
+      // everything else is either a per-frame input sample (worthless once the
+      // real input stream starts) or panel tuning, which is queued.
+      let msg;
+      try {
+        msg = JSON.parse(raw.toString());
+      } catch {
+        return;
+      }
+      if (msg.t === 'enter') {
+        enterRoom(seat);
+      } else if (msg.t !== 'input') {
+        seat.queue.push(raw.toString());
+        if (seat.queue.length > 32) seat.queue.shift();
+      }
+      return;
+    }
     // P275: a packet is untrusted input and one exception here used to be able
     // to take the room down (switchWeapon(undefined) destructures, etc.).
     try {
@@ -1226,6 +1494,7 @@ wss.on('connection', (ws, req) => {
   });
 
   ws.on('close', () => {
+    waiting.delete(id);
     players.delete(id);
   });
 });

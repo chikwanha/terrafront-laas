@@ -205,6 +205,8 @@ export class TerrainTiles {
       noiseB: hf.noiseB as NonNullable<typeof hf.noiseB>,
       mp: hf.mp,
       far: false,
+      seaLevel: hf.seaLevel,
+      dbg: debugView?.startsWith('dbg') ? debugView.slice(3) : undefined,
     });
     mat.colorNode = shading.colorNode;
     mat.normalNode = shading.normalNode;
@@ -299,6 +301,20 @@ export class TerrainTiles {
       mat.colorNode = vec3(0.0);
       mat.emissiveNode = causticTintParts(positionWorld);
     }
+    if (debugView === 'walldbg') {
+      // cliff triage: r = cliffK, g = |n.y|, b = rockW
+      mat.colorNode = vec3(0.0);
+      mat.emissiveNode = shading.wallDebugNode;
+    }
+    if (debugView === 'albedo') {
+      // unlit albedo: separates palette/UV smears from lighting/shadow
+      mat.colorNode = vec3(0.0);
+      mat.emissiveNode = shading.colorNode;
+    }
+    if (debugView?.startsWith('dbg')) {
+      mat.colorNode = vec3(0.0);
+      mat.emissiveNode = shading.debugNode;
+    }
     if ((debugView === 'snow' || debugView === 'bioR' || debugView === 'bioB') && hf.biomeTex) {
       // single-channel classification view: white = channel value
       const b = texture(hf.biomeTex, positionWorld.xz.div(WORLD_SIZE).add(0.5));
@@ -358,9 +374,12 @@ export class TerrainTiles {
     );
     // sit well below the tile mesh inside the world (coarse far tiles deviate
     // several meters — the shell poked through and showed far-mode shading)
-    const farH = mix(baked, farH0, edgeBlend).sub(
-      mix(float(9), float(2.5), edgeBlend),
-    );
+    // island: no analytic mountains beyond the coast — open ocean to the
+    // horizon, so the shell is a flat sea bed under the sea plane
+    const farH: NF =
+      hf.seaLevel != null
+        ? float(hf.seaLevel - 26)
+        : mix(baked, farH0, edgeBlend).sub(mix(float(9), float(2.5), edgeBlend));
     farMat.positionNode = vec3(fxz.x, farH, fxz.y);
     // analytic per-vertex normal (no baked maps beyond the world edge):
     // finite-difference the compressed far macro height, interpolated via varying
@@ -379,6 +398,7 @@ export class TerrainTiles {
       mp: hf.mp,
       far: true,
       baseNormalSlope: farNS,
+      seaLevel: hf.seaLevel,
     });
     farMat.colorNode = farShading.colorNode;
     farMat.normalNode = farShading.normalNode;
@@ -451,6 +471,11 @@ export class TerrainTiles {
     const cx = Math.max(0, Math.min(Math.floor((ox + WORLD_SIZE / 2) / cell), side - 1));
     const cy = Math.max(0, Math.min(Math.floor((oz + WORLD_SIZE / 2) / cell), side - 1));
     return (this.rangePyr[lvl] as Float32Array)[cy * side + cx] as number;
+  }
+
+  /** QA readout: centre of the last quadtree solve + emitted tile count. */
+  debugSnapshot(): { camX: number; camZ: number; tiles: number } {
+    return { camX: this.lastCamX, camZ: this.lastCamZ, tiles: this.activeTiles };
   }
 
   /** rebuild the quadtree when the camera has moved enough */

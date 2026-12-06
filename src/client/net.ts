@@ -2,6 +2,8 @@
  * The wire. Server snapshots are the truth for everyone but the local player,
  * whose position the client predicts and then quietly corrects.
  */
+import { terrainHeight } from '../shared/terrain.js';
+
 export interface NetPlayer {
   id: number;
   x: number;
@@ -73,7 +75,7 @@ export class Net {
   /** P223: authority-owned mobs, never merged into `players`. */
   mobs = new Map<number, NetEnemy>();
   connected = false;
-  onWelcome?: (id: number) => void;
+  onWelcome?: (id: number, spawn?: number[]) => void;
   onHit?: (msg: { id: number; by: number; hp: number }) => void;
   onDown?: (msg: { id: number; by: number }) => void;
   /** A round left the muzzle: origin, unit direction, speed, round id. The
@@ -93,10 +95,22 @@ export class Net {
   /** Authoritative day/night clock. The client predicts between these packets. */
   onTime?: (msg: { h: number; s: number; lat: number; d: number; a: number; az: number; el: number }) => void;
   /** A mob took a hit / died. Death is where a ragdoll will attach later. */
-  onMobHit?: (msg: { id: number; by: number; hp: number; k?: number }) => void;
+  onMobHit?: (msg: { id: number; by: number; hp: number; k?: number; z?: number }) => void;
   onMobDown?: (msg: { id: number; by: number }) => void;
+  /** P361: a mob swung at somebody; drives the attack clip on the fleet. */
+  onMobAttack?: (msg: { id: number; by: number }) => void;
+  /**
+   * P300: `hello` — the socket is up but the room does not have a body for us
+   * yet. Carries the id and the landing point so the menu camera can look at
+   * the place the player will spawn. No player exists in any snapshot until
+   * `enter()` is called.
+   */
+  onHello?: (msg: { id: number; spawn?: number[]; players?: number }) => void;
 
   private ws?: WebSocket;
+  /** P300: `enter()` was called — replayed on every reconnect, because a lost
+   *  socket means the server dropped the old body with it. */
+  private entered = false;
   private queue: string[] = [];
   /** Last muzzle tuning, replayed after every reconnect (see sendMuzzle). */
   private muzzlePayload: string | null = null;
@@ -128,6 +142,8 @@ export class Net {
       for (const p of this.zeroPayloads.values()) ws.send(p);
       for (const p of this.moaPayloads.values()) ws.send(p);
       if (this.elevPayload) ws.send(this.elevPayload);
+      // P300: a reconnect means the server dropped our body → claim a new seat.
+      if (this.entered) ws.send(JSON.stringify({ t: 'enter' }));
     };
     ws.onclose = () => {
       this.connected = false;
@@ -142,9 +158,13 @@ export class Net {
         return;
       }
       switch (msg.t) {
+        case 'hello':
+          this.id = msg.id;
+          this.onHello?.(msg);
+          break;
         case 'welcome':
           this.id = msg.id;
-          this.onWelcome?.(msg.id);
+          this.onWelcome?.(msg.id, Array.isArray(msg.spawn) ? (msg.spawn as number[]) : undefined);
           break;
         case 'state': {
           const seen = new Set<number>();
@@ -178,20 +198,45 @@ export class Net {
           for (const id of [...this.players.keys()]) if (!seen.has(id)) this.players.delete(id);
           // Mobs arrive in their own array; an old server that omits it simply
           // clears the local list (no enemies exist there anyway).
+          //
+          // P360: with a 1024-strong population the snapshot carries two row
+          // shapes. 8-field rows are the near tier (everything the player can
+          // actually see up close) and arrive every tick. 4-field rows
+          // (`[id,x,z,alive]`) are the far tier: they are only present on
+          // `mf` frames, and they omit y/yaw because the client owns the same
+          // baked heightfield — y is re-derived here. Deletion is likewise
+          // gated on `mf`, otherwise the seven frames between far updates would
+          // erase every distant body and rebuild it on the eighth.
+          const mobileFull = msg.mf === 1;
           const mobSeen = new Set<number>();
           for (const m of (Array.isArray(msg.mobs) ? msg.mobs : []) as (number | string)[][]) {
-            const [id, x, y, z, yaw, hp, alive, kind] = m;
-            mobSeen.add(Number(id));
-            const cur = this.mobs.get(Number(id));
-            if (cur) {
-              cur.x = Number(x); cur.y = Number(y); cur.z = Number(z);
-              cur.yaw = Number(yaw); cur.hp = Number(hp);
-              cur.alive = alive === 1; cur.kind = Number(kind) || 1;
+            const id = Number(m[0]);
+            mobSeen.add(id);
+            const cur = this.mobs.get(id);
+            if (m.length >= 8) {
+              const [, x, y, z, yaw, hp, alive, kind] = m;
+              if (cur) {
+                cur.x = Number(x); cur.y = Number(y); cur.z = Number(z);
+                cur.yaw = Number(yaw); cur.hp = Number(hp);
+                cur.alive = alive === 1; cur.kind = Number(kind) || 1;
+              } else {
+                this.mobs.set(id, { id, x: Number(x), y: Number(y), z: Number(z), yaw: Number(yaw), hp: Number(hp), alive: alive === 1, kind: Number(kind) || 1 });
+              }
             } else {
-              this.mobs.set(Number(id), { id: Number(id), x: Number(x), y: Number(y), z: Number(z), yaw: Number(yaw), hp: Number(hp), alive: alive === 1, kind: Number(kind) || 1 });
+              const x = Number(m[1]);
+              const z = Number(m[2]);
+              const y = terrainHeight(x, z);
+              const alive = m[3] === 1;
+              if (cur) {
+                cur.x = x; cur.y = y; cur.z = z; cur.alive = alive;
+              } else {
+                this.mobs.set(id, { id, x, y, z, yaw: 0, hp: alive ? 80 : 0, alive, kind: 1 });
+              }
             }
           }
-          for (const id of [...this.mobs.keys()]) if (!mobSeen.has(id)) this.mobs.delete(id);
+          if (mobileFull) {
+            for (const id of [...this.mobs.keys()]) if (!mobSeen.has(id)) this.mobs.delete(id);
+          }
           break;
         }
         case 'hit':
@@ -205,6 +250,9 @@ export class Net {
           break;
         case 'mobDown':
           this.onMobDown?.(msg);
+          break;
+        case 'mobAttack':
+          this.onMobAttack?.(msg);
           break;
         case 'shot':
           this.onShot?.(msg);
@@ -227,7 +275,22 @@ export class Net {
     };
   }
 
+  /**
+   * P300: ask the room for a body. Called once the client can actually render
+   * (boot finished) — before this the socket is only a clock/hello channel, so
+   * nobody in the room sees a player who is still staring at the load bar.
+   */
+  enter() {
+    if (this.entered) return;
+    this.entered = true;
+    const payload = JSON.stringify({ t: 'enter' });
+    if (this.ws?.readyState === 1) this.ws.send(payload);
+    else this.queue.push(payload);
+  }
+
   sendInput(input: Input) {
+    // P300: no body before `enter` — the server would drop these anyway.
+    if (!this.entered) return;
     const payload = JSON.stringify({ t: 'input', ...input });
     if (this.ws?.readyState === 1) this.ws.send(payload);
     else if (this.queue.length < 4) this.queue.push(payload);
