@@ -12,7 +12,7 @@ import { extname, join, normalize, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { installHeightmap, heightmapInfo } from '../shared/heightmap.js';
-import { PLAY_RADIUS, terrainHeight, waterLevel } from '../shared/terrain.js';
+import { PLAY_RADIUS, setWorld, terrainHeight, waterLevel } from '../shared/terrain.js';
 
 import {
   BULLET_DAMAGE,
@@ -67,21 +67,37 @@ import {
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const DIST = join(ROOT, 'dist');
+// World preset. `heightmap.js` holds ONE grid per process, so a room serves
+// exactly one world; `WORLD=island` boots the island (design v5), anything else
+// keeps the LAAS default. Must be decided before installHeightmap().
+const WORLD = process.env.WORLD === 'island' ? 'island' : 'laas';
+setWorld(WORLD);
 // One authoritative heightfield: bake the LAAS GPU terrain once and have the
 // server read the same bytes the browser renders. Without this the room would
 // still be running terraform's old pure-function world.
-const HEIGHTMAP = join(ROOT, 'public', 'terrain', 'laas-heightmap.bin');
+const HEIGHTMAP = join(
+  ROOT,
+  'public',
+  'terrain',
+  WORLD === 'island' ? 'island-heightmap.bin' : 'laas-heightmap.bin',
+);
 const hmBuf = readFileSync(HEIGHTMAP);
 installHeightmap(hmBuf.buffer.slice(hmBuf.byteOffset, hmBuf.byteOffset + hmBuf.byteLength));
-console.log('[room] baked heightfield installed', JSON.stringify(heightmapInfo()));
+console.log(`[room] world=${WORLD} baked heightfield installed`, JSON.stringify(heightmapInfo()));
 // Trunks/rocks: same problem, same answer. The renderer scatters them on the
 // GPU, so the browser bakes the collision volumes once and the authority reads
 // the bytes. Without this the server's movement solver has no world to push
 // against and players walk through every tree.
-const OBSTACLES = join(ROOT, 'public', 'terrain', 'laas-obstacles.bin');
-const obBuf = readFileSync(OBSTACLES);
-installObstacles(obBuf.buffer.slice(obBuf.byteOffset, obBuf.byteOffset + obBuf.byteLength));
-console.log('[room] baked collision table installed', JSON.stringify(obstaclesInfo()));
+//
+// The island has no collision table yet (its vegetation is scattered in M1,
+// T-1.5); obstacles() degrades to "no collision", which is correct for a
+// treeless island and keeps the island room from inheriting LAAS trunks.
+if (WORLD !== 'island') {
+  const OBSTACLES = join(ROOT, 'public', 'terrain', 'laas-obstacles.bin');
+  const obBuf = readFileSync(OBSTACLES);
+  installObstacles(obBuf.buffer.slice(obBuf.byteOffset, obBuf.byteOffset + obBuf.byteLength));
+  console.log('[room] baked collision table installed', JSON.stringify(obstaclesInfo()));
+}
 // Debug-panel settings persist here so panel tweaks survive page reloads. The
 // client POSTs the whole slider/toggle snapshot on every change (debounced); the
 // file is the record, localStorage on the client is only the offline fallback.

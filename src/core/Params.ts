@@ -2,11 +2,16 @@
 
 export type QualityPreset = 'low' | 'high' | 'ultra';
 
+/** World presets: `laas` (default, GPU-synthesised) or `island` (baked). */
+export type WorldId = 'laas' | 'island';
+
 export interface LaasParams {
   /** world seed — reproduces the entire world */
   seed: number;
   /** scene to boot: world | sanity | terrain | gallery (registry in debug/Scenes.ts) */
   scene: string;
+  /** world preset: `laas` (default) or `island` (baked heightfield) */
+  world: WorldId;
   /** time of day, hours 0..24 */
   timeOfDay: number;
   /** quality preset: low (iGPU floor), high (default), ultra (max grids) */
@@ -35,9 +40,13 @@ export function parseParams(search: string = window.location.search): LaasParams
   const preset: QualityPreset =
     presetRaw === 'low' || presetRaw === 'ultra' ? presetRaw : 'high';
   const shotN = num(q.get('shot'), 0);
+  const worldRaw = q.get('world') ?? 'laas';
   return {
     seed: Math.floor(num(q.get('seed'), 1)) >>> 0,
     scene: q.get('scene') ?? 'world',
+    // Anything other than `island` falls back to the default LAAS world, so a
+    // typo can never boot a half-configured world.
+    world: worldRaw === 'island' ? 'island' : 'laas',
     timeOfDay: Math.min(24, Math.max(0, num(q.get('T'), 11))),
     preset,
     // full debug panel hidden by default — F3 toggles it (fps chip always on)

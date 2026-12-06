@@ -55,7 +55,7 @@ import { GradeUniforms, gradeParamsAt } from './ColorScript';
 import { runiform } from '../gpu/RenderUniform';
 import { gtaoLayer } from './Gtao';
 import { HalfResMrtNode, type HalfResEntry } from './HalfResMrt';
-import { PLAY_RADIUS } from '../shared/terrain.js';
+import { PLAY_RADIUS, isIslandWorld } from '../shared/terrain.js';
 
 /**
  * P268 boundary mist. The playable area is a disc of PLAY_RADIUS; the last
@@ -302,20 +302,27 @@ export class PostStack {
       // drives ONLY the opaque fog-colour card at the very end of the chain —
       // no gradual veil over terrain/clouds/sky while approaching the edge.
       // Still body radius, not camera — see `focusRadius`.
+      //
+      // ISLAND: no boundary at all. The island's edge is its coastline and the
+      // open sea beyond it, so a radial fog card at PLAY_RADIUS (470 m) would
+      // wall off most of a 3.6 km island. `isIslandWorld()` is read per frame
+      // because the preset is installed at boot, after this module is built.
       const camR = this.focusRadius > 0
         ? this.focusRadius
         : Math.hypot(camera.position.x, camera.position.z);
       // Full strength lands EDGE_FOG_FULL_INSET metres inside the clamp — see
       // that constant: the body usually stops on slope short of the clamp, and
       // the fog has to be total there or the "wall" reads as translucent.
-      const e0 = Math.min(
-        1,
-        Math.max(
-          0,
-          (camR - (PLAY_RADIUS - EDGE_FOG_BAND)) /
-            (EDGE_FOG_BAND - EDGE_FOG_FULL_INSET),
-        ),
-      );
+      const e0 = isIslandWorld()
+        ? 0
+        : Math.min(
+          1,
+          Math.max(
+            0,
+            (camR - (PLAY_RADIUS - EDGE_FOG_BAND)) /
+              (EDGE_FOG_BAND - EDGE_FOG_FULL_INSET),
+          ),
+        );
       // QA: `__edgeFogForce` (number) pins the strength so probes can shoot the
       // ramp without walking 400 m; `__edgeFogValue` reports what the game
       // actually computed this frame.

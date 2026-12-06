@@ -203,6 +203,157 @@ export class Heightfield {
     return hf;
   }
 
+  /**
+   * Baked-world path (island preset): install an ALREADY-FINAL heightfield and
+   * water surface straight from `public/terrain/island-heightmap.bin`, skipping
+   * synthesis / erosion / hydrology / relief compression entirely.
+   *
+   * Why a separate path instead of a flag in `generate()`: LAAS's default world
+   * is GPU-synthesised, and `generate()` must keep behaving identically for it
+   * (AGENT_BUILD_PLAN §2.1 — the island may not touch the default world). The
+   * island's terrain is an analytic field produced by `tools/island_map.py`, so
+   * there is nothing to synthesise and nothing to erode; re-running erosion on
+   * it would destroy the designed river beds, terraces and runway.
+   *
+   * `heights` and `water` are the LAASHM01 payloads, both row-major with
+   * `index = z*res + x` and world origin at the grid centre — i.e. exactly the
+   * layout `heightmap.js` samples on the CPU, so the GPU and the authoritative
+   * server agree to the texel.
+   *
+   * `water` already encodes dry cells as "3×3 neighbourhood-min bed − 2 m"
+   * (done by the baker), so it is installed verbatim: rewriting it here would
+   * double-apply that rule.
+   */
+  static async fromBaked(
+    renderer: Renderer,
+    params: LaasParams,
+    seed: WorldSeed,
+    progress: ProgressFn,
+    baked: {
+      heights: Float32Array;
+      water: Float32Array;
+      res: number;
+      simRes: number;
+      worldSize: number;
+    },
+  ): Promise<Heightfield> {
+    const { res, simRes, worldSize } = baked;
+    if (baked.heights.length !== res * res) {
+      throw new Error(`fromBaked: heights ${baked.heights.length} !== ${res}²`);
+    }
+    if (baked.water.length !== simRes * simRes) {
+      throw new Error(`fromBaked: water ${baked.water.length} !== ${simRes}²`);
+    }
+    if (worldSize !== WORLD_SIZE) {
+      // Every uv conversion in the engine (uvFromWorld, Scatter, TerrainTiles)
+      // hardcodes WORLD_SIZE; a different world size would silently shear the
+      // whole world. Fail loudly rather than render a plausible-looking lie.
+      throw new Error(`fromBaked: worldSize ${worldSize} !== engine WORLD_SIZE ${WORLD_SIZE}`);
+    }
+
+    const cfg: QualityConfig = { heightRes: res, simRes, erosionIters: 0, tileVerts: 49 };
+    const mp = makeMacroParams(seed);
+
+    progress(0.04, `地形：载入烘焙高度场 ${res}²`);
+
+    // CPU arrays straight into storage buffers (instancedArray accepts a
+    // TypedArray and uploads it — no compute pass needed).
+    const height = instancedArray(baked.heights as Float32Array<ArrayBuffer>, 'float');
+    const hardness = instancedArray(new Float32Array(res * res).fill(0.5), 'float');
+    const waterY = instancedArray(baked.water as Float32Array<ArrayBuffer>, 'float');
+
+    const heightTex = new StorageTexture(res, res);
+    heightTex.type = FloatType;
+    heightTex.format = RedFormat;
+    heightTex.magFilter = NearestFilter;
+    heightTex.minFilter = NearestFilter;
+    heightTex.generateMipmaps = false;
+
+    const normalTex = new StorageTexture(res, res);
+    normalTex.type = HalfFloatType;
+    normalTex.generateMipmaps = false;
+
+    const hf = new Heightfield(cfg, mp, { height, hardness, res }, heightTex, normalTex);
+    hf.simRes = simRes;
+    hf.waterY = waterY;
+    hf.cpuHeights = baked.heights;
+    hf.cpuWaterY = baked.water;
+
+    const noise = await bakeNoiseTextures(renderer);
+    hf.noiseA = noise.texA;
+    hf.noiseB = noise.texB;
+
+    progress(0.3, '地形：远景水面归约');
+    hf.waterFarRes = Math.floor(simRes / 8);
+    hf.waterYFar = await Heightfield.reduceWaterY(renderer, waterY, simRes, 8);
+
+    progress(0.5, '地形：推导法线与坡度');
+    await hf.rebuildDerivedMaps(renderer);
+
+    progress(0.7, '地形：水文场');
+    hf.flow = await Heightfield.buildBakedFlow(renderer, height, waterY, simRes);
+    await hf.buildFieldsTex(renderer);
+
+    progress(0.85, '地形：生态与积雪分类');
+    if (!hf.fieldsTex) throw new Error('fieldsTex missing before biome pass');
+    hf.biomeTex = await runBiomeSnow(renderer, hf.height, {
+      res: hf.res,
+      mp,
+      normalTex: hf.normalTex,
+      fieldsTex: hf.fieldsTex,
+    });
+
+    progress(1, '地形就绪');
+    return hf;
+  }
+
+  /**
+   * Minimal hydrology result for a baked world. The island has no simulated
+   * flow, so the fields are derived from the baked water surface instead:
+   *   - waterSurface: the baked water level where wet, else the ground
+   *   - riverDepth:   water depth (m), 0 on dry cells
+   *   - moisture:     wet cells → 1, plus a soft halo so banks read as damp
+   *   - flowStrength: 0 (no flow simulation — rivers are static in v1)
+   *   - flowDir:      zero (Caustics/WaterMaterial read this; zero = still water)
+   *   - waterYRaw:    the baked surface, −1e4 where dry (same sentinel as the
+   *                   simulated path, so nothing downstream needs a branch)
+   */
+  private static async buildBakedFlow(
+    renderer: Renderer,
+    height: FloatBuffer,
+    waterY: FloatBuffer,
+    res: number,
+  ): Promise<FlowResult> {
+    const count = res * res;
+    const waterSurface = instancedArray(count, 'float');
+    const flowStrength = instancedArray(count, 'float');
+    const riverDepth = instancedArray(count, 'float');
+    const flowDir = instancedArray(count, 'vec2');
+    const moisture = instancedArray(count, 'float');
+    const waterYRaw = instancedArray(count, 'float');
+    const drySentinel = -1e4;
+
+    const kernel = Fn(() => {
+      const i = instanceIndex;
+      If(i.greaterThanEqual(count), () => {
+        Return();
+      });
+      const h = height.element(i);
+      const w = waterY.element(i);
+      const depth = w.sub(h);
+      const wet = depth.greaterThan(0.02);
+      waterSurface.element(i).assign(wet.select(w, h));
+      waterYRaw.element(i).assign(wet.select(w, float(drySentinel)));
+      riverDepth.element(i).assign(wet.select(depth, float(0)));
+      flowStrength.element(i).assign(float(0));
+      flowDir.element(i).assign(vec2(0, 0));
+      moisture.element(i).assign(wet.select(float(1), float(0.35)));
+    })().compute(count);
+    kernel.setName('bakedFlow');
+    await renderer.computeAsync(kernel);
+    return { waterSurface, flowStrength, riverDepth, flowDir, moisture, waterYRaw };
+  }
+
   /** CPU height lookup (bilinear) — camera clamping, bookmarks, tools */
   heightAtCpu(x: number, z: number): number {
     const hts = this.cpuHeights;

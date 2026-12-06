@@ -39,12 +39,20 @@ for name in ("Microsoft YaHei", "SimHei", "Noto Sans CJK SC"):
 plt.rcParams["axes.unicode_minus"] = False
 
 SEA = 142.0
+# 机场中心。原为 (840, -450)，但 524 m 跑道的东端落在 x≈1100，正好顶进东崖
+# （esc = smoothstep(1015, 1125, X)），跑道内高差因此有 4.41 m。西移 100 m 后
+# 东端 x≈1000，退到崖脚之前。
+AIRFIELD_X, AIRFIELD_Z = 740.0, -450.0
 OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                    "docs", "design", "maps")
 os.makedirs(OUT, exist_ok=True)
 
-N = int(os.environ.get("ISLAND_N", "1200"))   # 4 km / 1200 ≈ 3.3 m/px
-HALF = 2000.0
+# 网格：默认给出图用（±2000 m / 3.3 m 每格）。--bake 会覆盖成 heightmap.js 的
+# texel 中心约定：worldSize=4096 时 texel i 的世界坐标 = (i+0.5)*4096/res - 2048，
+# 即 2i-2047（res=2048）。所以 HALF=2047、N=2048 时 linspace(-HALF,HALF,N)
+# 与 heightmap.js 的 `grid = UV*res - 0.5` 双线性采样逐 texel 对齐，间距正好 2 m。
+N = int(os.environ.get("ISLAND_N", "1200"))
+HALF = float(os.environ.get("ISLAND_HALF", "2000.0"))
 x = np.linspace(-HALF, HALF, N)
 z = np.linspace(-HALF, HALF, N)
 # float32：这张图有 50+ 个全网格临时数组，float64 会顶到 2 GB 以上
@@ -125,7 +133,7 @@ SITES = [
     ("grave", "老墓园", -720, -320, 34, 28, 0, "ruin"),
     ("temple", "林中神殿", -820, -400, 36, 30, 0, "ruin"),
     ("pier", "南湾渔码头", 110, -640, 26, 34, 0, "pier"),
-    ("airfield", "简易机场", 840, -450, 262, 30, 6, "strip"),
+    ("airfield", "简易机场", 740, -450, 262, 30, 6, "strip"),
 ]
 
 CAVES = [
@@ -138,6 +146,15 @@ CAVES = [
 
 MILLS = [(-652, 700, 0.9), (-598, 742, 0.75), (-586, 692, 0.6), (-646, 754, 0.35)]
 
+# 河口外的礁石 / 海蚀柱：(x, z, 半径, 高度)，只在退潮时露出水面
+# 礁石 / 海蚀柱：(x, z, 半径, 高度)，只在退潮时露出水面。
+# 必须在扇缘以外的水里（扇面到 z≈−1660 就出水了），否则会变成滩上的石头。
+REEFS = [
+    (-262, -1700, 26.0, 2.4), (-148, -1738, 20.0, 1.8), (36, -1718, 24.0, 2.1),
+    (330, -1692, 20.0, 1.8), (404, -1618, 16.0, 1.4), (-334, -1622, 20.0, 1.7),
+    (112, -1792, 16.0, 1.4),
+]
+
 # kind: main=环岛碎石主路(4.5 m) / dirt=土路(3.5 m) / trail=林道(2.2 m) / path=小径(1.5 m)
 ROADS = [
     dict(id="north", name="北线·湖东公路", kind="main",
@@ -145,7 +162,7 @@ ROADS = [
               (330, 690), (250, 790), (90, 865), (0, 935), (0, 1030)]),
     dict(id="east", name="东线·崖下公路", kind="main",
          pts=[(24, 4), (230, 70), (470, 40), (560, -60), (600, -170),
-              (700, -300), (840, -450), (700, -560), (400, -620), (110, -640)]),
+              (700, -300), (AIRFIELD_X, AIRFIELD_Z), (700, -560), (400, -620), (110, -640)]),
     dict(id="south", name="南线·河口路", kind="main",
          pts=[(0, -40), (4, -150), (4, -262), (20, -380), (50, -520), (110, -640)]),
     dict(id="west", name="西线·林场土路", kind="dirt",
@@ -229,8 +246,20 @@ def build_terrain():
     relief += 24.0 * cliffness * smoothstep(0.995, 0.935, s) * smoothstep(1.02, 0.99, s)
 
     # 东崖：台地东缘的陡坎（灯塔站在崖肩，向东 120 m 内掉 40 m）
+    # 只压陆地：esc 对负高程同样生效时，会把整片东侧海床一起抬成 7 m 浅水
     esc = smoothstep(1015, 1125, X) * np.exp(-((Z - 40) / 760.0) ** 2)
-    relief = relief * (1.0 - 0.62 * esc)
+    relief = np.where(relief > 0.0, relief * (1.0 - 0.62 * esc), relief)
+
+    # 岸坡剖面：近岸浅、远岸深。原来的 -19 平底让全岛没有一处浅滩，
+    # 深蓝涉水、船吃水、退潮露滩全部失去地形依据。
+    # 沙滩岸：100 m 内不到 2 m，700 m 落到 -18（缓陆架，三角洲的分汊才有地方出去）；
+    # 断崖岸：20 m 内就掉到 -3，深水直逼崖脚。
+    _s_sand = (-1.6 * smoothstep(1.000, 1.045, s)
+               - 16.4 * smoothstep(1.045, 1.220, s))
+    _s_cliff = (-3.2 * smoothstep(0.998, 1.010, s)
+                - 14.8 * smoothstep(1.010, 1.075, s))
+    _shelf = _s_sand * (1.0 - cliffness) + _s_cliff * cliffness
+    relief = np.where(relief < 0.0, np.maximum(relief, _shelf), relief)
 
     # 三条向南伸出的支脊：把"同心圆等高线"打散成山脊与山谷
     for (gx0, gz0, gx1, gz1, gamp, gwid) in [
@@ -243,29 +272,32 @@ def build_terrain():
         relief += gamp * np.exp(-(gd / gwid) ** 2) * (0.35 + 0.65 * np.clip(np.sin(np.pi * gt), 0, None) ** 0.6)
 
     # ------------------------------------------------------------- 河道 ------
+    # 主河在三角洲扇顶终止（z=-1162），往下交给三条分汊。
+    # 原来一直画到 z=-1500，等于让一条 112 m 宽的深槽穿过整个扇体。
     river_pts = np.array([
         [0, -20], [-20, -90], [40, -160], [70, -240], [28, -285],
         [-30, -335], [-72, -405], [-40, -472], [30, -532], [62, -600],
         [30, -680], [-40, -762], [-82, -852], [-40, -952], [40, -1052],
-        [72, -1162], [40, -1272], [0, -1382], [0, -1500],
+        [72, -1162],
     ], dtype=float)
     river_pts = catmull_rom(river_pts, 4)
     rd, rt = poly_dist(X, Z, river_pts)
 
-    # 河床：村坞 +2.2 → 闸口 +0.8 → 中游 −2.5 → 溺谷 −6 → 口外 −11
+    # 河床：村坞 +2.2 → 闸口 +0.8 → 中游 −3.3 → 扇顶 −5.8
+    # 必须单调下降；分汊从 −5 起，才不会在扇顶出现"水往高处流"的台阶。
     bed = (2.2
            - 1.4 * smoothstep(0.05, 0.18, rt)
            - 1.9 * smoothstep(0.18, 0.38, rt)
-           - 3.4 * smoothstep(0.38, 0.62, rt)
-           - 3.5 * smoothstep(0.62, 0.82, rt)
-           - 4.8 * smoothstep(0.82, 1.00, rt))
-    # 河宽：上游 12 m → 闸口 18 m → 中游 26 m → 溺谷 90 m → 口门 300 m
+           - 2.2 * smoothstep(0.38, 0.62, rt)
+           - 1.6 * smoothstep(0.62, 0.85, rt)
+           - 0.9 * smoothstep(0.85, 1.00, rt))
+    # 河宽：上游 12 m → 闸口 18 m → 中游 34 m → 溺谷 68 m（扇顶）
     half_w = (6.0
               + 3.0 * smoothstep(0.05, 0.20, rt)
               + 4.0 * smoothstep(0.20, 0.40, rt)
               + 7.0 * smoothstep(0.40, 0.60, rt)
-              + 14.0 * smoothstep(0.60, 0.80, rt)
-              + 22.0 * smoothstep(0.80, 1.00, rt))
+              + 8.0 * smoothstep(0.60, 0.80, rt)
+              + 6.0 * smoothstep(0.80, 1.00, rt))
     relief = relief - 3.2 * np.exp(-(rd / 260.0) ** 2)
     carve = smoothstep(half_w * 1.8 + 30.0, half_w * 0.6, rd)
     relief = relief * (1.0 - carve) + bed * carve
@@ -278,7 +310,90 @@ def build_terrain():
     creek_w = 22.0 + 10.0 * smoothstep(0.05, 0.35, ct) - 6.0 * smoothstep(0.75, 1.0, ct)
     creek_carve = smoothstep(creek_w + 24.0, creek_w * 0.5, cd)
     creek_bed = -1.1 - 0.5 * np.sin(np.pi * ct) + 0.9 * np.exp(-((ct - 0.55) / 0.05) ** 2)
-    relief = relief * (1.0 - creek_carve) + creek_bed * creek_carve
+    # 潮汐汊不得覆盖主河槽：它的河床只有 −1 m，盖上去会在汇口处垒起一道 1.4 m 的坎，
+    # 主河就被自己的支汊截断了。
+    _creek_new = relief * (1.0 - creek_carve) + creek_bed * creek_carve
+    relief = np.where((cd < creek_w) & (rd > half_w * 1.05), _creek_new, relief)
+
+    # ---------------------------------------------------------- 三角洲 ------
+    # 河口外的扇形沉积体：先把海底抬成滩，再切三条汊。退潮时滩涂露出，
+    # 只有东汊（主航道）能过船——这是"退潮"这个名字的落点。
+    fr = np.sqrt(((X - 20.0) / 480.0) ** 2 + ((Z + 1440.0) / 285.0) ** 2)
+    fr = fr * (1.0 + 0.085 * np.sin(5.0 * np.arctan2(Z + 1430.0, X - 20.0) + 1.1))
+    delta_fan = smoothstep(1.25, 0.50, fr)
+    raise_h = 0.30 + 1.55 * np.clip(1.0 - fr, 0.0, 1.0)
+    # 扇体要和岸坡"融"进去，不能用 max——max 的第二项在扇外恒为 0，
+    # 会把整片海压成 0 m 平底（全岛没有水深，深蓝涉水与船吃水都失去依据）。
+    # 同时排除河槽：否则扇体自己把河口堵死，主河到扇顶就断流。
+    _fw = smoothstep(1.12, 0.76, fr)
+    _fblend = relief * (1.0 - _fw) + raise_h * _fw
+    relief = np.where((_fw > 0.01) & (raise_h > relief) & (rd > half_w * 1.15),
+                      _fblend, relief)
+
+    def carve_channel(base, pts, w0, w1, bed0, bed1, bank=46.0, ext=0.0):
+        """切一条分汊：宽度与河床沿程线性变化，末端往海里送 ext 米。"""
+        pth = catmull_rom(np.array(pts, dtype=float), 26)
+        if ext > 0.0:
+            tv = pth[-1] - pth[-4]
+            tv = tv / max(float(np.hypot(*tv)), 1e-6)
+            for _e in (ext * 0.5, ext):
+                pth = np.vstack([pth, pth[-1] + tv * _e])
+        dd, tt = poly_dist(X, Z, pth)
+        ww = w0 + (w1 - w0) * tt
+        bb = bed0 + (bed1 - bed0) * tt
+        # 入海段：河床不得高于周围海床，否则"河口"会变成一道拦水的堤。
+        # 权重按沿程淡入，扇顶那一段不压，免得和主河床接出一个跌水。
+        _cw = smoothstep(0.35, 0.78, tt)
+        bb = np.where(base < 0.0, bb * (1.0 - _cw) + np.minimum(bb, base - 0.9) * _cw, bb)
+        cv = smoothstep(ww * 1.35 + bank * 0.15, ww * 0.90, dd)
+        return base * (1.0 - cv) + bb * cv, (dd < ww * 1.05)
+
+    # ---- 先堆地貌，再切水道：顺序反了，沙坝会把航道填死 ----
+    # 障壁沙坝：横在扇前缘（那里水深约 2 m），只在东汊口留缺口
+    bar = np.exp(-(((Z + 1690.0) / 28.0) ** 2))
+    bar = bar * smoothstep(-330.0, -265.0, X) * smoothstep(400.0, 335.0, X)
+    bar = bar * (1.0 - np.exp(-(((X - 188.0) / 56.0) ** 2)))
+    relief = relief + 2.3 * bar
+
+    # 扇内的两个沙洲（洪水期堆出来的，退潮时连成一片）
+    _sb1 = 1.9 * np.exp(-(((X - 92.0) / 30.0) ** 2 + ((Z + 1338.0) / 24.0) ** 2))
+    _sb2 = 1.6 * np.exp(-(((X + 96.0) / 26.0) ** 2 + ((Z + 1418.0) / 21.0) ** 2))
+    relief = relief + _sb1 + _sb2
+
+    # 礁石：把海底顶起来，退潮时露出；主航道两侧留空，不挡船
+    reef_field = np.zeros_like(relief)
+    for _rx, _rz, _rr, _rh in REEFS:
+        reef_field = reef_field + _rh * np.exp(-(((X - _rx) / _rr) ** 2 + ((Z - _rz) / _rr) ** 2))
+    relief = relief + reef_field
+    reef_rock = (reef_field > 1.05) & (relief > 0.15)
+
+    # 东汊：主航道。必须一直切到沙坝外侧的开阔海（z≈−1740，那里水深 3 m），
+    # 否则船出了河口就搁在 0.6 m 的滩上——"出海"不成立。
+    relief, dch_e = carve_channel(relief,
+                                  [[72, -1162], [54, -1245], [98, -1318],
+                                   [134, -1392], [168, -1470], [172, -1562],
+                                   [190, -1642], [182, -1712], [196, -1764]],
+                                  22.0, 40.0, -5.0, -3.4, bank=56.0, ext=30.0)
+    # 中汊：被沙嘴半封，退潮时船会搁浅（只通到扇缘，进了草滩就没了）
+    relief, dch_m = carve_channel(relief,
+                                  [[56, -1252], [36, -1330], [10, -1412],
+                                   [24, -1492], [2, -1572], [-12, -1662]],
+                                  16.0, 22.0, -4.6, -0.8, bank=40.0, ext=16.0)
+    # 西汊：已经淤死，只剩 1 m 水，在滩涂里化成一条潮沟
+    relief, dch_w = carve_channel(relief,
+                                  [[52, -1254], [-16, -1320], [-58, -1398],
+                                   [-38, -1472], [-96, -1548], [-124, -1652]],
+                                  14.0, 20.0, -4.4, -0.7, bank=38.0, ext=14.0)
+
+    delta_chan = dch_e | dch_m | dch_w
+    _d_ok = (delta_fan > 0.20) & (~delta_chan) & (~reef_rock)
+    # 沙滩只给沙洲、沙坝和最外缘的滩脊
+    delta_beach = _d_ok & ((_sb1 + _sb2) > 0.55)
+    delta_beach = delta_beach | ((bar > 0.45) & (relief > 0.2))
+    delta_beach = delta_beach | (_d_ok & (fr > 0.92) & (relief > 0.10))
+    # 滩涂 / 芦苇：扇内低洼的间汊地
+    delta_marsh = _d_ok & (relief > 0.10) & (relief < 2.8) & (fr <= 0.90)
+    delta_mask = (delta_fan > 0.12) | delta_chan | reef_rock
 
     # ------------------------------------------------------------- 镜湖 ------
     LAKE_CX, LAKE_CZ = -20.0, 640.0
@@ -294,8 +409,9 @@ def build_terrain():
         lz = -(X - cx) * np.sin(th) + (Z - cz) * np.cos(th)
         return np.sqrt((lx / a) ** 2 + (lz / b) ** 2), np.arctan2(lz / b, lx / a)
 
-    sh1, th1 = lake_ell(-120, 665, 205, 150, 18)
-    sh2, th2 = lake_ell(75, 615, 175, 130, -9)
+    # 半轴按面积目标 0.17 km² 放大：实测 0.129 km²（设计稿 §3.3：0.17 km²）
+    sh1, th1 = lake_ell(-120, 665, 236, 172, 18)
+    sh2, th2 = lake_ell(75, 615, 201, 149, -9)
     lsho = np.minimum(sh1, sh2)
     lth = np.where(sh1 < sh2, th1, th2)
     lsho = lsho * (1.0
@@ -318,15 +434,30 @@ def build_terrain():
     s_surf = (LAKE_SURF - SEA) - 17.5 * st
     s_bed = s_surf - 1.3
     s_w = 4.5 + 3.5 * st
-    s_carve = smoothstep(s_w * 2.4 + 26.0, s_w * 0.7, sd)
+    # 岸坡羽化要够宽：判据是两岸 30 m 内 ≤25°，而溪床比两岸低 25~30 m，
+    # 原来 1.7*s_w+26 ≈ 34 m 的过渡带只能给出 ~41°。
+    s_carve = smoothstep(s_w * 2.4 + 66.0, s_w * 0.7, sd)
     relief = relief * (1.0 - s_carve) + s_bed * s_carve
-    relief -= 6.0 * np.exp(-(sd / 130.0) ** 2)
 
-    # 磨坊塘：村西的小水塘
+    # 磨坊塘：村西的小水塘。溪流从它中间穿过（stream_pts 里有 (-58,132)），
+    # 所以它是溪流的扩宽段，塘底必须跟着溪床走。
+    # 旧写法把塘底写死成 9.5、塘面写死成 10.3，而该处溪床是 11.7、溪面 13.0：
+    # 塘底比溪床还低 2.2 m，溪流悬在塘上，两岸量出来 43°。
     pond_r = np.sqrt(((X + 56) / 26.0) ** 2 + ((Z - 130) / 18.0) ** 2)
     pond_r = pond_r * (1.0 + 0.06 * np.sin(5 * np.arctan2(Z - 130, X + 56)))
     pond_carve = smoothstep(1.5, 0.9, pond_r)
-    relief = relief * (1.0 - pond_carve) + 9.5 * pond_carve
+
+    # 这圈额外下压只对湖外生效：湖心离湖口约 145 m，exp(-(145/130)²)=0.29，
+    # 照旧会把湖心再压 1.7 m —— 镜湖最深因此是 6.43 m 而不是设计的 5.0 m。
+    # 同时要避开磨坊塘，否则塘边被二次下压，塘壁变成 40° 的陡坎。
+    lake_out = smoothstep(0.85, 1.15, lsho)
+    relief -= 6.0 * np.exp(-(sd / 130.0) ** 2) * lake_out * (1.0 - pond_carve)
+
+    # 塘底 = 塘心处的溪床再低 0.5 m（略深一点，塘才有水），塘面见 wsurf。
+    _pi = int(np.clip(round((-56.0 / HALF + 1.0) * 0.5 * (N - 1)), 0, N - 1))
+    _pj = int(np.clip(round((130.0 / HALF + 1.0) * 0.5 * (N - 1)), 0, N - 1))
+    pond_bed = float(s_bed[_pj, _pi]) - 0.5
+    relief = relief * (1.0 - pond_carve) + pond_bed * pond_carve
 
     # 入湖溪
     def carve_creek(base, pts, w0, w1, bank=90.0, depth=10.0, ext=90.0):
@@ -367,9 +498,15 @@ def build_terrain():
         cv = smoothstep(ww * 8.0 + 150.0, ww * 0.6, dd)
         out = base * (1.0 - cv) + (ss - 0.5) * cv
         out = out - 3.0 * np.exp(-(dd / bank) ** 2)
+        # 溪流不得把湖盆挖穿：入湖溪/支流的河床剖面是按"沿途地面 − depth"算的，
+        # 走到湖里时那个地面已经是湖底，再减一次 depth 就把 5 m 深的湖挖成 14 m。
+        # 湖面以下只允许保持在湖盆自身（lake_floor）以上。
+        out = np.where(lsho < 1.0, np.maximum(out, lake_floor), out)
         return out, (dd < ww * 1.0)
 
     inflow_mask = np.zeros_like(relief, dtype=bool)
+
+
     relief, m = carve_creek(relief,
                             [[-152, 1150], [-124, 1072], [-142, 972], [-110, 868],
                              [-132, 784], [-104, 736], [-64, 704]],
@@ -413,21 +550,80 @@ def build_terrain():
     for sid, nm, cx, cz, hw, hh, rot, kind in SITES:
         if kind in ("village", "ruin", "pier"):
             # 柳湾村在湖岸：台地必须比湖面 162 m 高 2.5 m，否则会被淹
-            floor = 22.5 if sid == "liuwan" else 5.5
+            # （AGENT_BUILD_PLAN §2.16：≥22.5 m）。设计稿 §3.14 表给的是
+            # 169.1 m（相对海面 27.1），取后者 —— 两者都满足，且镜湖扩到
+            # 0.17 km² 之后周边地形变低，中位数已落到下限以下。
+            floor = 27.1 if sid == "liuwan" else 5.5
+            # feather 30 m 不够：判据要求台地外 30 m 内 ≤18°，而柳湾台地
+            # 169 m 紧挨着湖岸陡坎，30 m 过渡带量出来是 46.6°。
             relief, tgt = flat_site(relief, cx, cz, hw, hh, rot,
-                                    feather=30.0, min_rel=floor)
+                                    feather=60.0, min_rel=floor)
             terrace[sid] = tgt
         elif kind == "hill":
             # 风车山顶要有能立 4 座塔的缓台
             relief, tgt = flat_site(relief, cx, cz, hw, hh, 0,
-                                    feather=44.0, min_rel=5.0)
+                                    feather=60.0, min_rel=5.0)
             terrace[sid] = tgt
         elif kind == "strip":
             relief, tgt = flat_site(relief, cx, cz, hw, hh, rot,
-                                    feather=48.0, min_rel=6.0)
+                                    feather=60.0, min_rel=6.0)
             terrace[sid] = tgt
     # 跑道再补一圈 40 m 割草带，避免边缘贴坡
-    relief, _ = flat_site(relief, 840, -450, 300, 46, 6, feather=40.0, min_rel=6.0)
+    relief, _ = flat_site(relief, AIRFIELD_X, AIRFIELD_Z, 300, 46, 6, feather=60.0, min_rel=6.0)
+
+    def sample_at(arr, x, z):
+        """Nearest-texel value — a waypoint is rarely on a grid node."""
+        i = int(np.clip(round((x / HALF + 1.0) * 0.5 * (N - 1)), 0, N - 1))
+        j = int(np.clip(round((z / HALF + 1.0) * 0.5 * (N - 1)), 0, N - 1))
+        return float(arr[j, i])
+
+    def ramp_grade(base, a, b, width=45.0, target_b=None):
+        """Grade a linear ramp between two waypoints, feathered sideways.
+
+        This is roadbed work, not road baking: the road STRIP still hugs the
+        terrain and is never baked in (§3.5.4). What changes is that the ground
+        between two fixed waypoints stops being a staircase. Used where the
+        design pins both ends (柳湾村 terrace → the 330,690 junction) and the
+        terrain between them offers no line under the 25° road limit — see
+        tools/route-roads.mjs, which searched and found none.
+
+        `a` must sit on the terrace EDGE, not its centre: a ramp that starts in
+        the middle of a flattened site lifts part of it and the terrace's own
+        "centre 10 m flatness" check fails.
+
+        `target_b` cuts the far end down to a chosen elevation instead of
+        following the terrain — used to notch a pass at a junction that the
+        design placed 42 m above the village in 115 m.
+        """
+        ax, az = a
+        bx, bz = b
+        dx, dz = bx - ax, bz - az
+        l2 = dx * dx + dz * dz
+        t = np.clip(((X - ax) * dx + (Z - az) * dz) / l2, 0.0, 1.0)
+        d = np.hypot(X - (ax + t * dx), Z - (az + t * dz))
+        ha = sample_at(base, ax, az)
+        hb = sample_at(base, bx, bz) if target_b is None else target_b
+        tgt = ha + (hb - ha) * t
+        w = smoothstep(width, 0.0, d)
+        return base * (1.0 - w) + tgt * w
+
+    # 柳湾村台地北缘 (330,609) → (330,690) 路口：两端都是设计稿钉死的点
+    # （§附录 north pts），直线 115 m 要爬 42 m，坡度约束寻路在 8 邻域上找不到
+    # ≤25° 的走法。起点放在台地北缘而不是中心（否则台地中心高差 1.18 m），
+    # 终点削到 56.6（=169.1 m 起、81 m × tan20°）——路口处开一个垭口。
+    relief = ramp_grade(relief, (330.0, 609.0), (330.0, 690.0),
+                        width=45.0, target_b=56.6)
+    # 风车岭支线：路口 → 风车山台地东缘 (-562,720)。止于台地边缘，不进中心。
+    relief = ramp_grade(relief, (-420.0, 700.0), (-562.0, 720.0), width=40.0)
+
+    # 北岭溶洞洞口平台：判据要洞外 12×8 m 坡度 ≤10°（实测 15.1°）。
+    # 平台中心 = 洞口沿朝向 (dir=200°) 外推 w/2 + 6 m。
+    _d = np.deg2rad(200.0)
+    _ox, _oz = np.sin(_d), np.cos(_d)
+    _px = 300.0 + _ox * (14.0 / 2.0 + 6.0)
+    _pz = 900.0 + _oz * (14.0 / 2.0 + 6.0)
+    relief, _ = flat_site(relief, _px, _pz, 8.0, 6.0, 160.0,
+                          feather=18.0, min_rel=64.0, cap=65.0)
 
     # 农田：梯田是人工台地，必须整平（否则会落在河漫滩的积水面以下）
     for nm, cx, cz, hw, hh, rot, kind in FIELDS:
@@ -442,7 +638,8 @@ def build_terrain():
     relief = relief - 13.0 * pit
 
     # 内陆不积水：除主河与潮汐汊外，低于 0.4 m 抬回 0.4 m（必须在 ALT 之前）
-    inland_hole = (s < 0.94) & (relief < 0.4) & (rd > half_w) & (cd > creek_w)
+    inland_hole = ((s < 0.94) & (relief < 0.4) & (rd > half_w) & (cd > creek_w)
+                    & (~delta_mask))
     relief = np.where(inland_hole, 0.4, relief)
 
     ALT = SEA + relief
@@ -452,20 +649,89 @@ def build_terrain():
     lake = lsho < 1.0
     pond_w = pond_r < 1.0
     stream_w = sd < s_w * 0.9
-    water = ocean | river | lake | pond_w | stream_w | inflow_mask | river_net
+    water = ocean | river | lake | pond_w | stream_w | inflow_mask | river_net | delta_chan
+
+    # ------------------------------------------------------ 水面高程场 ------
+    # 烘焙器要写进 heightmap 的 water 层（heightmap.js: waterAt > heightAt 即湿）。
+    # 干格必须低于附近地面，否则双线性会在岸边"垒水墙"——所以干格统一编码成
+    # 3×3 邻域最低床面 − 2 m（与 LAAS 的 Heightfield.buildWaterY 同一手法）。
+    wsurf = np.full(relief.shape, -1e4, dtype=np.float32)
+    # 海 / 潮汐汊 / 三角洲分汊：潮汐水面 = 海平面
+    wsurf = np.where(ocean, 0.0, wsurf)
+    # 主河：上游河床高于海面时水面 = 床 + 1.3 m；下游（溺谷）床低于 −1.3 就落到海平面，
+    # 整条河的水面因此单调不增——"退潮"时河口是真的在退潮。
+    wsurf = np.where((rd < half_w) & (rt < 1.0), np.maximum(bed + 1.3, 0.0), wsurf)
+    wsurf = np.where(cd < creek_w, 0.0, wsurf)
+    wsurf = np.where(delta_chan, 0.0, wsurf)
+    # 镜湖 162 m / 磨坊塘 / 溢流溪（溪面已含在 s_surf 里）
+    wsurf = np.where(lake, LAKE_SURF - SEA, wsurf)
+    # 磨坊塘面 = 溪面（塘是溪的扩宽段）。写死 10.3 会在塘缘留下 2.7 m 的水墙。
+    wsurf = np.where(pond_w, s_surf, wsurf)
+    wsurf = np.where(stream_w, s_surf, wsurf)
+    # 入湖溪与村边两条小溪：浅水（0.8 m），保证可涉水，不切断北线/西线
+    wsurf = np.where(inflow_mask | river_net, relief + 0.8, wsurf)
+    # 只保留真正在水面以上的格子；被陆地盖住的"湿格"按干格处理
+    wsurf = np.where(wsurf > relief, wsurf, -1e4)
 
     shore = (s > 0.972) & (s < 1.004) & (relief >= 0.0)
     cliff_shore = shore & (cliffness > 0.45)
     sand_shore = shore & (cliffness <= 0.45) & ~((theta > np.deg2rad(196)) & (theta < np.deg2rad(258)))
     mangrove_shore = shore & (theta > np.deg2rad(196)) & (theta < np.deg2rad(258))
     mangrove_shore = mangrove_shore | ((cd > creek_w * 0.9) & (cd < creek_w + 34.0) & (relief > -1.2))
+    # 三角洲前缘：沙滩/滩涂不在椭圆岸线上，单独补
+    sand_shore = sand_shore | ((delta_fan > 0.40) & (fr > 0.72) & (relief > 0.6) & (relief < 3.0))
+    delta_marsh = delta_marsh & (~water)
     marsh = (lsho > 0.97) & (lsho < 1.24) & (relief > 0.2) & (relief < 24.5)
+
+    # ---------------------------------------------------------- 植被密度 ----
+    # 这张图不只是地形图：深绿 = 密林。权重与 src/shared/island.js 的
+    # VEG_WEIGHTS 同源，烘焙器必须用同一套。
+    _gy, _gx = np.gradient(relief, 2 * HALF / (N - 1))
+    slope_deg = np.degrees(np.arctan(np.hypot(_gx, _gy)))
+    dist_v = np.hypot(X, Z)
+
+    # 用"湿润中心 / 干燥中心"的高斯斑块，不要矩形分区——否则等高线一带就露直线接缝
+    def _blob(cx, cz, rx, rz):
+        return np.exp(-(((X - cx) / rx) ** 2 + ((Z - cz) / rz) ** 2))
+
+    wet = (0.95 * _blob(-700, -120, 640, 720)      # 西坡针叶林
+           + 0.85 * _blob(-60, -720, 760, 520)     # 南湾海岸松
+           + 0.70 * _blob(120, -1180, 620, 430)    # 三角洲红树林
+           + 0.55 * _blob(20, -60, 560, 520))      # 村周边
+    dry = (1.00 * _blob(850, 120, 520, 540)        # 东崖喀斯特
+           + 0.85 * _blob(200, 920, 720, 330))     # 北岭脊顶风口
+    _n = fbm(N, np.random.default_rng(909), octaves=4, cells0=7)
+
+    veg = 0.46 + 0.56 * np.clip(wet, 0, 1) - 0.20 * np.clip(dry, 0, 1) + 0.09 * _n
+    dmarsh = smoothstep(0.10, 0.42, delta_fan)
+    mang = smoothstep(0.35, 0.75, mangrove_shore.astype(np.float32))
+    veg = veg * (1.0 - dmarsh) + 0.56 * dmarsh
+    veg = veg * (1.0 - mang) + 0.96 * mang
+    veg = np.where(sand_shore | cliff_shore, 0.08, veg)
+    veg = veg * (1.0 - 0.85 * smoothstep(24.0, 44.0, slope_deg))  # 陡坡不长树
+    veg = veg * (1.0 - smoothstep(214.0, 234.0, ALT))             # 山顶林线
+    veg = np.where(water | ocean, 0.0, veg)
+
+    # 聚落 / 农田 / 跑道 / 采石场清空
+    for _cx, _cz, _hw, _hh, _rot in (
+            [(s_[2], s_[3], s_[4], s_[5], s_[6]) for s_ in SITES]
+            + [(f_[1], f_[2], f_[3], f_[4], f_[5]) for f_ in FIELDS]):
+        _th = np.deg2rad(_rot)
+        _u = (X - _cx) * np.cos(_th) + (Z - _cz) * np.sin(_th)
+        _v = -(X - _cx) * np.sin(_th) + (Z - _cz) * np.cos(_th)
+        _d = np.maximum(np.abs(_u) - _hw, np.abs(_v) - _hh)
+        veg = veg * (1.0 - 0.96 * smoothstep(16.0, -2.0, _d))
+    veg = np.clip(veg, 0.0, 1.0)
 
     return dict(relief=relief, ALT=ALT, land_h=land_h, ocean=ocean, water=water,
                 shore=shore, cliff_shore=cliff_shore, sand_shore=sand_shore,
                 mangrove_shore=mangrove_shore, marsh=marsh, s=s, rd=rd, rt=rt,
                 half_w=half_w, lsho=lsho, terrace=terrace, cliffness=cliffness,
-                theta=theta)
+                theta=theta, delta_fan=delta_fan, delta_chan=delta_chan,
+                delta_marsh=delta_marsh, delta_beach=delta_beach,
+                reef_rock=reef_rock, veg=veg, slope_deg=slope_deg,
+                wsurf=wsurf, creek_w=creek_w, cd=cd, bed=bed)
+
 
 
 # ============================================================== 采样表 ======
@@ -577,6 +843,24 @@ def draw_topo(T):
                 colors=["#546b45"], zorder=3, alpha=0.9)
     ax.contourf(X, Z, np.where(T["marsh"], 1, np.nan), levels=[0.5, 1.5],
                 colors=["#6f8a5b"], zorder=3, alpha=0.65)
+    ax.contourf(X, Z, np.where(T["delta_marsh"], 1, np.nan), levels=[0.5, 1.5],
+                colors=["#7d8a5f"], zorder=3, alpha=0.7)
+    ax.contourf(X, Z, np.where(T["delta_beach"], 1, np.nan), levels=[0.5, 1.5],
+                colors=["#e8dcb4"], zorder=3.1)
+    ax.contourf(X, Z, np.where(T["reef_rock"], 1, np.nan), levels=[0.5, 1.5],
+                colors=["#4f534b"], zorder=3.2)
+
+    # 林地覆盖：三档（疏 / 中 / 密），深绿 = 密。这是读覆盖率的一层，不是树位。
+    _v = T["veg"].astype(np.float32).copy()
+    for _ in range(5):
+        _v = (_v + np.roll(_v, 1, 0) + np.roll(_v, -1, 0)
+              + np.roll(_v, 1, 1) + np.roll(_v, -1, 1)) * 0.2
+    _v = np.ma.masked_invalid(np.where(T["water"] | T["ocean"], np.nan, _v))
+    for _lo, _hi, _c, _al in ((0.02, 0.30, "#d9d3a6", 0.20),
+                              (0.30, 0.58, "#a9c47f", 0.40),
+                              (0.58, 0.82, "#6b9648", 0.52),
+                              (0.82, 1.01, "#1b4522", 0.58)):
+        ax.contourf(X, Z, _v, levels=[_lo, _hi], colors=[_c], alpha=_al, zorder=2.6)
 
     # 农田（浅黄绿斜纹块）
     for nm, cx, cz, hw, hh, rot, kind in FIELDS:
@@ -632,18 +916,18 @@ def draw_topo(T):
 
     # ---------------------------------------------------------- 设施 --------
     # 机场跑道
-    strip = rot_rect(840, -450, 520, 34, 6)
+    strip = rot_rect(AIRFIELD_X, AIRFIELD_Z, 520, 34, 6)
     ax.add_patch(Polygon(strip, closed=True, facecolor="#d5cbaa",
                          edgecolor="#3f3423", lw=1.4, zorder=13))
-    ax.add_patch(Polygon(rot_rect(840, -450, 520, 46, 6), closed=True,
+    ax.add_patch(Polygon(rot_rect(AIRFIELD_X, AIRFIELD_Z, 520, 46, 6), closed=True,
                          facecolor="none", edgecolor="#7d7048", lw=0.7,
                          ls=(0, (4, 3)), zorder=12.5))
-    mid = rot_rect(840, -450, 520, 0, 6)
+    mid = rot_rect(AIRFIELD_X, AIRFIELD_Z, 520, 0, 6)
     ax.plot(mid[:, 0], mid[:, 1], color="#f2ecd8", lw=0.8, ls=(0, (9, 7)), zorder=14)
     for sgn in (-1, 1):
         for k in (-0.42, -0.14, 0.14, 0.42):
             th = np.deg2rad(6)
-            cx_ = 840 + sgn * 250 * np.cos(th) - k * 30 * np.sin(th)
+            cx_ = AIRFIELD_X + sgn * 250 * np.cos(th) - k * 30 * np.sin(th)
             cz_ = -450 + sgn * 250 * np.sin(th) + k * 30 * np.cos(th)
             ax.plot([cx_], [cz_], marker="s", ms=1.6, color="#f2ecd8", zorder=14)
 
@@ -721,7 +1005,7 @@ def draw_topo(T):
     plabel(-820, -400, "林中神殿", -38, 40, 9.4, "bold")
     plabel(-720, -320, "老墓园", 20, 30, 9.0)
     plabel(-620, 720, "风车山", -34, 46, 9.6, "bold")
-    plabel(840, -450, "简易机场", -34, 46, 9.4, "bold")
+    plabel(AIRFIELD_X, AIRFIELD_Z, "简易机场", -34, 46, 9.4, "bold")
     plabel(110, -640, "南湾渔码头", 26, -34, 9.2)
     plabel(1150, -200, "东崖海蚀洞", -14, 26, 8.6)
     plabel(300, 900, "北岭溶洞", 18, -30, 8.6)
@@ -734,6 +1018,9 @@ def draw_topo(T):
     plabel(960, 30, "东崖灯塔", -20, 32, 9.0)
     plabel(-560, -630, "红树林渡口", -24, 26, 8.8)
 
+    ax.text(286, -1296, "松溪三角洲", fontsize=10.0, color="#1d3a2a", ha="center",
+            va="center", zorder=19, alpha=0.9,
+            path_effects=[pe.withStroke(linewidth=2.6, foreground="#dfe8d6")])
     ax.text(-118, -150, "梯　田", fontsize=9.0, color="#3f3a20", ha="center",
             va="center", zorder=18, alpha=0.85,
             path_effects=[pe.withStroke(linewidth=2.4, foreground="#e8e3c4")])
@@ -796,6 +1083,9 @@ def draw_topo(T):
         Patch(facecolor="#546b45", edgecolor="#6b5f48", label="红树林 / 芦苇"),
         Patch(facecolor="#84806f", edgecolor="#6b5f48", label="断崖"),
         Patch(facecolor="#c8c87a", edgecolor="#7d7440", label="农田"),
+        Patch(facecolor="#5d8743", edgecolor="#1f4a26", label="林地（浅→深 = 疏→密）"),
+        Patch(facecolor="#7d8a5f", edgecolor="#5a6345", label="三角洲滩涂"),
+        Patch(facecolor="#4f534b", edgecolor="#2b2e28", label="礁石 / 海蚀柱"),
         Line2D([0], [0], marker="o", color="none", markerfacecolor="#efe6cf",
                markeredgecolor="#4a3c28", ms=7, label="风车"),
         Line2D([0], [0], color="#140e06", lw=2.6, label="岩窟洞口（巢）"),
@@ -899,6 +1189,11 @@ def draw_profile(T):
 
 
 def main():
+    if "--bake" in sys.argv:
+        # 烘焙必须在 N/HALF 换成 heightmap 网格约定之后再算地形：模块级 X/Z 是
+        # import 时建的，所以这里显式换网格再调 build_terrain()。
+        bake_heightmap()
+        return
     T = build_terrain()
     if "--sample" in sys.argv:
         sample_table(T)
@@ -908,5 +1203,115 @@ def main():
     sample_table(T)
 
 
+# ================================================================ 烘焙 ======
+# 写 src/shared/heightmap.js 读的 LAASHM01 二进制。烘焙器与出图脚本共用
+# build_terrain()，所以"设计图上的地形"和"游戏里的地形"是同一套解析函数，
+# 不存在两份实现漂移的问题。
+#
+#   magic 8B 'LAASHM01', version u32, res u32, simRes u32,
+#   worldSize f32, seed u32, flags u32, reserved u32, reserved u32   (40 B)
+#   heights: res*res    f32, row-major, index = z*res + x
+#   water:   simRes*simRes f32 (flags bit1)
+#
+# 网格约定（必须与 heightmap.js 的 `gx = (x/worldSize+0.5)*res-0.5` 对齐）：
+#   texel i 的世界坐标 = (i+0.5)/res*worldSize - worldSize/2
+#   res=2048 / worldSize=4096 → x_i = 2i - 2047，即 linspace(-2047, 2047, 2048)。
+
+BAKE_RES = 2048
+BAKE_WORLD = 4096.0
+# linspace(-HALF, HALF, N) 要落在 texel 中心上：HALF = worldSize/2 - texel/2
+BAKE_HALF = BAKE_WORLD / 2.0 - (BAKE_WORLD / BAKE_RES) / 2.0
+
+
+def set_grid(n, half):
+    """换网格（模块级全局；所有地形函数都在调用时才读它们）。"""
+    global N, HALF, x, z, X, Z
+    N = int(n)
+    HALF = float(half)
+    x = np.linspace(-HALF, HALF, N)
+    z = np.linspace(-HALF, HALF, N)
+    X, Z = np.meshgrid(x.astype(np.float32), z.astype(np.float32))
+
+
+def bake_heightmap(out_path=None):
+    import struct
+
+    if out_path is None:
+        out_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "public", "terrain", "island-heightmap.bin")
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+
+    set_grid(BAKE_RES, BAKE_HALF)
+    print(f"[bake] grid {N}x{N}, HALF={HALF}, texel={2 * HALF / (N - 1):.3f} m")
+    T = build_terrain()
+    relief = T["relief"].astype(np.float32)
+    wsurf = T["wsurf"].astype(np.float32)
+
+    # 高度：绝对海拔（海平面 142）。np.meshgrid(x, z) → ALT[j,i] 里 j=z 行、i=x 列，
+    # C 序 ravel 正好是 index = z*res + x。
+    heights = (SEA + relief).astype(np.float32)
+
+    # 水面：湿格 = 绝对水面；干格 = 3×3 邻域最低床面 − 2 m。
+    # 干格不能写 −1e4：heightmap.js 的 waterAt 会原样返回，双线性插值会在
+    # 湿/干交界处拉出一条极陡的"水墙"。用邻域最低床面 −2 保证湿→干总是穿过水线下方。
+    wet = wsurf > -1e3
+    pad = np.pad(relief, 1, mode="edge")
+    bmin = np.full(relief.shape, 1e9, dtype=np.float32)
+    for _dy in (0, 1, 2):
+        for _dx in (0, 1, 2):
+            bmin = np.minimum(bmin, pad[_dy:_dy + N, _dx:_dx + N])
+    water = np.where(wet, SEA + wsurf, SEA + bmin - 2.0).astype(np.float32)
+
+    # 水面与高度同分辨率（simRes = res）。LAAS 用 res/2，但海岛的溢流溪只有
+    # 9 m 宽，4 m/texel 只剩 2 个 texel，一涉水就掉进干格的 −2 m 编码里。
+    res = BAKE_RES
+    sim_res = BAKE_RES
+
+    with open(out_path, "wb") as f:
+        f.write(b"LAASHM01")
+        f.write(struct.pack("<III", 1, res, sim_res))
+        f.write(struct.pack("<f", BAKE_WORLD))
+        f.write(struct.pack("<III", 0, 0b11, 0))   # seed, flags(heights+water), reserved
+        f.write(struct.pack("<I", 0))             # reserved
+        f.write(heights.tobytes(order="C"))
+        f.write(water.tobytes(order="C"))
+
+    # ---- 自检：把烘焙结果读回来按 heightmap.js 的公式采样，和设计坐标对一遍 ----
+    def at(arr, px, pz):
+        gx = min(max((px / BAKE_WORLD + 0.5) * res - 0.5, 0), res - 1.001)
+        gz = min(max((pz / BAKE_WORLD + 0.5) * res - 0.5, 0), res - 1.001)
+        x0, z0 = int(np.floor(gx)), int(np.floor(gz))
+        fx, fz = gx - x0, gz - z0
+        i00 = arr[z0, x0]
+        i10 = arr[z0, x0 + 1]
+        i01 = arr[z0 + 1, x0]
+        i11 = arr[z0 + 1, x0 + 1]
+        return ((i00 * (1 - fx) + i10 * fx) * (1 - fz)
+                + (i01 * (1 - fx) + i11 * fx) * fz)
+
+    size = os.path.getsize(out_path)
+    expect = 40 + res * res * 4 + sim_res * sim_res * 4
+    print(f"[bake] wrote {out_path}")
+    print(f"[bake] bytes {size} (expect {expect}) "
+          f"{'OK' if size == expect else 'MISMATCH'}")
+
+    land = (relief > 0.0)
+    land_km2 = float(land.sum()) * (2 * HALF / (N - 1)) ** 2 / 1e6
+    print(f"[bake] peak {float(heights.max()):.1f} m @ "
+          f"{'x=%.0f z=%.0f' % (x[int(heights.argmax()) % N], z[int(heights.argmax()) // N])}")
+    print(f"[bake] land {land_km2:.2f} km2 "
+          f"({100.0 * land_km2 / (BAKE_WORLD ** 2 / 1e6):.1f}% of grid)")
+    print(f"[bake] wet cells {int(wet.sum())} ({100.0 * wet.mean():.1f}%)")
+    for _nm, _px, _pz in [("松溪村", 0, 0), ("柳湾村", 330, 575), ("石塘村", 600, -170),
+                          ("风车山", -620, 720), ("林中神殿", -820, -400),
+                          ("简易机场", AIRFIELD_X, AIRFIELD_Z), ("镜湖心", -20, 640),
+                          ("南湾河口", 0, -600)]:
+        print(f"[bake]   {_nm:<6} ({_px:>5},{_pz:>5}) h={at(heights, _px, _pz):7.1f} "
+              f"w={at(water, _px, _pz):7.1f}")
+    return out_path
+
+
 if __name__ == "__main__":
     main()
+

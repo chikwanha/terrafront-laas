@@ -124,6 +124,14 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P359 — 云影从头到尾没生效（owner: "terrafront-laas 目前好像没有云影效果？"）** PARTIAL / opt-in.
+- **结论：代码有，但从没进过任何材质。** `Clouds.shadowAt()` + `setupSunShadows(cloudShadow)` 都在，实测 4 个级联的 `shadow.filterNode` 全是 `undefined`（`tools/probe-cloudshadow-wiring.mjs`）。
+- **根因 1（接线）：** 过滤器只挂在 `sun.shadow.filterNode`，而 `CSMShadowNode._init()` 对每个级联做 `light.shadow.clone()`，three 0.184 的 `LightShadow.copy()` 只复制 bias/biasNode/radius/mapSize，**不复制 filterNode** → 4 个级联全部回落到默认 PCF。**同一 bug 也意味着 PCSS 从来没跑过**（文件头注释一直写着 "CSM + PCSS"）。修法：覆盖实例的 `_init`，克隆完成后把 filter 盖章到每个 `lights[i].shadow`（默认参数，`?ablate=cloudshadow` 仍可关）。
+- **根因 2（烘焙）：** 云影贴图由**compute** kernel 生成，里面用 `texture(weatherMap, …)` 读天气场；`textureSample` 不是 compute 阶段可用的操作 → 云量≈0 → 光学厚度≈0 → `exp(-0.045·tau)≈1`，整张图等于"全日照"。修法：`frozen`（烘焙）分支改 `textureLoad`。判据：同页把 `clouds.coverage` 0.62→1 并 `refreshShadow()`，修前地面亮度 0.5078→0.5068（无响应），修后 0.5966→0.5626。
+- **材质侧硬限制（为什么现在还是 opt-in `?cloudshadow=1`）：** 门是乘进阴影可见度的（只挡直射，不压环境，比 terrafront 的后处理做法更正确），代价是**每个受光材质多一次贴图读取**。4 个材质已经卡在 WebGPU 的 **16 sampler/fragment stage 上限**（本机 adapter 上限就是 16，要不到更多），开门后这 4 条 pipeline 编译失败。试过 `textureLoad`/`storageTexture().toReadOnly()` 两条路都没绕开计数。
+- 未做：① 决定走"后处理里按深度重建世界坐标乘云影"（terrafront 现役方案，不占材质 sampler，但会连环境光一起压暗）还是"砍掉那 4 个材质的一个 sampler"；② 消光系数 `0.045` 与 384² / 20 步的组合还没按实际密度场标定，现在可见对比偏弱。
+- 手动验收：`http://127.0.0.1:8791/?cloudshadow=1`（默认不开，默认构建 0 报错）。
+
 > **P349–P356b（涉水重做 / 帧率归因 / 远级联投影体）的正文在文末 `Gotchas / lessons learned` 段**
 > （那一轮是追加写进去的，没回填到本节）。下面是 P357。
 
@@ -2067,6 +2075,10 @@ split view, ground-clamped camera helper, silhouette/tiling gate + DELTA.md.
 
 ## Gotchas / lessons learned (append-only)
 
+- **`light.shadow.filterNode` 不会跟着 CSM 的 `shadow.clone()` 走**（three 0.184：`LightShadow.copy()` 不复制它）→ 任何自定义 shadow filter 都要在 `CSMShadowNode._init()` 之后按级联盖章，否则**静默**回落到默认 PCF，阴影看着正常、你加的项全没生效。
+- **TSL `Fn` 的参数对象不要二次转发**：`Fn((inputs) => otherFn(inputs))` 会把 three 给的 parameters proxy 再代理一层，命名字段全丢（报 `Cannot read properties of undefined (reading 'camera')`，之后每个材质都是 invalid fragment module）。要么写成闭包（把 gate 传进同一个 Fn），要么给内层传一个**新字面量对象**。
+- **compute kernel 里不能用 `texture()`（textureSample）**：阶段不允许，结果为 0 而不是报错。烘焙类 kernel 全部用 `textureLoad`。
+- **WebGPU 每 stage 16 sampler 是硬上限**（Chrome/D3D12 adapter 也只报 16）。给"每个受光材质"加一次采样的功能，先数一下最贵的那个材质的 sampler 数（本仓 4 个已经 16/16）。
 - WebGPU secure-context + headless-shell traps → see "Verified environment facts".
 - TSL `.assign()/.addAssign()/.toVar()` require an active stack (inside `Fn()`); material node
   graphs are NOT inside Fn → shared TSL helpers must be pure expression builders (NoiseTSL is).
@@ -2483,3 +2495,222 @@ split view, ground-clamped camera helper, silhouette/tiling gate + DELTA.md.
 **探针**：`tools/probe-torch-dust.mjs` 的"亮点"判定改成按实测粒子总数自动跳过——`stats.counters.particles < 60000` 时打 `SKIP ... 锥内平均 <3 颗，指标落在噪声底（P358）`，不再报 FAIL（判据本身要求一个物理上不存在的信号）。将来拆出独立尘埃种群、总数回到 6 万以上，这条判定自动重新生效。当前结果：`ALL PASS (4 pass / 0 fail)`，`counters.particles=13107`，零 console 错误。
 
 **验证**：`npx tsc --noEmit` 干净、`npm run build` 通过、白天 11:00 实机截图空气无可见 flake（`.shots/air-day-13k.png`）。
+
+---
+
+## 海岛行动（docs/design v5）施工日志
+
+### T-0.1 地基调研笔记（2026-12-06）
+
+**高度图怎么加载**
+- 格式 `LAASHM01`：40 B 头（magic / version / res / simRes / worldSize / seed / flags）+ `res²` f32 高度 + `simRes²` f32 水面，行主序 `index = z*res + x`，世界原点 = 网格中心。
+- `src/shared/heightmap.js` 的 `installHeightmap(buffer)` 是**全局单例**（模块级 `state`），客户端 `main.ts:65` fetch `/terrain/laas-heightmap.bin` 装它，服务端 `src/server/index.mjs:73-75` 用 `readFileSync` 装同一个文件。`heightAt/waterAt/isWet` 都是对这份 state 的双线性采样。
+- 现役文件实测：`res=2048 simRes=1024 worldSize=4096 seed=1 flags=3`，20,971,560 B。也就是 4096 m 世界上 **2 m/texel**（`main.ts:37` 强制 `params.preset='low'` 就是为了让 GPU 渲染网格和这份烘焙文件同分辨率）。
+
+**谁在用高度场**
+- CPU 侧：`terrain.js` 的 `terrainHeight/waterLevel/waterCovered/terrainSlope/clampToWorld` 全部转发到 `heightmap.js`；`movement.js`、`combat.js`、`enemies.js`、`obstacles.js`、服务端命中与刷怪都走这条链。
+- GPU 侧：`world/Heightfield.ts` 才是渲染用的那一份，且**不是从 bin 读的**——它是 GPU 程序化合成的（`HeightSynthesis → Erosion → FlowRivers → composeEroded → compressRelief → rebuildDerivedMaps → fieldsTex → BiomeSnow`），最后 `getArrayBufferAsync` 回读成 `cpuHeights/cpuWaterY` 供相机与工具用。烘焙脚本 `tools/bake_heightmap.mjs` 是**从浏览器把这两份 CPU 镜像下载下来写成 bin**，不是反过来。
+- 下游吃 `Heightfield` 的：`TerrainTiles`（CDLOD + farShell）、`WaterSurface`/`WaterMaterial`（`waterY`/`waterYFar`/`flow`）、`Scatter`（`biomeTex`/`fieldsTex`/`normalTex`/`sampleHeight`）、`Forests`/`GroundRing`/`CanopyShell`、`ProbeGI`、`Froxels`、`Particles`、`Caustics`、`ShadowProxy`。
+
+**`PLAY_RADIUS` 被谁用（改它会连默认图一起变）**
+- `terrain.js:38` 定义，`ISLAND_RADIUS` 是它的别名。`clampToWorld()` 用它做径向钳制。
+- 服务端 `index.mjs:15` 直接 import，`:210` 用 `PLAY_RADIUS - 170` 限制刷怪环。
+- `PostStack` 的边界雾按它算（`engine.post.focusRadius`）。
+- **`WORLD_HALF=572`（`terrain.js:24`）是另一个东西**：只是渲染/散布裁剪范围，不是移动边界。
+
+**边界怎么裁**
+- 径向钳制 + 深水回拉：`clampToWorld(x,z,margin)` 先把点收到 `PLAY_RADIUS - margin` 的圆盘内，再检查 `heightAt >= waterAt - WALK_DEPTH(1.5)`；不满足就沿同一条射线往圆心方向 24 步回退找第一个可涉水点。
+
+**⚠️ 改哪里会让默认图也变（海岛必须避开的四个耦合点）**
+1. `PLAY_RADIUS` / `WORLD_HALF` / `SEA_LEVEL` / `WALK_DEPTH` —— `terrain.js` 的全局常量，默认图和海岛共用同一个模块实例。**海岛只能新增 `islandRadius` 之类的独立判定，不许改这几个值。**
+2. `heightmap.js` 的单例 `state` —— 换世界必须重新 `installHeightmap()` 覆盖它（同一进程内不能同时装两张图）。服务端在 `index.mjs` 顶部同步装图，所以**服务端必须按房间/世界参数选文件，不能写死**。
+3. `WorldConst.ts` 的 `WORLD_SIZE=4096` / `HEIGHT_RES` / `SIM_RES` / `RELIEF_SCALE=0.5` / `LAKE_LEVEL=142` —— GPU 侧所有 uv 换算（`Heightfield.uvFromWorld`、`Scatter`、`TerrainTiles`）都硬编码 `WORLD_SIZE`。海岛坐标是 ±2000 m、同样落在 4096 m 世界里，**可以复用 `WORLD_SIZE`**，但 `RELIEF_SCALE` 的压缩绝不能套到海岛高度上。
+4. `Heightfield.generate()` 的整条 GPU 合成链 —— 它是 LAAS 默认世界的地形来源。海岛是**解析式高度场**（`tools/island_map.py`），必须新增一条 `fromBaked()` 路径跳过 synthesis/erosion/hydrology，直接把 bin 的高度+水面灌进 storage buffer，再跑 `rebuildDerivedMaps`/`buildFieldsTex`/`runBiomeSnow` 补出下游要的派生贴图。**不许改 `generate()` 的默认行为。**
+
+**结论（对 M0 的直接影响）**
+- 海岛高度图必须和 LAAS 用**同一个 `LAASHM01` 格式**，`worldSize` 也写 4096 —— 这样 `heightmap.js` / `terrain.js` / 服务端命中链**一行都不用改**，只是换文件。
+- `Heightfield` 需要一条 `fromBaked()` 静态路径；`params.preset` 在海岛下必须锁定成与 bin 的 `res/simRes` 一致（现役 bin 是 2048/1024，即 `low`）。
+- 边界判定要独立：`terrain.js` 加一个世界开关，海岛走"海岸判定"而不是 `PLAY_RADIUS` 圆盘。
+
+### T-0.2 `src/shared/island.js` 数据契约（完成）
+
+落地 `ISLAND / SITES / MILLS / REEFS / ROADS / CAVES / FIELDS / CORRIDORS / POI / SIDE_POINTS` + 几何工具（`islandShoreParam` / `islandIsLand` / `resampleSpline` / `polylineDistance` / `insideRect` / `byId`）。ROADS 是 11 条（比施工手册多 `lighthouse` / `karst` / `shitan` 三条，与 `tools/island_map.py` 的 `ROADS` 对齐——手册漏了）。`islandShoreParam` 复刻 Python 的角向谐波，海岸判定不必读高度图。
+
+### T-0.3 烘焙 `public/terrain/island-heightmap.bin`（完成）
+
+**做法**：给 `tools/island_map.py` 加 `--bake`，**直接复用 `build_terrain()`**（不另写一套 Node 烘焙器）。这样"设计图上的地形"与"游戏里的地形"是同一个解析函数，不存在两份实现漂移。
+
+**格式对齐**（关键，否则前后端采样会错位）：
+- `heightmap.js` 的约定是 `gx = (x/worldSize + 0.5) * res - 0.5`，texel i 的世界坐标 = `2i − 2047`（res=2048 / worldSize=4096）。
+- 所以烘焙网格用 `HALF = 2047.0`（= worldSize/2 − texel/2），`N = 2048`，`linspace(-2047, 2047, 2048)` 逐 texel 落在 texel 中心，间距正好 2.000 m。
+- **水面与高度同分辨率（`simRes = res = 2048`）**，不是 LAAS 的 `res/2`。理由：海岛溢流溪只有 9 m 宽，4 m/texel 只剩 2 个 texel，一涉水就掉进干格的 −2 m 编码里。
+- 干格编码 `3×3 邻域最低床面 − 2 m`（同 LAAS `buildWaterY`）；不能写 −1e4，否则双线性在湿/干交界拉出水墙。
+
+**产物**：`public/terrain/island-heightmap.bin`，33,554,472 B（= 40 + 2048²×4×2，校验 OK）。烘焙耗时 **约 15 分钟**（N=2048 是出图 1200 的 2.9 倍），内存峰值 1.7 GB。
+
+**实测**：峰值 234.2 m @ (523, 785)；陆地 8.70 km²；台地高程 松溪 147.5 / 柳湾 169.1 / 石塘 170.5 / 风车 207.1 / 神殿 176.5 / 机场 163.9 —— 与设计稿 §3.14 表误差全部 ≤0.3 m。
+
+**新增水面高程场 `wsurf`**（相对海面）：海/潮汐汊/三角洲分汊 = 0（潮汐）；主河 = `max(bed + 1.3, 0)`，下游床低于 −1.3 就落到海平面，所以整条河水面单调不增（"退潮"是真的在退）；镜湖 20；磨坊塘 10.3；溢流溪用 `s_surf`；入湖溪/小溪 = 床 + 0.8（可涉水）。
+
+**顺手修的真 bug（已改未重烘）**：`carve_creek` 把镜湖挖穿了。湖盆在 `lake_floor` 成形后，入湖溪和 6 条支流的 `carve_creek` 又按"沿途地面 − depth(7/8/11 m)"再挖一次，走到湖里时那个"地面"已经是湖底 → 实测最深 **14.4 m**（设计 5 m）。修法：`carve_creek` 出口加 `np.where(lsho < 1.0, np.maximum(out, lake_floor), out)`。
+
+### T-0.5 `tools/verify_island.mjs`（跑通，5 pass / 9 fail）
+
+按附录 A 实现 13 项 + 1 项附加（巢↔走廊绑定）。**当前 5 pass / 9 fail**，失败项分三类：
+
+**A. 检查器口径写错（已修，不是地形问题）**
+- #2 峰值位置：附录 A 写"峰值落在北岭（|x|<300、600<z<1000）"，但设计稿 §3.4 的北岭是**东西向**窄脊（z>700），脊线在 x≈500 最高（232.9 m）。判据改成 z 带。
+- #10 台地边缘坡度 / #12 道路坡度：采样点落进河道时，把"岸到水面"的落差当成了坡度。改成**跳过湿格**，只量干地。
+- #8 溢流溪两岸：原来固定沿 +x 偏移 30 m，溪是蜿蜒的，偏移会滑到河床。改成按局部切向取**法向**偏移。
+
+**B. 真实地形缺陷（需要改 `island_map.py` 或设计）**
+- **#7 镜湖最深 14.4 m**（要 4.5–5.5）—— 已定位并改好 `carve_creek`，**待重烘验证**。面积 0.133 km² 也偏小（要 0.15–0.19）。
+- **#11 跑道高差 4.41 m**：跑道中线是平的（163.93，横断面 v≥0 全平），但**东南侧 v<0 一路掉到 156 m**——那是东崖台地的陡坎（`esc` 项 + 海岸 `dome`），不是溪流。524 m 跑道东端已经顶到崖边。**这是设计与地形的冲突，需要 owner 决定**：缩短跑道 / 整体西移 / 接受东南侧是崖。
+- **#6 主路 26.1°** @(73,−573)：南线在溺谷段贴着河岸走，岸坡陡。
+- **#12 多条路超 25°**：north 71.6° @(120,850)（北岭脊顶下到湖东岸）、west 49.9° @(-581,−605)、lakesw 55.4° @(-365,606)、millspur 29.9°、east 28.2°、seacave 26.4°、karst 30.9°。**道路是贴地条带、坡度不改地形**，所以只能改样条走向。
+- **#9 环湖两路长度差 49 m**（要 ≥300）：东岸 1211 / 西岸 1162 m，两条路几乎一样长，"选择"没有意义。
+- **#13 karst 洞口平台 15.1°**（要 ≤10°）。
+- **#1 陆地 8.70 km²**（要 7.9–8.1，设计稿 §3.2 写"陆地约 8.0 km²"）：岛偏大 9%。
+
+**结论**：M0 的 Gate 要求 verify 全绿，目前**不满足**。烘焙链路、数据契约、校验工具本身都已就位；剩下的是地形/设计层面的 9 项，其中跑道与东崖的冲突必须 owner 拍板。
+
+
+---
+
+## 2026-12-06 · M0 收口：默认世界零回归 + 校验器口径 + 盘山选线
+
+### T-0.4 收尾：两个世界都能进，缺省世界零回归已证
+
+`tools/probe-island-boot.mjs` 拆出 `WORLD=island|laas` 两条分支。
+
+**默认世界（`/`，8792）ALL PASS**：
+- `simRes 1024`（海岛是 2048/2048，默认是 2048/1024 —— 这一行能抓出"海岛悄悄回退到默认 bin"）
+- 派生贴图齐全、出生点在 `PLAY_RADIUS` 470 内、帧循环推进、console 零错误
+- `laas-heightmap.bin` sha256 `acdea4deba3f43bf` / mtime 2026-12-02 未变
+
+**零回归的硬证据**：`git stash` 掉本轮全部改动 → rebuild → 跑同一探针 → 再 `stash pop` 重建对比。
+改动前后 **bin↔GPU 回读漂移都是 0.0583 m**，sha 完全一致。这个漂移不是回归：
+默认世界的 `cpuHeights` 是从 GPU 回读的（`Heightfield.ts:199`），bin 只喂服务端，两者本就不可能逐位相同。
+探针判据因此写成"不超过实测基线 0.0583 m"，不是"逐位相等"。
+
+### 校验器口径错误（#6 / #12）：量错了东西
+
+#12 标题写的是「**沿线**坡度」，实现却用 `slopeDegAt` —— 那是**地形总坡度**，与路的走向无关。
+路横切 70° 的山坡时地形坡度读 70°，实际纵坡接近 0。新增 `gradeDegAt(path, k)`（沿路径前后各 2 个采样点的高差/路径长），
+#6 / #12 改用它。同一批数据下读数变化：
+
+| 路 | 地形坡度 | 沿线纵坡 |
+|---|---|---|
+| north | 71.6° | 38.3° |
+| west | 49.9° | 32.3° |
+| lakesw | 47.3° | 37.2° |
+| south | 24.6° | 16.4° |
+| seacave | 26.4° | 21.8°（直接达标） |
+
+### 盘山选线：`tools/route-roads.mjs`
+
+局部插旁路点解决不了问题（`tools/fix-roads.mjs` 实测 0/7 达标）——纵坡超限是**路径太短**，
+不是蹭到凸起；短路的端点本身就是落在陡坡上的路口，旁路连起点都绕不开。
+
+改用**坡度约束网格寻路**：对相邻固定点之间的每一段，在 6 m 网格上做 Dijkstra，
+每步硬约束 `|Δh|/d ≤ tan(23°)`（留 2° 余量，网格比 verify 的 4 m 采样平滑），
+软惩罚水与坡度，**状态带朝向 + 转向惩罚**（否则 8 邻域最优解是锯齿，简化成控制点后
+Catmull-Rom 过冲会凭空造出新陡坡 —— `TURN_COST=4` 时 north 反而从 29.6° 恶化到 47.6°）。
+
+固定点（端点 / SITE 40 m 内 / 与其他路共用坐标的路口）一律不动，路网拓扑不变。结果：
+
+- east 26.7° → **18.8°** ✓
+- west 32.3° → **18.7°** ✓
+- lakesw 37.2° → **23.6°** ✓
+- karst 26.5° → **18.0°** ✓
+- north 38.3° → 29.6° ✗（区间 [330,575]→[330,690] 两端被设计稿 §附录钉死，
+  115 m 要爬 42 m，寻路器在 8 邻域上找不到 ≤25° 的走法 —— **是地形问题**）
+- millspur 28.3° → 25.3° ✗（差 0.3°，同上）
+
+### 重烘批次（本次）
+
+| 项 | 问题 | 改法 |
+|---|---|---|
+| #7 镜湖面积 | 0.129 km²（要 0.15–0.19） | 两个湖盆椭圆半轴 ×1.148 |
+| #7 镜湖最深 | 6.43 m（要 4.5–5.5） | **根因**：溢流溪的额外下压 `relief -= 6·exp(-(sd/130)²)` 在湖内也生效（湖心离湖口 145 m → 仍压 1.7 m）。乘 `lake_out` 限制到湖外 |
+| #8 溪岸 | 两岸 49.9°（要 ≤25°） | 羽化 `1.7·s_w+26` → `+66`（岸高差 ~30 m 要 ≥64 m 过渡带） |
+| #10 台地边缘 | liuwan 46.6° / songxi 29.7° | feather 30/44/48 → 60 |
+| #11 跑道 | 高差 4.41 m | **owner 决定：西移 100 m 保留东崖**（东端 x 1100 → 1000，退到 `esc` 1015 起坡之前）。`AIRFIELD_X/Z` 常量统一 6 处硬编码 |
+| #13 karst 平台 | 15.1°（要 ≤10°） | 洞口沿 dir=200° 外推 `w/2+6` 加一块 8×6 m 平台（`cap=65`） |
+| #12 north/millspur | 寻路无解 | 新增 `ramp_grade()`：在两个固定点之间做**线性路基坡道**（羽化 45/40 m）。这是地形让步，不是把路烘进高度图 —— §3.5.4 禁止的是路面条带进高度图 |
+
+### owner 拍板
+
+- **#1 陆地面积**：接受 8.71 km²，判据改 [8.5, 8.9]。v5 §3.2 自相矛盾（同段既写"面积约 9.0 km²"又写"陆地约 8.0 km²"），
+  附录 A 把后者做成了硬 gate；收窄海岸会动到每条路和每个 POI 的岸线，不值得。
+- **#11 跑道 vs 东崖**：西移保留东崖。
+- **#12 道路**：改选线绕陡坎（不重烘）。
+- **#9 环湖两路**：把湖西林道往西推 —— **但实测西推上限只有约 150 m**（要绕到风车山北侧，
+  那是 millspur 的地盘；lakesw 西推后 ≈1316 m vs north 1211 m），达不到 300 m，待 owner 复议。
+
+### 第二轮：verify 从 5/9 → **12 pass / 2 fail**
+
+**又抓出两个校验器 bug（都不是地形问题）**
+
+- **#11 跑道轴向与烘焙器相反**。`island_map.py` 的 `flat_site` 用
+  `u = dx·cos + dz·sin` / `v = -dx·sin + dz·cos`，即轴向 `(cos, sin)` / `(-sin, cos)`；
+  `verify #11` 却用 `u = (cos, −sin)` / `v = (sin, cos)` —— **rot=6° 时差的不是 6° 而是 12°**，
+  采样的"跑道"实际转出了整平台地，把旁边的山坡读成了跑道高差（1.73 m）。
+  按 `flat_site` 的轴向重算：跑道内高差 **0.00 m**，两端缓冲坡度 1.0° / 0.1°。
+  #10 的台地边缘采样是同一套错误轴向，一并改掉。
+- **#5 airfield 期望值**随西移从 953 更新为 866。
+
+**第一轮重烘（11 分钟）做到的**
+
+| 项 | 前 | 后 |
+|---|---|---|
+| #7 镜湖面积 | 0.129 km² | **0.161 km²** ✓ |
+| #7 镜湖最深 | 6.43 m | **5.00 m** ✓ |
+| #11 跑道 | 4.41 m / 17.6° | **0.00 m / 1.9°** ✓ |
+| #13 karst 平台 | 15.1° | **0.2°** ✓ |
+| #6 南线 | 26.1° | **9.3°** ✓ |
+| #12 道路 | 7 条超限 | **11 条全部 ≤25°** ✓ |
+
+**镜湖扩大的连带**：湖盆半轴 ×1.148 之后，**路口 `[-360,665]` 落进湖里**（x=-360,z=660 高程 154 < 湖面 162）——
+这就是 #9「穿湖=是」的来源。该路口不在设计稿 §附录的 north pts 里，可以挪：改到 `(-420,700)`（高程 173 m 干地），
+lakesw 与 millspur 起点同步。挪完 millspur 从 28.3° 直接掉到 **12.0°**。
+
+**第二轮重烘修的**
+
+- **#10 坡道削了台地中心**：坡道从台地**中心**起坡，把柳湾（中心高差 1.18 m）和风车山（1.14 m）挖出了高差。
+  改法：坡道起点移到台地**边缘**（柳湾北缘 (330,609)、风车山东缘 (-562,720)），并给 `ramp_grade` 加 `target_b`
+  把路口削成垭口（56.6 = 169.1 m 起、81 m × tan20°）。修完两个台地中心高差都回到 **0.00 m**。
+- **#8 磨坊塘与溪流叠加**：塘底写死 9.5、塘面写死 10.3，而该处溪床 11.7、溪面 13.0 —— 塘底比溪床低 2.2 m。
+  改成塘是溪的扩宽段：塘底 = 塘心溪床 − 0.5，**塘面 = 溪面**（写死 10.3 会在塘缘留 2.7 m 水墙）。
+  溢流溪的 6 m 宽谷下压同时乘 `(1 - pond_carve)` 避开塘。
+- **柳湾村高程**：镜湖扩大后周边地形变低，台地中位数落到下限 164.5 m（§2.16 的 ≥22.5）。
+  下限提到 27.1（= §3.14 表的 169.1 m），两个要求都满足。
+
+### 剩下 2 项都是**设计稿与地形冲突**，不是实施缺陷
+
+**#8 溢流溪两岸 47.1°** —— 溢流溪在磨坊塘段（`(-58,132)` 附近）河床 **148.8 m**，
+而两侧地面是 **142–144 m 的海平面滩涂**（`peek-terrain.mjs` 实测 x∈[-120,-90] 整片 142）。
+设计稿要求这条溪从湖面 162 降到村坞 147，但它的路径穿过了一段海平面高度的洼地，
+于是被抬成悬在滩涂上 5–7 m 的地上悬河。8 个超限岸点里 6 个在这一簇。
+要修只能改溪流走向（绕开洼地）或改设计稿的落差，不能靠加羽化。
+
+**#10 liuwan 边缘 25.2°** —— north 路的坡道从柳湾台地北缘出发，而判据量"台地边缘外 30 m 的坡度"，
+正好量到坡道（`@ (339,638)` 坡道目标高程 179.7 vs 实测 178.8）。
+根因：设计稿 §附录把路口钉在 `(330,690)`，那里是 **211 m 的山脊**，距柳湾台地 115 m 要爬 42 m。
+往南退到判据采样范围外，坡道只剩 51 m，爬升 29.5 m → 30°；把路口再削低到 185.7 m 的话，
+垭口本身又变成 29° 的陡坎。**这个路口在 211 m 山脊上是设计稿与地形打架。**
+
+### 工具
+
+- `tools/route-roads.mjs` —— 坡度约束网格寻路（带朝向状态 + 转向惩罚）
+- `tools/diag-roads.mjs` —— 把超限段定位到控制点区间 + 高程剖面
+- `tools/fix-roads.mjs` —— 局部插点优化（实测 0/7，已被 route-roads 取代，保留作对照）
+- `tools/peek-terrain.mjs` —— 高程/湿格栅格打印，`node tools/peek-terrain.mjs x0 x1 dx z0 z1 dz`
+- `tools/probe-island-boot.mjs` —— `WORLD=island|laas` 双分支
+
+### M0 Gate 现状
+
+- `npx tsc --noEmit` 干净 · `npm run build` 通过 · `node --check src/server/index.mjs` 通过
+- `?world=island` **ALL PASS**（高程最大误差 0.48 m，console 零错误，帧循环推进）
+- `/` **ALL PASS**（`simRes 1024`、bin sha `acdea4deba3f43bf` 未变、bin↔GPU 漂移 0.0583 m = 改动前基线）
+- `verify_island` **12 pass / 2 fail** —— 剩 #8 / #10 两项设计冲突

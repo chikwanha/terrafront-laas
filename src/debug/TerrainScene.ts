@@ -33,6 +33,7 @@ import { Clouds } from '../sky/Clouds';
 import { applyServerTime, dayNight } from '../sky/dayNight';
 import { SunSky } from '../sky/SunSky';
 import { frameBox } from '../core/frame';
+import { heightmapData } from '../shared/heightmap.js';
 import type { WorldContext } from './Scenes';
 
 /**
@@ -84,12 +85,31 @@ export const exposureTuning = {
 export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
   const { engine, params, seed } = ctx;
 
-  const hf = await Heightfield.generate(
-    engine.renderer,
-    params,
-    seed,
-    (p, m) => ctx.progress(p * 0.92, m),
-  );
+  // Two terrain sources, one scene:
+  //   laas   — GPU synthesis + erosion + hydrology (the default world)
+  //   island — an already-final baked heightfield, installed verbatim
+  // `generate()` is untouched so the default world behaves exactly as before.
+  let hf: Heightfield;
+  if (params.world === 'island') {
+    const baked = heightmapData();
+    if (!baked || !baked.water) {
+      throw new Error('island world: heightmap not installed (or has no water layer)');
+    }
+    hf = await Heightfield.fromBaked(
+      engine.renderer,
+      params,
+      seed,
+      (p, m) => ctx.progress(p * 0.92, m),
+      baked,
+    );
+  } else {
+    hf = await Heightfield.generate(
+      engine.renderer,
+      params,
+      seed,
+      (p, m) => ctx.progress(p * 0.92, m),
+    );
+  }
   (engine as unknown as { heightfield?: Heightfield }).heightfield = hf;
 
   if (hf.cpuHeights) {

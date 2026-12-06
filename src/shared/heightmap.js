@@ -62,6 +62,26 @@ export function heightmapInfo() {
   return { res: state.res, simRes: state.simRes, worldSize: state.worldSize, seed: state.seed };
 }
 
+/**
+ * The installed grids themselves (read-only — do not mutate).
+ *
+ * Needed by `Heightfield.fromBaked()`: the island world uploads these arrays to
+ * the GPU verbatim instead of synthesising terrain, so the GPU field and this
+ * CPU field are the same numbers rather than two independent heightfields.
+ * Returns null before install.
+ */
+export function heightmapData() {
+  if (!state) return null;
+  return {
+    heights: state.heights,
+    water: state.water,
+    res: state.res,
+    simRes: state.simRes,
+    worldSize: state.worldSize,
+    seed: state.seed,
+  };
+}
+
 function sample(buf, res, worldSize, x, z) {
   const gx = Math.min(Math.max((x / worldSize + 0.5) * res - 0.5, 0), res - 1.001);
   const gz = Math.min(Math.max((z / worldSize + 0.5) * res - 0.5, 0), res - 1.001);

@@ -120,16 +120,48 @@ export function grassDensity(x, z) {
 }
 
 /**
+ * World preset switch. `heightmap.js` holds ONE grid per process, so exactly
+ * one world is active at a time; this flag lets the shared layer behave
+ * differently per world WITHOUT touching the constants below (PLAY_RADIUS et al.
+ * stay at their LAAS values — the island is not allowed to change them, see
+ * AGENT_BUILD_PLAN §2.1).
+ *
+ * Set once at boot (client `main.ts`, server `index.mjs`) before any terrain
+ * query. Default `laas` keeps every existing behaviour byte-for-byte.
+ */
+let worldId = 'laas';
+
+/** Install the active world preset. Unknown ids fall back to `laas`. */
+export function setWorld(id) {
+  worldId = id === 'island' ? 'island' : 'laas';
+}
+
+/** Active world preset id. */
+export function getWorld() {
+  return worldId;
+}
+
+/** True when the island preset is active. */
+export function isIslandWorld() {
+  return worldId === 'island';
+}
+
+/**
  * Clamp a point inside the playable disc (P268: radial, was per-axis square).
  * A target in water deeper than WALK_DEPTH is pulled back along the same ray
  * to the first wadeable point.
+ *
+ * ISLAND: there is no disc. The island's own boundary is its coastline, and
+ * the baked water layer already encodes "too deep to wade" — the deep-water
+ * pull-back below is the whole boundary rule. Applying PLAY_RADIUS (470 m)
+ * here would fence the player out of most of a 3.6 km island.
  */
 export function clampToWorld(x, z, margin = 8) {
   const lim = PLAY_RADIUS - margin;
   const r = Math.hypot(x, z);
   let cx = x;
   let cz = z;
-  if (r > lim) {
+  if (!isIslandWorld() && r > lim) {
     const k = lim / r;
     cx = x * k;
     cz = z * k;
@@ -145,6 +177,7 @@ export function clampToWorld(x, z, margin = 8) {
   }
   return [0, 0];
 }
+
 
 /** Read-only probes (no runtime effect) — kept for script compatibility. */
 export const __debugRiver = () => ({ center: 0, width: 0 });

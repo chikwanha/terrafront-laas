@@ -22,6 +22,8 @@ import { installTerrafrontGame } from './game/TerrafrontGame';
 import { initDebugPanel } from './client/debugPanel';
 import { installHeightmap } from './shared/heightmap.js';
 import { installObstacles, obstaclesInfo } from './shared/obstacles.js';
+import { setWorld } from './shared/terrain.js';
+import { ISLAND_HEIGHTMAP } from './shared/island.js';
 
 async function boot(): Promise<void> {
   const hooks = initHooks();
@@ -34,7 +36,11 @@ async function boot(): Promise<void> {
   // at preset=low (2048²). Force this preset so the GPU-rendered terrain and
   // the authoritative lookup use the exact same grid — a high/low mismatch
   // reintroduces two heightfields and the old submerged-avatar bug.
-  params.preset = 'low';
+  //
+  // The island world is BAKED, not synthesised: its grid comes from the bin's
+  // own header (2048² heights + 2048² water), and Heightfield.fromBaked()
+  // ignores `preset` entirely — so it is not forced here either.
+  if (params.world === 'laas') params.preset = 'low';
   const bootUI = new BootUI(hooks);
 
   bootUI.set(0.02, 'probing WebGPU');
@@ -62,20 +68,38 @@ async function boot(): Promise<void> {
   // state in their own updateFns, and a one-frame-stale boom reads as cloud and
   // aerial-perspective lag during fast motion.
   bootUI.set(0.09, 'loading baked heightfield');
-  const hmRes = await fetch('/terrain/laas-heightmap.bin');
-  if (!hmRes.ok) throw new Error(`heightmap fetch failed: ${hmRes.status}`);
+  // One world per process: heightmap.js holds a single module-level grid, so
+  // the island preset REPLACES the LAAS one rather than coexisting with it.
+  const heightmapUrl = params.world === 'island'
+    ? `/terrain/${ISLAND_HEIGHTMAP}`
+    : '/terrain/laas-heightmap.bin';
+  const hmRes = await fetch(heightmapUrl);
+  if (!hmRes.ok) throw new Error(`heightmap fetch failed: ${hmRes.status} (${heightmapUrl})`);
   installHeightmap(await hmRes.arrayBuffer());
+  // Must be set before anything queries terrain.js: it switches clampToWorld
+  // off the PLAY_RADIUS disc and PostStack off the boundary fog card.
+  setWorld(params.world);
   bootUI.mark('heightfield installed');
 
   // Trunks/rocks are GPU-scattered (positions never reach the CPU), so the
   // collision volumes ship as a baked table next to the baked heightfield.
   // Must be installed before the game module: the holster probe queries
   // pointObstacle() on its first frame.
+  //
+  // The island has no collision table yet — its vegetation is scattered in M1
+  // (T-1.5). Loading the LAAS table here would put LAAS trunks and rocks in the
+  // middle of the sea, so the island boots with an EMPTY table (obstacles()
+  // degrades to "no collision" with one warning, which is correct for a
+  // treeless island).
   bootUI.set(0.09, 'loading baked collision table');
-  const obRes = await fetch('/terrain/laas-obstacles.bin');
-  if (!obRes.ok) throw new Error(`obstacles fetch failed: ${obRes.status}`);
-  installObstacles(await obRes.arrayBuffer());
-  bootUI.mark('obstacles installed');
+  if (params.world === 'island') {
+    bootUI.mark('obstacles skipped (island: none baked yet)');
+  } else {
+    const obRes = await fetch('/terrain/laas-obstacles.bin');
+    if (!obRes.ok) throw new Error(`obstacles fetch failed: ${obRes.status}`);
+    installObstacles(await obRes.arrayBuffer());
+    bootUI.mark('obstacles installed');
+  }
   // Publish the counts for the F1 panel: a module-level import there would get
   // its own HMR instance and read an empty table.
   (window as unknown as { __obstacles?: unknown }).__obstacles = obstaclesInfo();
