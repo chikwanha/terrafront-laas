@@ -35,6 +35,13 @@ export interface PropPanel {
   onBake(fn: () => void): void;
   onClear(fn: () => void): void;
   onExit(fn: () => void): void;
+  /** 「编辑固化布局」 / 「回到游戏渲染」 — one click, one reload. */
+  onEditBaked(fn: () => void): void;
+  /**
+   * Show the baked-layout button. `count` = records on disk; `editBoot` = this
+   * page already booted with `?props=edit`.
+   */
+  setBaked(count: number, editBoot: boolean): void;
 }
 
 const CSS = `
@@ -131,7 +138,13 @@ export function createPropPanel(catalog: PropKind[]): PropPanel {
   const clearBtn = document.createElement('button');
   clearBtn.className = 'edp-btn';
   clearBtn.textContent = '清空';
-  foot.append(status, bakeBtn, clearBtn);
+  // Baked props cannot be picked in a normal boot (they are scatter instances
+  // by then), so this button is the only door into "edit what was baked".
+  const bakedBtn = document.createElement('button');
+  bakedBtn.className = 'edp-btn';
+  bakedBtn.textContent = '编辑固化布局';
+  bakedBtn.style.display = 'none';
+  foot.append(status, bakedBtn, bakeBtn, clearBtn);
 
   root.append(head, tabs, grid, foot);
   document.body.appendChild(root);
@@ -218,5 +231,15 @@ export function createPropPanel(catalog: PropKind[]): PropPanel {
     onBake: (fn) => bakeBtn.addEventListener('click', fn),
     onClear: (fn) => clearBtn.addEventListener('click', fn),
     onExit: (fn) => close.addEventListener('click', fn),
+    onEditBaked: (fn) => bakedBtn.addEventListener('click', fn),
+    setBaked: (count, editBoot) => {
+      if (editBoot) {
+        bakedBtn.textContent = '回到游戏渲染';
+        bakedBtn.style.display = '';
+        return;
+      }
+      bakedBtn.textContent = count > 0 ? `编辑固化布局 (${count})` : '编辑固化布局';
+      bakedBtn.style.display = count > 0 ? '' : 'none';
+    },
   };
 }

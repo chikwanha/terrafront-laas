@@ -80,3 +80,38 @@ export async function loadFixedProps() {
   }
   return out;
 }
+
+/**
+ * Every baked record, as the EDITOR wants it — including kinds the scatter has
+ * no class for (cabins, slabs). `loadFixedProps` above is the render path: it
+ * drops anything without a scatter class because it can only be injected into
+ * the vegetation buffers. The editor draws from `PropCatalog`, so a cabin is a
+ * first-class prop there.
+ *
+ * Used by `?props=edit` boots only (docs/PLAN-editor-godmode.md §12).
+ */
+export async function loadFixedPropRecords() {
+  const res = await fetch('/terrain/fixed-props.json', { cache: 'no-store' });
+  if (!res.ok) return [];
+  let parsed = null;
+  try {
+    parsed = JSON.parse(await res.text());
+  } catch {
+    return [];
+  }
+  const list = Array.isArray(parsed?.props) ? parsed.props : [];
+  const out = [];
+  for (const p of list) {
+    if (!p || typeof p !== 'object') continue;
+    const kind = typeof p.kind === 'string' ? p.kind : null;
+    if (!kind) continue;
+    const x = Number(p.x);
+    const y = Number(p.y);
+    const z = Number(p.z);
+    const yaw = Number(p.yaw);
+    const scale = Number(p.scale);
+    if (![x, y, z, yaw, scale].every(Number.isFinite)) continue;
+    out.push({ id: out.length + 1, kind, x, y, z, yaw, scale });
+  }
+  return out;
+}

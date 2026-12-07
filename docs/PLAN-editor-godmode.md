@@ -238,3 +238,30 @@ three 的 InstancedMesh 会在节点材质里自动乘 `instanceMatrix` → 得�
 
 **未做（下一轮候选）**：删除已固化物体（要先把它"载入"回编辑层，会与 scatter 短暂重叠）、
 撤销/重做、多选与成组、地形雕刻、`?ablate=veg` 下的真实替代方案。
+
+## 12. 已固化物体的再编辑（2026-12-07，v2，方案 B）
+
+固化物体进了 scatter 的实例缓冲后，CPU 侧没有"这一棵"的句柄 —— 批次是整体上传的，
+没有按实例删除的入口。所以"点得到、拖得动"必须换一次启动方式，这也是选 B 的原因。
+
+**启动开关**：`?props=edit`
+- TerrainScene：`runScatter(..., [])`，`veg.fixed` 记 0；
+- main.ts：`loadFixedPropRecords()` 把**全部**记录（含没有 veg class 的房子）装进
+  `editor.world`；玩家点「进入战场」后自动 `enter()`；
+- main.ts 同时跳过 `appendObstacles(fixed-props-obstacles.bin)`：那份表对应的是**旧布局**，
+  装进来会让本次会话删掉的物体仍然挡路。固化时重烘焙，下次普通启动再合并。
+
+**入口**：普通启动下，左下角出现「编辑固化布局 (N)」（N = 磁盘上的记录数）；点了就带参数重载。
+编辑启动下该按钮变成「回到游戏渲染」，有未固化改动会 confirm。
+
+**固化**：编辑启动 → 以 `world` 为准整份写盘（可删可改）；普通启动 → 先读磁盘旧记录再合并，
+否则会把上一次的布局整份覆盖掉（这是修复的一个真实数据丢失风险）。固化成功后编辑启动会在
+1.2 s 后自动回普通渲染。
+
+**顺带修的**：`loadFixedProps` 会丢掉没有 veg class 的记录，所以固化过的房子在普通启动里
+是"看不见的碰撞体"。现在这些记录交给 `bakedExtras` 只读层（同几何、同材质、不可点、不进固化）。
+
+**验收**：`probe-editboot.mjs`（装载 3 个 → veg.fixed 0 → 删 1）、
+`probe-baked-door.mjs`（普通启动 veg.fixed=2 + 按钮计数）、
+`probe-bake-merge.mjs`（普通启动固化 2→3 不删旧）、
+`probe-bake-roundtrip.mjs`（编辑启动删 1 → 固化 → 自动回普通启动，file=2 / batch=1 / 建筑=1）。

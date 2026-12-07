@@ -150,9 +150,14 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
   // before tiles (under-crown ambient)
   ctx.progress(0.94, '植被：散布实例');
   // Baked map-editor props join the same instance buffers (docs/PLAN-editor-godmode.md).
+  // `?props=edit` is the exception: that boot hands the records to the EDITOR
+  // layer instead (main.ts), because an instance that went into these buffers
+  // has no CPU handle left to pick or delete. Drawing them twice — once in the
+  // batch, once in the editor layer — would double every baked tree.
+  const editBoot = new URLSearchParams(window.location.search).get('props') === 'edit';
   const fixedProps = await loadFixedProps();
-  const scatter = await runScatter(engine.renderer, hf, seed, fixedProps);
-  engine.stats.counters['veg.fixed'] = fixedProps.length;
+  const scatter = await runScatter(engine.renderer, hf, seed, editBoot ? [] : fixedProps);
+  engine.stats.counters['veg.fixed'] = editBoot ? 0 : fixedProps.length;
   const canopyTex = await buildCanopyMap(engine.renderer, scatter.trees);
   engine.stats.counters['veg.trees'] = scatter.trees.count;
   engine.stats.counters['veg.under'] = scatter.understory.count;

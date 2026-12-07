@@ -26,6 +26,13 @@ export interface LaasParams {
   freeze: boolean;
   /** device pixel ratio cap override */
   dpr: number | null;
+  /**
+   * `props=edit` — boot the baked map-editor layout into the EDITOR layer
+   * instead of folding it into the 190k scatter batch. That is the only way to
+   * pick/move/delete an already-baked prop: once it lives in the GPU instance
+   * buffers there is no per-instance handle left on the CPU.
+   */
+  editProps: boolean;
 }
 
 function num(v: string | null, fallback: number): number {
@@ -55,6 +62,7 @@ export function parseParams(search: string = window.location.search): LaasParams
     shot: shotN >= 1 && shotN <= 9 ? Math.floor(shotN) : null,
     freeze: q.get('freeze') === '1',
     dpr: q.get('dpr') !== null ? num(q.get('dpr'), 1) : null,
+    editProps: q.get('props') === 'edit',
   };
 }
 

@@ -26,6 +26,7 @@ import { installEditorMode } from './editor/EditorMode';
 import { installMinimap } from './client/minimap';
 import { installHeightmap } from './shared/heightmap.js';
 import { installObstacles, obstaclesInfo, appendObstacles } from './shared/obstacles.js';
+import { loadFixedPropRecords, PROP_CLS } from './shared/fixedProps.js';
 import { setWorld } from './shared/terrain.js';
 
 /** Current island = a cut-down copy of the default map. Only the bin differs. */
@@ -108,7 +109,14 @@ async function boot(): Promise<void> {
     // single grid; a missing file simply means "this world has no props yet".
     // The static handler answers unknown paths with index.html, so the MIME
     // type — not the status — is what tells "table" from "no table".
-    const propOb = await fetch('/terrain/fixed-props-obstacles.bin').catch(() => null);
+    //
+    // `props=edit`: skip it. Those rows belong to the layout the editor is about
+    // to load into its own layer, and merging them would leave collision behind
+    // for every prop the user deletes during this session. The bake rewrites the
+    // table on save, and the next plain boot merges it back.
+    const propOb = params.editProps
+      ? null
+      : await fetch('/terrain/fixed-props-obstacles.bin').catch(() => null);
     if (propOb?.ok && (propOb.headers.get('content-type') ?? '').includes('octet-stream')) {
       try {
         const info = appendObstacles(await propOb.arrayBuffer());
@@ -173,6 +181,30 @@ async function boot(): Promise<void> {
       lib: editorRefs.lib as Parameters<typeof installEditorMode>[0]['lib'],
     });
     (window as unknown as { __laasMapEditor?: unknown }).__laasMapEditor = editor;
+    // `?props=edit`: the baked layout becomes editable state instead of scatter
+    // instances. Loaded in the background (a fetch), then the editor opens
+    // itself the moment the player presses 进入战场 — before that there is no
+    // room body to freeze, and `net.sendGm` would go out for nobody.
+    if (params.editProps) {
+      const ready = loadFixedPropRecords().then((records) => {
+        editor.world.load(records);
+        bootUI.mark(`editable props: ${records.length}`);
+      });
+      const play = document.getElementById('play');
+      play?.addEventListener('click', () => { void ready.then(() => editor.enter()); }, { once: true });
+    } else {
+      // Buildings (cabin/slab) have no veg class, so the scatter batch cannot
+      // draw them — a baked house would be an invisible collider. Draw those
+      // records in the editor's read-only layer instead; everything with a veg
+      // class keeps riding the 190k batch.
+      void loadFixedPropRecords().then((records) => {
+        const extras = records.filter((r) => !(r.kind in PROP_CLS));
+        if (extras.length > 0) {
+          editor.loadBakedExtras(extras);
+          bootUI.mark(`baked buildings drawn: ${extras.length}`);
+        }
+      });
+    }
   }
   // Island-only navigation aid. Lives on a 2D canvas, so it adds no WebGPU
   // pipeline and cannot perturb the default world's HUD.

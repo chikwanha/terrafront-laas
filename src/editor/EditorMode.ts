@@ -45,10 +45,13 @@ export interface EditorMode {
   readonly cam: EditorCam;
   /** Headless-test surface: place a prop at a world xz on the ground. */
   debugPlace(kindId: string, x: number, z: number): { id: number; y: number } | null;
+  /** Draw baked building records that the scatter batch has no class for. */
+  loadBakedExtras(records: PlacedProp[]): void;
   debugState(): {
     active: boolean;
     kinds: { id: string; zh: string; parts: number; tris: number }[];
     placed: number;
+    bakedExtras: number;
     camPos: [number, number, number];
     camPitchDeg: number;
     clock: { h: number; s: number; a: boolean };
@@ -79,6 +82,13 @@ export function installEditorMode(opts: EditorOptions): EditorMode {
   const { engine, game, canvas, freeFly, lib } = opts;
   const catalog: PropKind[] = buildCatalog(lib);
   const world = new PropWorld(engine.scene, catalog);
+  /**
+   * Baked kinds the scatter CANNOT draw — cabins, slabs. `loadFixedProps` drops
+   * every record without a veg class, so in a normal boot those buildings would
+   * be invisible collision boxes. They get their own read-only layer here: drawn
+   * with the same geometry, never picked, never written back by 固化.
+   */
+  const bakedExtras = new PropWorld(engine.scene, catalog);
   const cam = createEditorCam(engine, engine.camera, canvas);
   const panel: PropPanel = createPropPanel(catalog);
 
@@ -88,6 +98,19 @@ export function installEditorMode(opts: EditorOptions): EditorMode {
 
   let active = false;
   let freeFlyWas = false;
+  /**
+   * `?props=edit` boot: the baked layout was loaded into `world` by main.ts
+   * instead of being folded into the scatter batch, so this page can pick it.
+   */
+  const editBoot = new URLSearchParams(location.search).get('props') === 'edit';
+  /** Records the button knows about, and the layout we started this page with. */
+  let bakedCount = 0;
+  let baseline: string | null = null;
+  const signature = (): string => world
+    .list()
+    .map((p) => `${p.id}:${p.kind}:${p.x.toFixed(2)},${p.y.toFixed(2)},${p.z.toFixed(2)},${p.yaw.toFixed(3)},${p.scale.toFixed(3)}`)
+    .join('|');
+  const unsaved = (): boolean => baseline !== null && signature() !== baseline;
   /**
    * The clock the editor borrowed. Entering forces midday + a stopped clock so
    * the ground is evenly lit and shadows do not crawl while you place things;
@@ -419,7 +442,12 @@ export function installEditorMode(opts: EditorOptions): EditorMode {
     const r = canvas.getBoundingClientRect();
     mouseX = r.left + r.width * 0.5;
     mouseY = r.top + r.height * 0.5;
-    panel.setStatus('上帝模式：12:00 · 时间已暂停（退出恢复）');
+    panel.setStatus(editBoot
+      ? '编辑已固化布局：改动后点「固化」才写盘'
+      : (bakedCount > 0
+        ? `上帝模式：还有 ${bakedCount} 个已固化物体，要改请点「编辑固化布局」（需重载一次）`
+        : '上帝模式：12:00 · 时间已暂停（退出恢复）'));
+    if (editBoot && baseline === null) baseline = signature();
   }
 
   function exit(): void {
@@ -479,11 +507,44 @@ export function installEditorMode(opts: EditorOptions): EditorMode {
     panel.setStatus('已清空');
   });
   panel.onExit(() => exit());
+
+  /**
+   * Reload with/without `?props=edit`. The scatter injection is a BOOT decision
+   * (the records go straight into GPU instance buffers), so this is the only
+   * lever that turns "baked and unpickable" into "baked and editable".
+   */
+  function reloadWith(editable: boolean): void {
+    const url = new URL(location.href);
+    if (editable) url.searchParams.set('props', 'edit');
+    else url.searchParams.delete('props');
+    location.replace(url.toString());
+  }
+
+  panel.onEditBaked(() => {
+    if (editBoot) {
+      if (unsaved() && !window.confirm('有未固化的改动，离开会丢失。继续？')) return;
+      reloadWith(false);
+      return;
+    }
+    if (bakedCount <= 0) return;
+    panel.setStatus(`载入 ${bakedCount} 个固化物体…页面重载中`);
+    reloadWith(true);
+  });
+
+  // How many records the server has on disk decides whether the door exists.
+  void fetch('/terrain/fixed-props.json', { cache: 'no-store' })
+    .then((res) => (res.ok ? res.json() : null))
+    .then((json: unknown) => {
+      const list = (json as { props?: unknown })?.props;
+      bakedCount = Array.isArray(list) ? list.length : 0;
+      panel.setBaked(bakedCount, editBoot);
+    })
+    .catch(() => { /* no file = no baked layout */ });
   panel.onBake(() => {
     // Footprint + height ride along: the collision bake is a Node script with
     // no access to the veg catalog, so the numbers that describe the volume
     // must be in the layout file itself.
-    const props = world.list().map((p) => {
+    const live = world.list().map((p) => {
       const kind = catalog.find((k) => k.id === p.kind);
       return {
         ...p,
@@ -491,21 +552,50 @@ export function installEditorMode(opts: EditorOptions): EditorMode {
         r: kind ? +(kind.radius * p.scale).toFixed(2) : 0,
       };
     });
-    void fetch('/api/props', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ world: new URLSearchParams(location.search).get('world') ?? 'laas', props }),
-    })
-      .then((res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.json();
+    /**
+     * A plain boot's `world` only holds what was placed THIS session — the baked
+     * records live in the scatter batch, not here. Writing `live` alone would
+     * therefore delete the whole previous layout. Merge instead; the server
+     * re-numbers ids, so no collision between the two sets.
+     */
+    const existing: Promise<unknown[]> = editBoot
+      ? Promise.resolve([])
+      : fetch('/terrain/fixed-props.json', { cache: 'no-store' })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((json: unknown) => {
+          const list = (json as { props?: unknown })?.props;
+          return Array.isArray(list) ? (list as unknown[]) : [];
+        })
+        .catch(() => []);
+    void existing.then((prev) => {
+      const props = [...prev, ...live];
+      return fetch('/api/props', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ world: new URLSearchParams(location.search).get('world') ?? 'laas', props }),
       })
-      .then((out: { count?: number; baked?: string }) => {
-        panel.setStatus(`已固化 ${out.count ?? props.length} 个 · ${out.baked ?? ''}`);
-      })
-      .catch((err: unknown) => {
-        panel.setStatus(`固化失败：${err instanceof Error ? err.message : String(err)}`);
-      });
+        .then((res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.json();
+        })
+        .then((out: { count?: number; baked?: string }) => {
+          panel.setStatus(`已固化 ${out.count ?? props.length} 个 · ${out.baked ?? ''}`);
+          if (editBoot) {
+            // Editable boot: once the layout is on disk the page should go back
+            // to the fast path (props folded into the scatter batch). Baseline
+            // is updated first so the reload is never a "lost edits" scare.
+            baseline = signature();
+            bakedCount = world.count();
+            window.setTimeout(() => reloadWith(false), 1200);
+          } else {
+            bakedCount = props.length;
+            panel.setBaked(bakedCount, editBoot);
+          }
+        })
+        .catch((err: unknown) => {
+          panel.setStatus(`固化失败：${err instanceof Error ? err.message : String(err)}`);
+        });
+    });
   });
 
   // Boot-time breadcrumb. If this line is absent from the console, the tab is
@@ -519,6 +609,7 @@ export function installEditorMode(opts: EditorOptions): EditorMode {
     toggle,
     world,
     cam,
+    loadBakedExtras: (records) => { bakedExtras.load(records); },
     debugPlace: (kindId, x, z) => {
       const info = groundInfo(x, z);
       const prop = world.add(kindId, x, info.y, z, 0, 1);
@@ -537,6 +628,7 @@ export function installEditorMode(opts: EditorOptions): EditorMode {
         ),
       })),
       placed: world.count(),
+      bakedExtras: bakedExtras.count(),
       camPos: cam.getPosition(),
       camPitchDeg: cam.getPose().pitch * (180 / Math.PI),
       clock: { h: dayNight.hours, s: dayNight.speed, a: dayNight.auto },
