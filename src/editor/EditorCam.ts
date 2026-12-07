@@ -35,6 +35,12 @@ export interface EditorCam {
   getPose(): { yaw: number; pitch: number };
   /** Snap to an absolute pose; applies on the spot if already enabled. */
   setPose(x: number, y: number, z: number, yaw: number, pitch: number): void;
+  /**
+   * Left-drag pan: move the camera in the ground plane so the world follows the
+   * cursor. `distance` is how far the camera sits above the ground — it sets the
+   * metres-per-pixel, so dragging at 50 m and at 5 m feel the same.
+   */
+  pan(dxPixels: number, dyPixels: number, distance: number): void;
   /** Wheel handler exposed so the mode can route it (the canvas also scrolls). */
   onWheel(dy: number): void;
   /** Called every frame before render; harmless when disabled. */
@@ -168,6 +174,21 @@ export function createEditorCam(
       // Applied inline so the very first frame after entering already shows the
       // new pose; `update` would only do it on the next rAF tick.
       if (enabled) apply();
+    },
+    pan: (dxPixels, dyPixels, distance) => {
+      if (!enabled || (dxPixels === 0 && dyPixels === 0)) return;
+      const h = Math.max(1, canvas.clientHeight || 720);
+      const fovRad = (camera.fov * Math.PI) / 180;
+      const worldPerPixel = (2 * Math.max(distance, 1) * Math.tan(fovRad / 2)) / h;
+      // Screen-right and screen-up, flattened onto the ground plane: panning is
+      // a translation, so the pitch of the camera must not tilt the travel.
+      const flatFwd = new Vector3(-Math.sin(yaw), 0, -Math.cos(yaw));
+      const flatRight = new Vector3(Math.cos(yaw), 0, -Math.sin(yaw));
+      // The world follows the cursor: drag right -> camera goes left, drag down
+      // -> camera goes forward (what was under the cursor stays under it).
+      pos.addScaledVector(flatRight, -dxPixels * worldPerPixel);
+      pos.addScaledVector(flatFwd, dyPixels * worldPerPixel);
+      apply();
     },
     onWheel,
     update,

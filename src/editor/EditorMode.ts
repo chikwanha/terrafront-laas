@@ -66,6 +66,8 @@ export interface EditorOptions {
 
 const STEP_YAW = Math.PI / 12; // 15° per PageUp/PageDown press
 const MAX_PICK = 800;
+/** Pixels of travel before a left press counts as a pan instead of a click. */
+const DRAG_SLOP = 5;
 /** Opening pose: this far above the ground under the camera, looking down. */
 const ENTER_HEIGHT = 50;
 /** −55° — steep enough to read the map, shallow enough to keep the horizon. */
@@ -134,12 +136,49 @@ export function installEditorMode(opts: EditorOptions): EditorMode {
     panel.setSpeed(cam.speed);
   }, { passive: false });
 
+  /**
+   * Left button is two gestures now: a click places/lifts, a drag pans. The
+   * click only fires when the pointer never left DRAG_SLOP, which is how map
+   * editors avoid placing a tree every time the hand shakes on a pan.
+   */
+  let leftDown = false;
+  let panning = false;
+  let pressX = 0;
+  let pressY = 0;
+  let lastX = 0;
+  let lastY = 0;
+
   canvas.addEventListener('mousedown', (e) => {
     if (!active || formFocused()) return;
-    if (e.button === 0) {
-      e.preventDefault();
-      onClick();
-    }
+    if (e.button !== 0) return;
+    e.preventDefault();
+    leftDown = true;
+    panning = false;
+    pressX = lastX = e.clientX;
+    pressY = lastY = e.clientY;
+  });
+
+  addEventListener('mousemove', (e) => {
+    if (!active || !leftDown) return;
+    const dx = e.clientX - lastX;
+    const dy = e.clientY - lastY;
+    lastX = e.clientX;
+    lastY = e.clientY;
+    if (!panning && Math.hypot(e.clientX - pressX, e.clientY - pressY) > DRAG_SLOP) panning = true;
+    if (!panning) return;
+    const [cx, cy, cz] = cam.getPosition();
+    const ground = groundInfo(cx, cz).y;
+    cam.pan(dx, dy, Math.max(5, cy - ground));
+    lastHit = null; // a stale hit would place the next prop behind the camera
+  });
+
+  addEventListener('mouseup', (e) => {
+    if (e.button !== 0 || !leftDown) return;
+    leftDown = false;
+    const wasPan = panning;
+    panning = false;
+    if (!active || wasPan) return;
+    onClick();
   });
 
   /**

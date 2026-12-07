@@ -129,6 +129,29 @@ try {
   console.log(`camera moved: ${camMoved.toFixed(2)} m`);
   if (camMoved < 0.5) fail('editor camera did not fly on W');
 
+  // ---- left-drag pans, and must NOT place anything -------------------------
+  const panBefore = await page.evaluate(() => ({
+    cam: window.__laasMapEditor.cam.getPosition(),
+    placed: window.__laasMapEditor.debugState().placed,
+  }));
+  await page.mouse.move(640, 400);
+  await page.mouse.down();
+  for (let i = 1; i <= 8; i += 1) {
+    await page.mouse.move(640 + i * 20, 400 + i * 6);
+    await page.waitForTimeout(16);
+  }
+  await page.mouse.up();
+  await page.waitForTimeout(250);
+  const panAfter = await page.evaluate(() => ({
+    cam: window.__laasMapEditor.cam.getPosition(),
+    placed: window.__laasMapEditor.debugState().placed,
+  }));
+  const panDist = Math.hypot(panAfter.cam[0] - panBefore.cam[0], panAfter.cam[2] - panBefore.cam[2]);
+  console.log(`left-drag pan: ${panDist.toFixed(2)} m, placed ${panBefore.placed} -> ${panAfter.placed}`);
+  if (panDist < 1) fail(`left-drag did not pan the camera (${panDist.toFixed(2)} m)`);
+  if (panAfter.placed !== panBefore.placed) fail('left-drag placed a prop (pan leaked into a click)');
+  if (Math.abs(panAfter.cam[1] - panBefore.cam[1]) > 0.001) fail('pan changed the camera height');
+
   // ---- place props in front of the camera ----------------------------------
   await page.waitForTimeout(400);
   await page.screenshot({ path: `${SHOTS}/editor-before.png` });
