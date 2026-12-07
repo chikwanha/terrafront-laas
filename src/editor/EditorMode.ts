@@ -126,8 +126,20 @@ export function installEditorMode(opts: EditorOptions): EditorMode {
     }
   });
 
+  /**
+   * `code` is the layout-stable identifier, but a real session can still lose
+   * it: IME composition reports `key: "Process"` with a stale/absent `code`,
+   * and a remapped keyboard sends a different `code` for the same physical G.
+   * So match either, and never let a bare G hide behind a modifier combo.
+   */
+  const isToggleKey = (e: KeyboardEvent): boolean => {
+    if (e.altKey || e.ctrlKey || e.metaKey) return false;
+    if (e.code === 'KeyG') return true;
+    return e.key?.toLowerCase() === 'g';
+  };
+
   const onKey = (e: KeyboardEvent): void => {
-    if (e.code === 'KeyG' && !e.repeat && !formFocused()) {
+    if (isToggleKey(e) && !e.repeat && !formFocused()) {
       e.preventDefault();
       toggle();
       return;
@@ -155,7 +167,7 @@ export function installEditorMode(opts: EditorOptions): EditorMode {
         break;
     }
   };
-  addEventListener('keydown', onKey);
+  addEventListener('keydown', onKey, true);
 
   // ---- screen → world ------------------------------------------------------
 
@@ -416,6 +428,10 @@ export function installEditorMode(opts: EditorOptions): EditorMode {
         panel.setStatus(`固化失败：${err instanceof Error ? err.message : String(err)}`);
       });
   });
+
+  // Boot-time breadcrumb. If this line is absent from the console, the tab is
+  // running a bundle from before the editor existed — reload, don't debug.
+  console.info(`[editor] map editor ready — press G (${catalog.length} kinds)`);
 
   return {
     get active() { return active; },
