@@ -42,6 +42,15 @@ try {
   await page.goto(`${BASE}/?preset=low&seed=1`, { waitUntil: 'domcontentloaded', timeout: 90000 });
   await page.waitForFunction(() => Boolean(window.__laas?.ready), null, { timeout: 300000 });
 
+  // Enter the room like a player would. Without this the socket only sees
+  // `hello`: the clock packets (and therefore any `timeSet` reply) never
+  // arrive, so a clock assertion would fail for the wrong reason.
+  await page.evaluate(() => {
+    const play = document.getElementById('play');
+    if (play && !play.disabled) play.click();
+  });
+  await page.waitForTimeout(1200);
+
   const boot = await page.evaluate(() => {
     const ed = window.__laasMapEditor;
     const counters = window.__laasDbg?.engine?.stats?.counters ?? {};
@@ -66,14 +75,34 @@ try {
   }
 
   // ---- enter god mode -------------------------------------------------------
+  const beforeClock = await page.evaluate(() => window.__laasMapEditor.debugState().clock);
   await page.keyboard.press('KeyG');
-  await page.waitForTimeout(300);
+  await page.waitForTimeout(900);
   const entered = await page.evaluate(() => {
     const ed = window.__laasMapEditor;
-    return { active: ed.active, cam: ed.cam.getPosition() };
+    const ground = window.__laasDbg ? window.__laasMapEditor.debugState() : null;
+    return { active: ed.active, cam: ed.cam.getPosition(), state: ed.debugState(), ground };
   });
-  console.log('enter:', JSON.stringify(entered));
+  console.log('enter:', JSON.stringify({ active: entered.active, cam: entered.cam.map((v) => +v.toFixed(1)), pitch: +entered.state.camPitchDeg.toFixed(1), clock: entered.state.clock }));
   if (!entered.active) fail('G did not enter god mode');
+
+  // Opening pose: 50 m over the ground, looking down at −55°, midday, frozen.
+  const camY = entered.cam[1];
+  if (entered.state.camPitchDeg > -30) fail(`camera is not looking down (pitch ${entered.state.camPitchDeg.toFixed(1)}°)`);
+  const above = await page.evaluate(() => {
+    const hf = window.__laasEditor?.hf;
+    const cam = window.__laasMapEditor.cam.getPosition();
+    if (!hf?.heightAtCpu) return null;
+    return cam[1] - hf.heightAtCpu(cam[0], cam[2]);
+  });
+  if (above === null) fail('heightfield not exposed — cannot verify the 50 m lift');
+  else {
+    console.log(`OK  opening pitch ${entered.state.camPitchDeg.toFixed(1)}°, ${above.toFixed(1)} m above ground`);
+    if (Math.abs(above - 50) > 3) fail(`camera is ${above.toFixed(1)} m above ground, expected 50`);
+  }
+  if (Math.abs(entered.state.clock.h - 12) > 0.25) fail(`clock did not move to 12:00 (${entered.state.clock.h.toFixed(2)})`);
+  if (entered.state.clock.s !== 0) fail(`clock still running (speed ${entered.state.clock.s})`);
+  console.log(`OK  clock borrowed: ${entered.state.clock.h.toFixed(2)} h, speed ${entered.state.clock.s}`);
 
   // Body frozen: the game's own body must not move while WASD is pressed.
   const before = await page.evaluate(() => {
@@ -139,10 +168,17 @@ try {
 
   // ---- exit -----------------------------------------------------------------
   await page.keyboard.press('KeyG');
-  await page.waitForTimeout(300);
-  const exited = await page.evaluate(() => window.__laasMapEditor.active);
-  console.log('exit active =', exited);
-  if (exited) fail('G did not leave god mode');
+  await page.waitForTimeout(900);
+  const exitState = await page.evaluate(() => ({
+    active: window.__laasMapEditor.active,
+    clock: window.__laasMapEditor.debugState().clock,
+  }));
+  console.log('exit: active =', exitState.active, 'clock =', JSON.stringify(exitState.clock));
+  if (exitState.active) fail('G did not leave god mode');
+  const dh = Math.abs(exitState.clock.h - beforeClock.h);
+  if (Math.min(dh, 24 - dh) > 0.3) fail(`clock not restored (${beforeClock.h.toFixed(2)} -> ${exitState.clock.h.toFixed(2)})`);
+  if (exitState.clock.s !== beforeClock.s) fail(`clock speed not restored (${beforeClock.s} -> ${exitState.clock.s})`);
+  console.log(`OK  clock restored to ${exitState.clock.h.toFixed(2)} h @ ${exitState.clock.s}`);
 
   console.log(process.exitCode ? 'PROBE FAILED' : 'PROBE OK');
 } finally {

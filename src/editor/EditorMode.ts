@@ -19,6 +19,7 @@ import type { Engine } from '../core/Engine';
 import type { FreeFlyControls } from '../client/freeFly';
 import type { TerrafrontGame } from '../game/TerrafrontGame';
 import { createEditorCam, type EditorCam } from './EditorCam';
+import { dayNight, manualSun } from '../sky/dayNight';
 import { groundInfo, pickGround, type GroundHit } from './GroundPick';
 import { buildCatalog, type PropKind } from './PropCatalog';
 import { PROP_CAP, PropWorld, type PlacedProp } from './PropWorld';
@@ -30,6 +31,7 @@ interface ControlsLike {
 
 interface NetLike {
   sendGm(on: boolean): void;
+  sendTime(patch: { h?: number; s?: number; a?: boolean; az?: number; el?: number }): void;
   onProps?: (msg: { props: PlacedProp[] }) => void;
 }
 
@@ -48,6 +50,8 @@ export interface EditorMode {
     kinds: { id: string; zh: string; parts: number; tris: number }[];
     placed: number;
     camPos: [number, number, number];
+    camPitchDeg: number;
+    clock: { h: number; s: number; a: boolean };
   };
 }
 
@@ -62,6 +66,12 @@ export interface EditorOptions {
 
 const STEP_YAW = Math.PI / 12; // 15° per PageUp/PageDown press
 const MAX_PICK = 800;
+/** Opening pose: this far above the ground under the camera, looking down. */
+const ENTER_HEIGHT = 50;
+/** −55° — steep enough to read the map, shallow enough to keep the horizon. */
+const ENTER_PITCH = -55 * (Math.PI / 180);
+/** Noon. "Daylight" has to mean high sun, not just a clock value. */
+const ENTER_HOUR = 12;
 
 export function installEditorMode(opts: EditorOptions): EditorMode {
   const { engine, game, canvas, freeFly, lib } = opts;
@@ -76,6 +86,12 @@ export function installEditorMode(opts: EditorOptions): EditorMode {
 
   let active = false;
   let freeFlyWas = false;
+  /**
+   * The clock the editor borrowed. Entering forces midday + a stopped clock so
+   * the ground is evenly lit and shadows do not crawl while you place things;
+   * leaving puts the room's own values back.
+   */
+  let clockWas: { h: number; s: number; a: boolean; az: number; el: number } | null = null;
 
   /** current palette selection (kind id) */
   let kindId: string | null = null;
@@ -336,6 +352,24 @@ export function installEditorMode(opts: EditorOptions): EditorMode {
     game.setEditFrozen(true);
     net?.sendGm(true);
     cam.enabled = true;
+    // Camera: rise to ENTER_HEIGHT over the ground beneath it and look down.
+    // Yaw is kept so opening the mode does not spin the map under the cursor.
+    const [cx, , cz] = cam.getPosition();
+    const pose = cam.getPose();
+    cam.setPose(cx, groundInfo(cx, cz).y + ENTER_HEIGHT, cz, pose.yaw, ENTER_PITCH);
+    // Clock: borrow it. Read the live values first (that is what exit restores)
+    // — `sendTime` is server-authoritative, so a local edit would be pulled back
+    // by the next `t:time` packet within half a second.
+    clockWas = {
+      h: dayNight.hours,
+      s: dayNight.speed,
+      a: dayNight.auto,
+      az: manualSun.azimuthDeg,
+      el: manualSun.elevationDeg,
+    };
+    // `a:true` matters: with auto off the sun follows the manual az/el sliders,
+    // where "12:00" changes nothing and could still be night.
+    net?.sendTime({ h: ENTER_HOUR, s: 0, a: true });
     canvas.style.cursor = 'crosshair';
     hud?.classList.add('hidden');
     panel.setVisible(true);
@@ -346,7 +380,7 @@ export function installEditorMode(opts: EditorOptions): EditorMode {
     const r = canvas.getBoundingClientRect();
     mouseX = r.left + r.width * 0.5;
     mouseY = r.top + r.height * 0.5;
-    panel.setStatus('上帝模式：右键拖着转视角');
+    panel.setStatus('上帝模式：12:00 · 时间已暂停（退出恢复）');
   }
 
   function exit(): void {
@@ -360,6 +394,12 @@ export function installEditorMode(opts: EditorOptions): EditorMode {
     panel.setVisible(false);
     game.setEditFrozen(false);
     net?.sendGm(false);
+    // Hand the clock back exactly as it was found (midday/frozen is only ours
+    // while the editor is open).
+    if (clockWas) {
+      net?.sendTime({ ...clockWas });
+      clockWas = null;
+    }
     game.setFreeCam(freeFlyWas);
     if (freeFly) freeFly.enabled = freeFlyWas;
     controls?.setPanelMode(false);
@@ -459,6 +499,8 @@ export function installEditorMode(opts: EditorOptions): EditorMode {
       })),
       placed: world.count(),
       camPos: cam.getPosition(),
+      camPitchDeg: cam.getPose().pitch * (180 / Math.PI),
+      clock: { h: dayNight.hours, s: dayNight.speed, a: dayNight.auto },
     }),
   };
 }

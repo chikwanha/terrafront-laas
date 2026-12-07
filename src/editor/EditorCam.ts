@@ -31,6 +31,10 @@ export interface EditorCam {
   enabled: boolean;
   speed: number;
   getPosition(): [number, number, number];
+  /** Current look angles, radians (yaw 0 = −z, pitch > 0 = up). */
+  getPose(): { yaw: number; pitch: number };
+  /** Snap to an absolute pose; applies on the spot if already enabled. */
+  setPose(x: number, y: number, z: number, yaw: number, pitch: number): void;
   /** Wheel handler exposed so the mode can route it (the canvas also scrolls). */
   onWheel(dy: number): void;
   /** Called every frame before render; harmless when disabled. */
@@ -93,10 +97,20 @@ export function createEditorCam(
     speed = Math.max(MIN_SPEED, Math.min(MAX_SPEED, speed * (dy < 0 ? WHEEL_STEP : 1 / WHEEL_STEP)));
   };
 
+  /** Write the pose into the live camera immediately (not next frame). */
+  const apply = (): void => {
+    const cp = Math.cos(pitch);
+    // yaw 0 looks −z; pitch > 0 looks up (same convention as freeFly/aimOf).
+    fwd.set(-Math.sin(yaw) * cp, Math.sin(pitch), -Math.cos(yaw) * cp);
+    camera.position.copy(pos);
+    tmp.copy(pos).add(fwd);
+    camera.lookAt(tmp);
+    camera.updateMatrixWorld();
+  };
+
   const update = (dt: number): void => {
     if (!enabled) return;
     const cp = Math.cos(pitch);
-    // yaw 0 looks −z; pitch > 0 looks up (same convention as freeFly/aimOf).
     fwd.set(-Math.sin(yaw) * cp, Math.sin(pitch), -Math.cos(yaw) * cp);
     right.crossVectors(fwd, up).normalize();
 
@@ -146,6 +160,15 @@ export function createEditorCam(
       speed = Math.max(MIN_SPEED, Math.min(MAX_SPEED, Number(v) || DEFAULT_SPEED));
     },
     getPosition: () => [pos.x, pos.y, pos.z],
+    getPose: () => ({ yaw, pitch }),
+    setPose: (x, y, z, nextYaw, nextPitch) => {
+      pos.set(x, y, z);
+      yaw = nextYaw;
+      pitch = Math.max(-PITCH_LIMIT, Math.min(PITCH_LIMIT, nextPitch));
+      // Applied inline so the very first frame after entering already shows the
+      // new pose; `update` would only do it on the next rAF tick.
+      if (enabled) apply();
+    },
     onWheel,
     update,
   };
