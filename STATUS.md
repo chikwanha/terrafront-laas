@@ -124,6 +124,17 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P363 — 实时地图编辑器（上帝模式 + 固化）** DONE v1（2026-12-07，owner: "为 terrafront-laas 加入一个实时地图编辑系统…放置好的资源成为固化，下次启动就算入默认加载，并且烘焙好碰撞"）
+- **入口 `G`**（KeyG 全仓库原本未占用）。进模式：角色冻结（不再调 `passInput`/`stepPlayer`，上行发零位移）、服务器 `gm` 无敌、退出指针锁露出光标、HUD 隐藏、左下角资源面板出现。
+- **相机** `src/editor/EditorCam.ts`，**与 `client/freeFly.ts` 刻意分开**：freeFly 靠指针锁转视角（F1 复选框 + 所有 probe 在用），编辑器要可见光标，两者互斥；进编辑器时 `freeFly.enabled=false`，退出还原。右键拖拽转、WASD 水平平移（不吃俯仰）、Shift 升 / Ctrl 降、滚轮 ×1.15 调速（1–200 m/s）。
+- **落地** `src/editor/GroundPick.ts`：**不打 CDLOD 网格**（LOD 顶点每帧变，同一次点击会漂几厘米），改为对烘焙高度场 `heightAt(x,z)` 做射线步进 + 8 次二分，误差 ~2 cm，与权威行走用同一个函数。
+- **资源** `src/editor/PropCatalog.ts`：**真树，不是代模**。`VegLibrary` 的 `PoolPart` 几何 + `make()` 材质**不经 `instanceVeg`** 直接挂 `InstancedMesh`——这就是 P363 的 E0 验证：`gbase`/`compact` 只在 `instanceVeg` 里被引用，材质工厂本身不读它。取 **R2（远级）几何**（云杉 3628 tris，R0 是 10 万三角英雄树）。带 `consts` 的池（花 `petc`、枯木 `wdim`）由本模块补顶点属性，因为 `Forests.geoWithBase` 那条路被绕开了。房子/栅栏是代码生成的 blockout（项目零资产，仓库里原本没有建筑）。
+- **固化链路（用户的核心要求）**：编辑器「固化」→ `POST /api/props` → 写 `public/terrain/fixed-props.json`（**同时镜像到 `dist/`**，静态 handler 只服务 dist，否则必须 rebuild 才生效）→ 服务器**内联跑** `tools/bake-props-obstacles.mjs` → 广播 `{t:'props'}` 给房间内其他客户端。下次启动：`src/shared/fixedProps.js` 读 JSON，`Scatter.runScatter(…, fixed)` 在四个 `append()` kernel 之后跑一条 `injectFixed` 计算 kernel，把记录写进**同一批** `bufA/bufB` 并把 atomic 计数接着加——**放置的树真的成了 9 万棵里的第 9 万零一棵**（实测 trees 90894 → 90895），同一套剔除/LOD/风动。石头进 extras 层。
+- **碰撞**：单独的表 `public/terrain/fixed-props-obstacles.bin`（9×f32 记录，v2 格式），`obstacles.js` 新增 `appendObstacles()` 在 install 之后合并并**重建 broadphase**，两边（客户端推挤 / 服务器命中）读同一张。树 = 锥形胶囊，石头 = 椭球，房子 = 拟合椭球（盒体压成球，角落丢失，blockout 可接受），栅栏 = 每 0.9 m 一根短柱。
+- **服务端**：`{t:'gm'}` 设 `player.gm`，`damagePlayer()` 直接 return —— 客户端自称无敌是假的，别人照样能打死你，还会触发重生把编辑相机连人一起传走。
+- **验收** `tools/probe-editor.mjs`（`npm run probe -- 300 node tools/probe-editor.mjs`）：判据 = 目录里 spruce 三角数 ≥500（真几何）、`G` 后角色位移 0.000 m 而相机飞 9.6 m、放 3 个后像素差 4.48–5.95 %（渲染确实出图）、按 G 退出。实测全绿。
+- **已知边界**：编辑层上限 2000 个（`PROP_CAP`）；放置物**不参与**玩家碰撞推挤以外的物理（无动态刚体）；房子碰撞是椭球近似；`?ablate=veg` 时目录退化成灰盒（交互仍可跑）。
+
 **P359 — 云影从头到尾没生效（owner: "terrafront-laas 目前好像没有云影效果？"）** PARTIAL / opt-in.
 - **结论：代码有，但从没进过任何材质。** `Clouds.shadowAt()` + `setupSunShadows(cloudShadow)` 都在，实测 4 个级联的 `shadow.filterNode` 全是 `undefined`（`tools/probe-cloudshadow-wiring.mjs`）。
 - **根因 1（接线）：** 过滤器只挂在 `sun.shadow.filterNode`，而 `CSMShadowNode._init()` 对每个级联做 `light.shadow.clone()`，three 0.184 的 `LightShadow.copy()` 只复制 bias/biasNode/radius/mapSize，**不复制 filterNode** → 4 个级联全部回落到默认 PCF。**同一 bug 也意味着 PCSS 从来没跑过**（文件头注释一直写着 "CSM + PCSS"）。修法：覆盖实例的 `_init`，克隆完成后把 filter 盖章到每个 `lights[i].shadow`（默认参数，`?ablate=cloudshadow` 仍可关）。
@@ -3297,3 +3308,10 @@ owner 提供 `E:\Downloads\export` 里两个 ActionForge/Quaternius GLB：带模
 - `node --check` 两文件通过、`build` 通过（bundle hash 不变 jiCFWHqS——新常量
   客户端未引用被 tree-shake）、8240 重启（PID 25900 晚于 mtime）。
 - owner 自测体感：出拳→受击应有 ~0.8s 延迟；跑动可躲贴脸挥拳。
+
+### 提交
+- 2026-12-07 03:15 全量提交并推送 GitHub（chikwanha/main）`515780b`：
+  83 文件 +8284/-3620，覆盖 P360-P362d 全部工作（1024 只分层尸潮、GLB 丧尸
+  管线、分部位伤害、命中帧结算、河流地形、小地图、探针全套）。
+  `.tmp_bake/`、`*.bak.*` 已进 .gitignore。注意 island-heightmap.bin 68MB
+  超 GitHub 50MB 建议值（未超 100MB 硬限，照常推上去了）。

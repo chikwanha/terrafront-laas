@@ -94,6 +94,8 @@ export class Net {
   onWeapon?: (msg: { id: number; w: string }) => void;
   /** Authoritative day/night clock. The client predicts between these packets. */
   onTime?: (msg: { h: number; s: number; lat: number; d: number; a: number; az: number; el: number }) => void;
+  /** Map-editor layout pushed by the authority after someone bakes one. */
+  onProps?: (msg: { props: { id: number; kind: string; x: number; y: number; z: number; yaw: number; scale: number }[] }) => void;
   /** A mob took a hit / died. Death is where a ragdoll will attach later. */
   onMobHit?: (msg: { id: number; by: number; hp: number; k?: number; z?: number }) => void;
   onMobDown?: (msg: { id: number; by: number }) => void;
@@ -269,6 +271,9 @@ export class Net {
         case 'time':
           this.onTime?.(msg);
           break;
+        case 'props':
+          this.onProps?.(msg);
+          break;
         default:
           break;
       }
@@ -296,8 +301,18 @@ export class Net {
     else if (this.queue.length < 4) this.queue.push(payload);
   }
 
-  sendSwitch(weapon: string) {
-    const payload = JSON.stringify({ t: 'switch', w: weapon });
+  /**
+   * Map editor: ask the authority for damage immunity. Sent on editor enter and
+   * again on exit — a client that closes the tab while editing must not leave a
+   * permanently immune body behind, so the flag is re-asserted every entry.
+   */
+  sendGm(on: boolean) {
+    const payload = JSON.stringify({ t: 'gm', on: !!on });
+    if (this.ws?.readyState === 1) this.ws.send(payload);
+    else this.queue.push(payload);
+  }
+
+  sendSwitch(weapon: string) {    const payload = JSON.stringify({ t: 'switch', w: weapon });
     if (this.ws?.readyState === 1) this.ws.send(payload);
   }
 

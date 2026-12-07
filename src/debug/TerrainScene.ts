@@ -34,6 +34,7 @@ import { applyServerTime, dayNight } from '../sky/dayNight';
 import { SunSky } from '../sky/SunSky';
 import { frameBox } from '../core/frame';
 import { heightmapData } from '../shared/heightmap.js';
+import { loadFixedProps } from '../shared/fixedProps.js';
 import type { WorldContext } from './Scenes';
 
 /**
@@ -148,7 +149,10 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
   // heightfield; the canopy map is their only knowledge of the forest) and
   // before tiles (under-crown ambient)
   ctx.progress(0.94, '植被：散布实例');
-  const scatter = await runScatter(engine.renderer, hf, seed);
+  // Baked map-editor props join the same instance buffers (docs/PLAN-editor-godmode.md).
+  const fixedProps = await loadFixedProps();
+  const scatter = await runScatter(engine.renderer, hf, seed, fixedProps);
+  engine.stats.counters['veg.fixed'] = fixedProps.length;
   const canopyTex = await buildCanopyMap(engine.renderer, scatter.trees);
   engine.stats.counters['veg.trees'] = scatter.trees.count;
   engine.stats.counters['veg.under'] = scatter.understory.count;
@@ -270,6 +274,14 @@ export async function buildTerrainScene(ctx: WorldContext): Promise<void> {
     forests.init(engine.renderer);
     forestsRef = forests;
     engine.scene.add(forests.group);
+    /**
+     * The map editor paints with the SAME pool geometry and material recipes
+     * the scatter draws (docs/PLAN-editor-godmode.md §6.4). Handing it the live
+     * library is what keeps a placed tree identical to a scattered one — and it
+     * must be this instance: `buildVegLibrary` costs 13 s and bakes its own
+     * textures, so a second call is both slow and visually different.
+     */
+    (window as unknown as { __laasEditor?: unknown }).__laasEditor = { lib, scatter, hf };
     updateSunUniforms(sunSky.sun);
     engine.onUpdate(() => {
       forests.update(engine.renderer, engine.camera);

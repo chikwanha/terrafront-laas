@@ -114,6 +114,9 @@ export interface TerrafrontGame {
   /** God-mode camera owns the pose: skip the third-person boom so the LOD /
    *  streaming systems that run after game.update() read the flying camera. */
   setFreeCam(on: boolean): void;
+  /** Map editor: freeze the body (no input pass, no integration, zeroed
+   *  uplink, no fire/reload) without touching the authority's state. */
+  setEditFrozen(on: boolean): void;
   setPose(p: [number, number, number], yaw?: number, pitch?: number): void;
   getPose(): { p: [number, number, number]; yaw: number; pitch: number; fov: number };
   /** P298: every OTHER body the authority broadcasts, in world xz, plus whether
@@ -399,6 +402,13 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
    *  camera.position, otherwise every LOD/streaming pass later in the frame
    *  solves against the BODY and the free camera sees the wrong tile ring. */
   let freeCam = false;
+
+  /**
+   * True while the map editor owns the client: the body is neither simulated
+   * locally nor driven by the authority (zeroed uplink), and every local
+   * combat edge is suppressed. The camera is separately parked by `freeCam`.
+   */
+  let editFrozen = false;
 
   // Wading interaction field. A local 32 m height+foam patch follows the body:
   // the legs stamp a capsule along the path travelled each frame (wake), and
@@ -1111,13 +1121,19 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       raiseT + (wantStance ? dt / raiseReady : -dt / RAISE_DROP)));
     const fireRaiseReady = raiseT >= 1;
 
-    const moveInput = passInput(me, {
-      mx, mz, yaw, pitch: controls.pitch,
-      sprint: controls.sprint,
-      fire: controls.fire && meAlive && !switching && !wallHolstered,
-      aiming: aimHeld && meAlive && !switching,
-    });
-    if (meAlive) stepPlayer(me, moveInput, dt);
+    // Editor god-mode: the body is frozen — no input pass, no integration, no
+    // prediction. Sending a zeroed uplink instead would still let the
+    // authority's own gravity/slide move the body a few centimetres and drag
+    // the flying camera's reference with it.
+    const moveInput = editFrozen
+      ? null
+      : passInput(me, {
+        mx, mz, yaw, pitch: controls.pitch,
+        sprint: controls.sprint,
+        fire: controls.fire && meAlive && !switching && !wallHolstered,
+        aiming: aimHeld && meAlive && !switching,
+      });
+    if (meAlive && moveInput) stepPlayer(me, moveInput, dt);
 
     if (controls.torchToggle) {
       controls.torchToggle = false;
@@ -1152,7 +1168,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     // cannot disagree about the shot.
     const elevationOk = controls.pitch >= -elevationLimitRad() - 1e-4
       && controls.pitch <= depressionLimitRad() + 1e-4;
-    const firing = triggerHeld && !reloading && !wallHolstered && mag > 0
+    const firing = !editFrozen && triggerHeld && !reloading && !wallHolstered && mag > 0
       && fireFaceReady && fireRaiseReady && firePitchReady && shotDue && elevationOk;
     if (reloading && reloadLeft > 0) reloadLeft = Math.max(0, reloadLeft - dt);
     if (firing) {
@@ -1190,20 +1206,24 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     if (netAccum >= 1 / TICK_RATE) {
       netAccum = 0;
       meAvatar.getMuzzleWorld(muzzleUplink);
+      // While the editor owns the client the body is parked: send a zeroed
+      // intent so the authority holds it still, and keep yaw/pitch (the remote
+      // avatar should not spin when the camera flies).
+      const frozen = editFrozen;
       net.sendInput({
-        mx, mz, yaw, pitch: controls.pitch,
+        mx: frozen ? 0 : mx, mz: frozen ? 0 : mz, yaw, pitch: controls.pitch,
         muzzle: [+muzzleUplink.x.toFixed(3), +muzzleUplink.y.toFixed(3), +muzzleUplink.z.toFixed(3)],
-        sprint: controls.sprint,
+        sprint: frozen ? false : controls.sprint,
         // P256: `fire` stays a LEVEL (server stance/snapshot use it), but the
         // rounds themselves ride `shot` as an event count — one per predicted
         // shot since the last uplink. That is what keeps the authority's
         // accepted-round count equal to the shots the player actually heard.
         // P326: an over-elevated trigger is not a firing pose either — the
         // remote body would otherwise lock its facing to a shot nobody fired.
-        fire: triggerHeld && fireFaceReady && fireRaiseReady && !wallHolstered && elevationOk,
-        shot: pendingShots,
-        reload: (controls.reload || (controls.fire && magServer <= 0)) && meAlive && !switching,
-        aiming: aimHeld && meAlive && !switching,
+        fire: !frozen && triggerHeld && fireFaceReady && fireRaiseReady && !wallHolstered && elevationOk,
+        shot: frozen ? 0 : pendingShots,
+        reload: !frozen && (controls.reload || (controls.fire && magServer <= 0)) && meAlive && !switching,
+        aiming: !frozen && aimHeld && meAlive && !switching,
         torch: torchOn,
       });
       pendingShots = 0;
@@ -1718,6 +1738,14 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     update,
     setFreeCam: (on) => {
       freeCam = on;
+    },
+    setEditFrozen: (on) => {
+      editFrozen = on;
+      if (on) {
+        // Drop anything the trigger was holding so a frozen client cannot
+        // resume a burst when the editor closes.
+        pendingShots = 0;
+      }
     },
     setPose: (p, y, pitch) => {
       me.x = p[0];

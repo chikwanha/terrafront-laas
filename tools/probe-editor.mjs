@@ -1,0 +1,150 @@
+/**
+ * Editor probe (docs/PLAN-editor-godmode.md, stage E0–E3).
+ *
+ * What it proves, in order:
+ *   1. the palette got REAL pool geometry (per-kind triangle counts are in the
+ *      thousands, not a 2 m placeholder box) — the §6.4 assumption that a
+ *      `PoolPart.make()` material survives outside `instanceVeg`
+ *   2. G enters god mode, the body freezes, the camera flies
+ *   3. a placed prop lands on the terrain at the requested xz
+ *   4. the live layer renders (screenshot, non-empty)
+ *
+ * Usage: node tools/run-probe.mjs 240 node tools/probe-editor.mjs
+ */
+import { chromium } from 'playwright';
+import { mkdirSync } from 'node:fs';
+
+const BASE = process.env.BASE_URL ?? 'http://127.0.0.1:8791';
+const CHROME = process.env.CHROME_PATH ?? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+const SHOTS = 'shots';
+
+const browser = await chromium.launch({
+  executablePath: CHROME,
+  headless: false,
+  args: [
+    '--no-sandbox',
+    '--disable-background-timer-throttling',
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
+    '--ignore-gpu-blocklist',
+    '--enable-unsafe-webgpu',
+  ],
+});
+
+const fail = (m) => { console.error(`FAIL ${m}`); process.exitCode = 1; };
+
+try {
+  mkdirSync(SHOTS, { recursive: true });
+  const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+  page.on('console', (m) => {
+    if (m.type() === 'error') console.log('[page error]', m.text());
+  });
+  await page.goto(`${BASE}/?preset=low&seed=1`, { waitUntil: 'domcontentloaded', timeout: 90000 });
+  await page.waitForFunction(() => Boolean(window.__laas?.ready), null, { timeout: 300000 });
+
+  const boot = await page.evaluate(() => {
+    const ed = window.__laasMapEditor;
+    const counters = window.__laasDbg?.engine?.stats?.counters ?? {};
+    return {
+      hasEditor: Boolean(ed),
+      fixed: counters['veg.fixed'] ?? 0,
+      trees: counters['veg.trees'] ?? 0,
+      state: ed ? ed.debugState() : null,
+    };
+  });
+  console.log('boot:', JSON.stringify({ hasEditor: boot.hasEditor, fixed: boot.fixed, trees: boot.trees }));
+  if (!boot.hasEditor) fail('editor not installed (__laasMapEditor missing)');
+
+  const kinds = boot.state?.kinds ?? [];
+  console.log(`catalog: ${kinds.length} kinds`);
+  for (const k of kinds) console.log(`  ${k.id.padEnd(10)} ${k.zh.padEnd(6)} parts=${k.parts} tris=${Math.round(k.tris)}`);
+  const tree = kinds.find((k) => k.id === 'spruce');
+  if (!tree || tree.tris < 500) {
+    fail(`spruce geometry looks like a placeholder (tris=${tree?.tris ?? 0})`);
+  } else {
+    console.log(`OK  spruce uses real R2 geometry (${Math.round(tree.tris)} tris)`);
+  }
+
+  // ---- enter god mode -------------------------------------------------------
+  await page.keyboard.press('KeyG');
+  await page.waitForTimeout(300);
+  const entered = await page.evaluate(() => {
+    const ed = window.__laasMapEditor;
+    return { active: ed.active, cam: ed.cam.getPosition() };
+  });
+  console.log('enter:', JSON.stringify(entered));
+  if (!entered.active) fail('G did not enter god mode');
+
+  // Body frozen: the game's own body must not move while WASD is pressed.
+  const before = await page.evaluate(() => {
+    const me = window.terrafront?.me;
+    return me ? [me.x, me.y, me.z] : null;
+  });
+  await page.keyboard.down('KeyW');
+  await page.waitForTimeout(400);
+  await page.keyboard.up('KeyW');
+  const after = await page.evaluate(() => {
+    const me = window.terrafront?.me;
+    const ed = window.__laasMapEditor;
+    return { me: me ? [me.x, me.y, me.z] : null, cam: ed.cam.getPosition() };
+  });
+  if (before && after.me) {
+    const moved = Math.hypot(after.me[0] - before[0], after.me[2] - before[2]);
+    console.log(`body moved while editing: ${moved.toFixed(3)} m`);
+    if (moved > 0.05) fail(`body was not frozen (moved ${moved.toFixed(2)} m)`);
+  }
+  const camMoved = Math.hypot(
+    after.cam[0] - entered.cam[0],
+    after.cam[2] - entered.cam[2],
+  );
+  console.log(`camera moved: ${camMoved.toFixed(2)} m`);
+  if (camMoved < 0.5) fail('editor camera did not fly on W');
+
+  // ---- place props in front of the camera ----------------------------------
+  await page.waitForTimeout(400);
+  await page.screenshot({ path: `${SHOTS}/editor-before.png` });
+  const placed = await page.evaluate(() => {
+    const ed = window.__laasMapEditor;
+    const camera = window.__laasDbg.engine.camera;
+    const m = camera.matrixWorld.elements;
+    // camera looks down −Z of its own frame
+    const fx = -m[8], fy = -m[9], fz = -m[10];
+    const len = Math.hypot(fx, fy, fz) || 1;
+    const px = camera.position.x + (fx / len) * 12;
+    const pz = camera.position.z + (fz / len) * 12;
+    const out = [];
+    for (const kind of ['spruce', 'boulder', 'cabin']) {
+      out.push(ed.debugPlace(kind, px + out.length * 3, pz));
+    }
+    return { out, state: ed.debugState() };
+  });
+  console.log('placed:', JSON.stringify(placed.out));
+  if (placed.state.placed !== 3) fail(`expected 3 props, got ${placed.state.placed}`);
+
+  await page.waitForTimeout(600);
+  await page.screenshot({ path: `${SHOTS}/editor-place.png` });
+  console.log(`shot: ${SHOTS}/editor-place.png`);
+
+  // Numeric check (no visual judgement): the placed props must change pixels.
+  // A blank/failed render would leave the two frames identical.
+  const { default: sharp } = await import('sharp');
+  const a = await sharp(`${SHOTS}/editor-before.png`).greyscale().raw().toBuffer({ resolveWithObject: true });
+  const b = await sharp(`${SHOTS}/editor-place.png`).greyscale().raw().toBuffer({ resolveWithObject: true });
+  let diff = 0;
+  const n = Math.min(a.data.length, b.data.length);
+  for (let i = 0; i < n; i++) if (Math.abs(a.data[i] - b.data[i]) > 12) diff++;
+  const pct = (diff / n) * 100;
+  console.log(`pixels changed by placement: ${pct.toFixed(2)} %`);
+  if (pct < 0.3) fail(`placement changed almost no pixels (${pct.toFixed(2)} %) — props may not be rendering`);
+
+  // ---- exit -----------------------------------------------------------------
+  await page.keyboard.press('KeyG');
+  await page.waitForTimeout(300);
+  const exited = await page.evaluate(() => window.__laasMapEditor.active);
+  console.log('exit active =', exited);
+  if (exited) fail('G did not leave god mode');
+
+  console.log(process.exitCode ? 'PROBE FAILED' : 'PROBE OK');
+} finally {
+  await browser.close();
+}

@@ -136,7 +136,11 @@ function buildGrid(trunks, rocks) {
  * Node: `installObstacles(fs.readFileSync(path))`
  * Browser: `installObstacles(await fetch(url).then((r) => r.arrayBuffer()))`
  */
-export function installObstacles(buffer) {
+/**
+ * Parse one obstacle binary into record lists. No grid side effects, so the
+ * same parser serves the initial install and the editor's append.
+ */
+function parseObstacles(buffer) {
   const ab = buffer instanceof ArrayBuffer
     ? buffer
     : buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
@@ -200,10 +204,33 @@ export function installObstacles(buffer) {
     }
   }
 
-  data = { count, trunks, rocks };
-  cached = { trunks, rocks };
-  buildGrid(trunks, rocks);
-  return { count, trunks: trunks.length, rocks: rocks.length };
+  return { count, trunks, rocks };
+}
+
+/** Install the world's baked table (`tools/bake-obstacles.mjs` output). */
+export function installObstacles(buffer) {
+  const parsed = parseObstacles(buffer);
+  data = parsed;
+  cached = { trunks: parsed.trunks, rocks: parsed.rocks };
+  buildGrid(parsed.trunks, parsed.rocks);
+  return { count: parsed.count, trunks: parsed.trunks.length, rocks: parsed.rocks.length };
+}
+
+/**
+ * Merge a SECOND table into the installed one — the map editor's baked props
+ * (`public/terrain/fixed-props-obstacles.bin`). Call after `installObstacles`:
+ * the broadphase grid is rebuilt from the union, so the walker, the round
+ * resolver and the picker all read one table instead of two that disagree.
+ */
+export function appendObstacles(buffer) {
+  if (!data) return installObstacles(buffer);
+  const parsed = parseObstacles(buffer);
+  for (const t of parsed.trunks) data.trunks.push(t);
+  for (const r of parsed.rocks) data.rocks.push(r);
+  data.count += parsed.count;
+  cached = { trunks: data.trunks, rocks: data.rocks };
+  buildGrid(data.trunks, data.rocks);
+  return { count: parsed.count, trunks: data.trunks.length, rocks: data.rocks.length };
 }
 
 const EMPTY_PLANES = new Float64Array(0);

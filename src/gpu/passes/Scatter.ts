@@ -400,10 +400,81 @@ export function canopyAt(tex: StorageTexture, wxz: NV2): NF {
   return (texture(tex, uv) as unknown as NV4).x;
 }
 
+/**
+ * A prop the map editor baked into the world. It enters through the SAME
+ * append path the scattered instances use, so it lands in the same buffers,
+ * gets classified by the same cull kernel and draws with the same materials —
+ * a placed tree becomes one of the 190k, not a parallel system.
+ */
+export interface FixedInstance {
+  cls: number;
+  variant: number;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  scale: number;
+}
+
+/**
+ * CPU → GPU append of baked props into one layer.
+ *
+ * The records are small (≤2000), so they are written into a staging storage
+ * buffer from the CPU and copied on the GPU by a one-shot kernel that calls the
+ * same `append()` helper the scatter kernels use (atomic counter, capacity
+ * check). Doing it on the CPU instead would mean reading the whole instance
+ * buffer back — 19 MB × 2 — just to append a few hundred records.
+ */
+async function injectFixed(
+  renderer: Renderer,
+  list: FixedInstance[],
+  counter: AtomicCounter,
+  cap: number,
+  bufA: StorageBufferNode<'vec4'>,
+  bufB: StorageBufferNode<'vec4'>,
+): Promise<void> {
+  const n = list.length;
+  if (n === 0) return;
+  const fA = instancedArray(n, 'vec4');
+  const fB = instancedArray(n, 'vec4');
+  type Attr = { array: Float32Array; needsUpdate: boolean };
+  const attrA = (fA as unknown as { value: Attr }).value;
+  const attrB = (fB as unknown as { value: Attr }).value;
+  for (let i = 0; i < n; i++) {
+    const f = list[i];
+    const o = i * 4;
+    attrA.array[o] = f.x;
+    attrA.array[o + 1] = f.y;
+    attrA.array[o + 2] = f.z;
+    attrA.array[o + 3] = f.scale;
+    attrB.array[o] = f.yaw;
+    attrB.array[o + 1] = 0;
+    attrB.array[o + 2] = 0;
+    attrB.array[o + 3] = f.cls * 8 + f.variant;
+  }
+  attrA.needsUpdate = true;
+  attrB.needsUpdate = true;
+
+  const kernel = Fn(() => {
+    append(
+      counter,
+      cap,
+      bufA,
+      bufB,
+      fA.element(instanceIndex) as unknown as NV4,
+      fB.element(instanceIndex) as unknown as NV4,
+    );
+  })().compute(n);
+  kernel.setName('scatterFixed');
+  await renderer.computeAsync(kernel);
+}
+
 export async function runScatter(
   renderer: Renderer,
   hf: Heightfield,
   seed: WorldSeed,
+  /** baked map-editor props, appended after the procedural pass */
+  fixed: FixedInstance[] = [],
 ): Promise<ScatterResult> {
   const sT = seed.sub('scatter/trees') & 0x7fffffff;
   const sU = seed.sub('scatter/understory') & 0x7fffffff;
@@ -904,6 +975,21 @@ export async function runScatter(
   })().compute(stoneG * stoneG);
   stoneK.setName('scatterStones');
   await renderer.computeAsync(stoneK);
+
+  // ---- baked map-editor props (before the counts are read back, so the HUD
+  // and the draw bookkeeping see one population) ---------------------------
+  if (fixed.length > 0) {
+    await injectFixed(renderer, fixed.filter((f) => f.cls < 6), treeCount, TREE_CAP, treeA, treeB);
+    await injectFixed(
+      renderer, fixed.filter((f) => f.cls >= 8 && f.cls < 15), underCount, UNDER_CAP, underA, underB,
+    );
+    await injectFixed(
+      renderer, fixed.filter((f) => f.cls >= 16 && f.cls < 20), extraCount, EXTRA_CAP, extraA, extraB,
+    );
+    await injectFixed(
+      renderer, fixed.filter((f) => f.cls >= 20), stoneCount, STONE_CAP, stoneA, stoneB,
+    );
+  }
 
   // ---- counts (single boot-time readback; instance data stays on GPU) ----
   const [tc, uc, ec, sc] = await Promise.all([

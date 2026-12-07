@@ -1,0 +1,448 @@
+/**
+ * EditorMode — the god-mode state machine that ties the editor together.
+ *
+ * Enter (G):
+ *   - gameplay body frozen (no movement input, no prediction, no fire) and the
+ *     editor asks the authority for invulnerability
+ *   - QA free-fly rig released, editor camera takes the pose
+ *   - pointer lock dropped, cursor visible (the palette is a DOM panel and the
+ *     canvas is a placement surface)
+ *   - HUD hidden, palette shown
+ *
+ * Why `controls.setPanelMode(true)` and not just `exitPointerLock()`: the
+ * canvas click handler re-locks the pointer on the next click, which would
+ * swallow exactly the click that places a prop. Panel mode is the existing
+ * switch that means "the mouse belongs to the UI".
+ */
+import { Vector3 } from 'three';
+import type { Engine } from '../core/Engine';
+import type { FreeFlyControls } from '../client/freeFly';
+import type { TerrafrontGame } from '../game/TerrafrontGame';
+import { createEditorCam, type EditorCam } from './EditorCam';
+import { groundInfo, pickGround, type GroundHit } from './GroundPick';
+import { buildCatalog, type PropKind } from './PropCatalog';
+import { PROP_CAP, PropWorld, type PlacedProp } from './PropWorld';
+import { createPropPanel, type PropPanel } from './PropPanel';
+
+interface ControlsLike {
+  setPanelMode(on: boolean): void;
+}
+
+interface NetLike {
+  sendGm(on: boolean): void;
+  onProps?: (msg: { props: PlacedProp[] }) => void;
+}
+
+export interface EditorMode {
+  readonly active: boolean;
+  enter(): void;
+  exit(): void;
+  toggle(): void;
+  /** Live layer, for probes and the bake path. */
+  readonly world: PropWorld;
+  readonly cam: EditorCam;
+  /** Headless-test surface: place a prop at a world xz on the ground. */
+  debugPlace(kindId: string, x: number, z: number): { id: number; y: number } | null;
+  debugState(): {
+    active: boolean;
+    kinds: { id: string; zh: string; parts: number; tris: number }[];
+    placed: number;
+    camPos: [number, number, number];
+  };
+}
+
+export interface EditorOptions {
+  engine: Engine;
+  game: TerrafrontGame;
+  canvas: HTMLCanvasElement;
+  freeFly: FreeFlyControls | null;
+  /** The SAME VegLib the scatter pipeline built (null when ?ablate=veg). */
+  lib: Parameters<typeof buildCatalog>[0];
+}
+
+const STEP_YAW = Math.PI / 12; // 15° per PageUp/PageDown press
+const MAX_PICK = 800;
+
+export function installEditorMode(opts: EditorOptions): EditorMode {
+  const { engine, game, canvas, freeFly, lib } = opts;
+  const catalog: PropKind[] = buildCatalog(lib);
+  const world = new PropWorld(engine.scene, catalog);
+  const cam = createEditorCam(engine, engine.camera, canvas);
+  const panel: PropPanel = createPropPanel(catalog);
+
+  const controls = (game.refs.controls ?? null) as ControlsLike | null;
+  const net = (game.refs.net ?? null) as NetLike | null;
+  const hud = document.getElementById('hud');
+
+  let active = false;
+  let freeFlyWas = false;
+
+  /** current palette selection (kind id) */
+  let kindId: string | null = null;
+  /** prop currently lifted off the ground, following the cursor */
+  let lifting: PlacedProp | null = null;
+  /** where a lifted prop came from, so Esc can put it back */
+  let liftHome: { x: number; y: number; z: number } | null = null;
+  /** placement yaw, radians — PageUp/PageDown */
+  let placeYaw = 0;
+  let placeScale = 1;
+
+  let mouseX = 0;
+  let mouseY = 0;
+  let lastHit: GroundHit | null = null;
+
+  const tmpOrigin = new Vector3();
+  const tmpDir = new Vector3();
+  const ndc = { x: 0, y: 0 };
+
+  const formFocused = (): boolean => {
+    const el = document.activeElement;
+    return !!el && /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName);
+  };
+
+  // ---- input ---------------------------------------------------------------
+
+  addEventListener('mousemove', (e) => {
+    mouseX = e.clientX;
+    mouseY = e.clientY;
+  });
+
+  canvas.addEventListener('contextmenu', (e) => {
+    if (active) e.preventDefault();
+  });
+
+  canvas.addEventListener('wheel', (e) => {
+    if (!active) return;
+    e.preventDefault();
+    cam.onWheel(e.deltaY);
+    panel.setSpeed(cam.speed);
+  }, { passive: false });
+
+  canvas.addEventListener('mousedown', (e) => {
+    if (!active || formFocused()) return;
+    if (e.button === 0) {
+      e.preventDefault();
+      onClick();
+    }
+  });
+
+  const onKey = (e: KeyboardEvent): void => {
+    if (e.code === 'KeyG' && !e.repeat && !formFocused()) {
+      e.preventDefault();
+      toggle();
+      return;
+    }
+    if (!active) return;
+    switch (e.code) {
+      case 'PageUp':
+        e.preventDefault();
+        turnProp(+STEP_YAW);
+        break;
+      case 'PageDown':
+        e.preventDefault();
+        turnProp(-STEP_YAW);
+        break;
+      case 'Delete':
+      case 'Backspace':
+        e.preventDefault();
+        deleteSelection();
+        break;
+      case 'Escape':
+        e.preventDefault();
+        cancelLift();
+        break;
+      default:
+        break;
+    }
+  };
+  addEventListener('keydown', onKey);
+
+  // ---- screen → world ------------------------------------------------------
+
+  function updateNdc(): void {
+    const r = canvas.getBoundingClientRect();
+    // The canvas may be letterboxed inside the window, so the rect (not
+    // innerWidth/innerHeight) is what maps to the drawing buffer.
+    ndc.x = ((mouseX - r.left) / Math.max(1, r.width)) * 2 - 1;
+    ndc.y = -((mouseY - r.top) / Math.max(1, r.height)) * 2 + 1;
+  }
+
+  function currentHit(): GroundHit | null {
+    updateNdc();
+    return pickGround(engine.camera, ndc.x, ndc.y);
+  }
+
+  function ray(): { origin: Vector3; dir: Vector3 } {
+    updateNdc();
+    tmpOrigin.setFromMatrixPosition(engine.camera.matrixWorld);
+    tmpDir.set(ndc.x, ndc.y, 0.5).unproject(engine.camera).sub(tmpOrigin).normalize();
+    return { origin: tmpOrigin, dir: tmpDir };
+  }
+
+  // ---- actions -------------------------------------------------------------
+
+  function selectKind(id: string | null): void {
+    kindId = id;
+    panel.select(id);
+    world.setGhostKind(id);
+    if (!id) world.hideGhost();
+    placeYaw = 0;
+    panel.setYaw(0);
+  }
+
+  function turnProp(d: number): void {
+    if (lifting) {
+      lifting.yaw += d;
+      world.rotate(lifting.id, d);
+    } else {
+      placeYaw += d;
+    }
+    panel.setYaw(((lifting ? lifting.yaw : placeYaw) * 180) / Math.PI);
+  }
+
+  function deleteSelection(): void {
+    const sel = lifting ?? world.selection;
+    if (!sel) {
+      panel.setStatus('没有选中物');
+      return;
+    }
+    world.remove(sel.id);
+    if (lifting) {
+      lifting = null;
+      liftHome = null;
+      world.setGhostKind(kindId);
+    }
+    panel.setCount(world.count(), PROP_CAP);
+    panel.setStatus('已删除');
+  }
+
+  function cancelLift(): void {
+    if (!lifting || !liftHome) {
+      selectKind(null);
+      return;
+    }
+    world.add(lifting.kind, liftHome.x, liftHome.y, liftHome.z, lifting.yaw, lifting.scale);
+    lifting = null;
+    liftHome = null;
+    world.setGhostKind(kindId);
+    panel.setCount(world.count(), PROP_CAP);
+    panel.setStatus('已放回原处');
+  }
+
+  function onClick(): void {
+    // 1) A prop under the cursor is lifted (not duplicated): the editor's
+    //    "click again to pick it up" rule.
+    const r = ray();
+    const under = world.pick(r.origin, r.dir, MAX_PICK);
+    if (under && (!lifting || under.id !== lifting.id)) {
+      if (lifting) cancelLift();
+      liftHome = { x: under.x, y: under.y, z: under.z };
+      lifting = { ...under };
+      world.remove(under.id);
+      world.setGhostKind(under.kind);
+      panel.setCount(world.count(), PROP_CAP);
+      panel.setStatus(`提起 ${catalog.find((k) => k.id === under.kind)?.zh ?? under.kind}`);
+      return;
+    }
+
+    // 2) Otherwise drop whatever is in hand onto the ground.
+    const hit = lastHit;
+    if (!hit) return;
+    if (lifting) {
+      const kind = catalog.find((k) => k.id === lifting.kind);
+      if (kind && !kind.allowWet && hit.wet) {
+        panel.setStatus('水里不能放这个');
+        return;
+      }
+      world.add(lifting.kind, hit.x, hit.y, hit.z, lifting.yaw, lifting.scale);
+      lifting = null;
+      liftHome = null;
+      world.setGhostKind(kindId);
+      panel.setCount(world.count(), PROP_CAP);
+      panel.setStatus('已放置');
+      return;
+    }
+
+    // 3) Plain placement from the palette.
+    if (!kindId) {
+      panel.setStatus('先在左下角选一个资源');
+      return;
+    }
+    const kind = catalog.find((k) => k.id === kindId);
+    if (!kind) return;
+    if (!kind.allowWet && hit.wet) {
+      panel.setStatus('水里不能放这个');
+      return;
+    }
+    world.add(kindId, hit.x, hit.y, hit.z, placeYaw, placeScale);
+    panel.setCount(world.count(), PROP_CAP);
+    panel.setStatus(`已放置 ${kind.zh}`);
+  }
+
+  // ---- frame ---------------------------------------------------------------
+
+  engine.onUpdate((dt) => {
+    if (!active) return;
+    cam.update(dt);
+
+    lastHit = currentHit();
+    const hit = lastHit;
+
+    if (lifting) {
+      if (hit) {
+        world.setGhostKind(lifting.kind);
+        const kind = catalog.find((k) => k.id === lifting.kind);
+        const valid = !!kind && (kind.allowWet || !hit.wet);
+        world.showGhost(hit.x, hit.y, hit.z, lifting.yaw, lifting.scale, valid);
+      } else {
+        world.hideGhost();
+      }
+    } else if (kindId) {
+      if (hit) {
+        const kind = catalog.find((k) => k.id === kindId);
+        const valid = !!kind && (kind.allowWet || !hit.wet);
+        world.showGhost(hit.x, hit.y, hit.z, placeYaw, placeScale, valid);
+      } else {
+        world.hideGhost();
+      }
+    } else {
+      world.hideGhost();
+    }
+
+    panel.setSpeed(cam.speed);
+  });
+
+  // ---- mode ----------------------------------------------------------------
+
+  function enter(): void {
+    if (active) return;
+    active = true;
+    freeFlyWas = freeFly?.enabled ?? false;
+    if (freeFly) freeFly.enabled = false;
+    controls?.setPanelMode(true);
+    game.setFreeCam(true);
+    game.setEditFrozen(true);
+    net?.sendGm(true);
+    cam.enabled = true;
+    canvas.style.cursor = 'crosshair';
+    hud?.classList.add('hidden');
+    panel.setVisible(true);
+    panel.setCount(world.count(), PROP_CAP);
+    panel.setSpeed(cam.speed);
+    selectKind(null);
+    // Seed the cursor at screen centre so the first hit is not stale.
+    const r = canvas.getBoundingClientRect();
+    mouseX = r.left + r.width * 0.5;
+    mouseY = r.top + r.height * 0.5;
+    panel.setStatus('上帝模式：右键拖着转视角');
+  }
+
+  function exit(): void {
+    if (!active) return;
+    active = false;
+    cancelLift();
+    selectKind(null);
+    cam.enabled = false;
+    canvas.style.cursor = '';
+    hud?.classList.remove('hidden');
+    panel.setVisible(false);
+    game.setEditFrozen(false);
+    net?.sendGm(false);
+    game.setFreeCam(freeFlyWas);
+    if (freeFly) freeFly.enabled = freeFlyWas;
+    controls?.setPanelMode(false);
+    panel.setStatus('已退出编辑');
+  }
+
+  function toggle(): void {
+    if (active) exit();
+    else enter();
+  }
+
+  // ---- panel wiring --------------------------------------------------------
+
+  // ---- live sync ----------------------------------------------------------
+  // The authority broadcasts the whole layout after any client bakes one, so a
+  // second player in the room sees the edit without reloading. The live layer
+  // is the only renderer of props during a session (the scatter injection only
+  // happens at boot), so a full `load` is correct here.
+  if (net) {
+    net.onProps = (msg) => {
+      if (!msg || !Array.isArray(msg.props)) return;
+      world.load(msg.props);
+      lifting = null;
+      liftHome = null;
+      panel.setCount(world.count(), PROP_CAP);
+      panel.setStatus(`同步了 ${msg.props.length} 个摆放`);
+    };
+  }
+
+  panel.onSelect((id) => {
+    selectKind(id === kindId ? null : id);
+  });
+  panel.onClear(() => {
+    world.clear();
+    lifting = null;
+    liftHome = null;
+    panel.setCount(0, PROP_CAP);
+    panel.setStatus('已清空');
+  });
+  panel.onExit(() => exit());
+  panel.onBake(() => {
+    // Footprint + height ride along: the collision bake is a Node script with
+    // no access to the veg catalog, so the numbers that describe the volume
+    // must be in the layout file itself.
+    const props = world.list().map((p) => {
+      const kind = catalog.find((k) => k.id === p.kind);
+      return {
+        ...p,
+        h: kind ? +(kind.height * p.scale).toFixed(2) : 0,
+        r: kind ? +(kind.radius * p.scale).toFixed(2) : 0,
+      };
+    });
+    void fetch('/api/props', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ world: new URLSearchParams(location.search).get('world') ?? 'laas', props }),
+    })
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      })
+      .then((out: { count?: number; baked?: string }) => {
+        panel.setStatus(`已固化 ${out.count ?? props.length} 个 · ${out.baked ?? ''}`);
+      })
+      .catch((err: unknown) => {
+        panel.setStatus(`固化失败：${err instanceof Error ? err.message : String(err)}`);
+      });
+  });
+
+  return {
+    get active() { return active; },
+    enter,
+    exit,
+    toggle,
+    world,
+    cam,
+    debugPlace: (kindId, x, z) => {
+      const info = groundInfo(x, z);
+      const prop = world.add(kindId, x, info.y, z, 0, 1);
+      if (prop) panel.setCount(world.count(), PROP_CAP);
+      return prop ? { id: prop.id, y: info.y } : null;
+    },
+    debugState: () => ({
+      active,
+      kinds: catalog.map((k) => ({
+        id: k.id,
+        zh: k.zh,
+        parts: k.parts.length,
+        tris: k.parts.reduce(
+          (n, p) => n + (p.geo.index ? p.geo.index.count / 3 : 0),
+          0,
+        ),
+      })),
+      placed: world.count(),
+      camPos: cam.getPosition(),
+    }),
+  };
+}

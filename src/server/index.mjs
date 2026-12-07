@@ -4,6 +4,7 @@
  * It owns hp, hits and projectile resolution and ticks at 30 Hz; it does not own
  * the ground, because the ground is a pure function both sides already have.
  */
+import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { readFileSync } from 'node:fs';
@@ -113,6 +114,8 @@ if (WORLD !== 'island') {
 // client POSTs the whole slider/toggle snapshot on every change (debounced); the
 // file is the record, localStorage on the client is only the offline fallback.
 const SETTINGS = join(ROOT, 'debug-settings.json');
+/** Map-editor layout: the props the GOD-mode editor baked into the world. */
+const PROPS_FILE = join(ROOT, 'public', 'terrain', 'fixed-props.json');
 // P299: client freeze reports. One JSON line per event, append-only, so the
 // next freeze can be read from disk long after that player closed the tab.
 const FREEZE_LOG = join(ROOT, 'logs', 'freeze.log');
@@ -394,8 +397,59 @@ function snapshot() {
   return msg;
 }
 
+/** Cap on one editor payload: 2000 props × ~90 bytes, plus headroom. */
+const PROPS_MAX_BODY = 512 * 1024;
+const PROPS_MAX_ITEMS = 2000;
+
+/**
+ * Editor layouts are attacker-reachable (any LAN client can POST). The server
+ * has no catalog, so it validates shape only — a kind is an identifier, the
+ * transform must be finite and inside the world. Anything else is dropped
+ * rather than rejected, so one bad row cannot lose a whole bake.
+ */
+function sanitizeProps(raw) {
+  const out = [];
+  if (!Array.isArray(raw)) return out;
+  for (const p of raw) {
+    if (!p || typeof p !== 'object') continue;
+    const kind = typeof p.kind === 'string' ? p.kind.slice(0, 32) : '';
+    if (!/^[a-z][a-z0-9_-]*$/i.test(kind)) continue;
+    const x = Number(p.x);
+    const y = Number(p.y);
+    const z = Number(p.z);
+    const yaw = Number(p.yaw);
+    const scale = Number(p.scale);
+    if (![x, y, z, yaw, scale].every(Number.isFinite)) continue;
+    if (Math.abs(x) > 2200 || Math.abs(z) > 2200 || y < -100 || y > 900) continue;
+    if (scale < 0.05 || scale > 20) continue;
+    // Footprint + height ship with the record so the collision bake does not
+    // need the client's catalog: `tools/bake-props-obstacles.mjs` only reads
+    // JSON. Bounded to keep a hostile payload from claiming a 40 km trunk.
+    const h = Number.isFinite(Number(p.h)) ? Math.max(0.2, Math.min(120, Number(p.h))) : 0;
+    const rad = Number.isFinite(Number(p.r)) ? Math.max(0.15, Math.min(60, Number(p.r))) : 0;
+    out.push({
+      id: out.length + 1,
+      kind,
+      x: +x.toFixed(3),
+      y: +y.toFixed(3),
+      z: +z.toFixed(3),
+      yaw: +yaw.toFixed(4),
+      scale: +scale.toFixed(3),
+      h: +h.toFixed(2),
+      r: +rad.toFixed(2),
+    });
+    if (out.length >= PROPS_MAX_ITEMS) break;
+  }
+  return out;
+}
+
 function damagePlayer(target, amount, attackerId) {
   if (target.dead) return;
+  // Map-editor god mode (server-side): a client editing the world cannot be
+  // killed from outside. Client-side immunity would be a lie — the editor
+  // client would still see hp drop and the respawn would teleport the flying
+  // camera's body across the map.
+  if (target.gm) return;
   target.hp -= amount;
   target.lastHit = tick;
   broadcast({ t: 'hit', id: target.id, by: attackerId, hp: Math.max(0, Math.round(target.hp)) });
@@ -1127,6 +1181,77 @@ const handler = async (req, res) => {
       return;
     }
 
+    if (url.pathname === '/api/props') {
+      // Map editor bake. GET hands the saved layout back (boot reads it to
+      // inject into the scatter buffers); POST replaces it and tells every
+      // connected client, so a second player sees the edit immediately.
+      if (req.method === 'GET') {
+        const body = await readFile(PROPS_FILE, 'utf8').catch(() => null);
+        res.writeHead(body === null ? 404 : 200, { 'content-type': 'application/json' });
+        res.end(body ?? '{"props":[]}');
+        return;
+      }
+      if (req.method === 'POST') {
+        const chunks = [];
+        let size = 0;
+        for await (const c of req) {
+          chunks.push(c);
+          size += c.length;
+          if (size > PROPS_MAX_BODY) break;
+        }
+        let parsed;
+        try {
+          parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        } catch {
+          res.writeHead(400).end('bad json');
+          return;
+        }
+        const props = sanitizeProps(parsed?.props ?? parsed);
+        const payload = { world: typeof parsed?.world === 'string' ? parsed.world : 'laas', props };
+        try {
+          await mkdir(dirname(PROPS_FILE), { recursive: true });
+          const body = JSON.stringify(payload, null, 1) + '\n';
+          await writeFile(PROPS_FILE, body, 'utf8');
+          // The static handler serves DIST, where `public/` is only copied at
+          // build time. Writing both means "bake → restart the server" works
+          // without a rebuild; the copy is best-effort (dist may not exist yet).
+          const distCopy = join(DIST, 'terrain', 'fixed-props.json');
+          await mkdir(dirname(distCopy), { recursive: true });
+          await writeFile(distCopy, body, 'utf8').catch(() => {});
+        } catch (err) {
+          logThrottled('props-write', err);
+          res.writeHead(500).end('write failed');
+          return;
+        }
+        // Live sync: everyone already in the room reloads the layer.
+        broadcast({ t: 'props', props });
+        // Collision bake, inline: the layout file alone gives a placed tree no
+        // solidity, and asking the user to remember a second command is how the
+        // two get out of sync. Cheap (no browser), bounded, and a failure is
+        // reported rather than swallowed — the props still render either way.
+        const baked = await new Promise((resolve) => {
+          execFile(
+            process.execPath,
+            ['tools/bake-props-obstacles.mjs'],
+            { cwd: ROOT, timeout: 60000 },
+            (err, stdout) => {
+              if (err) {
+                logThrottled('props-bake', err);
+                resolve(`bake failed: ${err.message}`);
+              } else {
+                resolve(String(stdout).trim().split('\n').pop() ?? 'ok');
+              }
+            },
+          );
+        });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, count: props.length, baked }));
+        return;
+      }
+      res.writeHead(405).end('method not allowed');
+      return;
+    }
+
     if (url.pathname === '/api/debug-settings') {
       // GET: hand back the saved panel snapshot (404 when none was written yet).
       if (req.method === 'GET') {
@@ -1325,6 +1450,16 @@ function handlePacket(entry, id, raw) {
     // drawn circle and the real spread part company. Clamped inside
     // setBloomPerRecoil, so a hostile message cannot hose the spread.
     setBloomPerRecoil(Number(msg.v));
+  } else if (msg.t === 'gm') {
+    // Map editor: god mode is an AUTHORITY flag, not a client promise. While
+    // set, `damagePlayer` refuses every hit against this body, so an editor
+    // cannot be killed (or respawned across the map) by whoever else is in the
+    // room. HP is topped up on entry so the HUD does not show stale damage.
+    const p = players.get(id)?.player;
+    if (p) {
+      p.gm = !!msg.on;
+      if (p.gm) p.hp = MAX_HP;
+    }
   } else if (msg.t === 'zero') {
     // P324: per-weapon zero range from the F1 panel. The barrel elevation is
     // solved on this side too, so the slider must land here or the tracers the

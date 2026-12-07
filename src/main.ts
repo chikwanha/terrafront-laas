@@ -22,9 +22,10 @@ import { buildScene, registerScene, type WorldContext } from './debug/Scenes';
 import { installTerrafrontGame } from './game/TerrafrontGame';
 import { initDebugPanel } from './client/debugPanel';
 import { installFreeFly, type FreeFlyControls } from './client/freeFly';
+import { installEditorMode } from './editor/EditorMode';
 import { installMinimap } from './client/minimap';
 import { installHeightmap } from './shared/heightmap.js';
-import { installObstacles, obstaclesInfo } from './shared/obstacles.js';
+import { installObstacles, obstaclesInfo, appendObstacles } from './shared/obstacles.js';
 import { setWorld } from './shared/terrain.js';
 
 /** Current island = a cut-down copy of the default map. Only the bin differs. */
@@ -102,6 +103,23 @@ async function boot(): Promise<void> {
     const obRes = await fetch('/terrain/laas-obstacles.bin');
     if (!obRes.ok) throw new Error(`obstacles fetch failed: ${obRes.status}`);
     installObstacles(await obRes.arrayBuffer());
+    // Map-editor props baked as their own table (tools/bake-props-obstacles.mjs).
+    // Merged into the scattered one so the walker and the round resolver read a
+    // single grid; a missing file simply means "this world has no props yet".
+    // The static handler answers unknown paths with index.html, so the MIME
+    // type — not the status — is what tells "table" from "no table".
+    const propOb = await fetch('/terrain/fixed-props-obstacles.bin').catch(() => null);
+    if (propOb?.ok && (propOb.headers.get('content-type') ?? '').includes('octet-stream')) {
+      try {
+        const info = appendObstacles(await propOb.arrayBuffer());
+        bootUI.mark(`props collision +${info.count}`);
+      } catch (err) {
+        // A corrupt prop table must never take the boot down: the world is
+        // still playable, only the placed props lose collision.
+        // eslint-disable-next-line no-console
+        console.warn('[terrafront-laas] prop collision table ignored:', err);
+      }
+    }
     bootUI.mark('obstacles installed');
   }
   // Publish the counts for the F1 panel: a module-level import there would get
@@ -142,6 +160,20 @@ async function boot(): Promise<void> {
     : null;
   // Terrafront's F1 QA panel, adapted to the systems that exist in this build.
   initDebugPanel(game, engine, freeFly);
+  // Map editor (G). Installed after the world is built: it paints with the
+  // scatter pipeline's own pool geometry, which only exists once
+  // `buildVegLibrary` has run (published on `__laasEditor` by TerrainScene).
+  const editorRefs = (window as unknown as { __laasEditor?: { lib: unknown } }).__laasEditor;
+  if (viewCanvas && editorRefs) {
+    const editor = installEditorMode({
+      engine,
+      game,
+      canvas: viewCanvas,
+      freeFly,
+      lib: editorRefs.lib as Parameters<typeof installEditorMode>[0]['lib'],
+    });
+    (window as unknown as { __laasMapEditor?: unknown }).__laasMapEditor = editor;
+  }
   // Island-only navigation aid. Lives on a 2D canvas, so it adds no WebGPU
   // pipeline and cannot perturb the default world's HUD.
   installMinimap(engine, game, params.world);

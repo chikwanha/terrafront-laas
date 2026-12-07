@@ -13,6 +13,7 @@
     "serve": "node src/server/index.mjs",
     "start": "npm run build && node src/server/index.mjs",
     "shoot": "tsx tools/shoot.ts",
+    "bake:props": "node tools/bake-props-obstacles.mjs",
     "compare": "tsx tools/compare.ts",
     "battery": "tsx tools/battery.ts"
   },

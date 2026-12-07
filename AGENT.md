@@ -576,6 +576,42 @@ docs/            THREE-NOTES / DELTA / DEVIATIONS
 - 预埋的口子（还没做）：八面体代理采集 11 s 可落盘缓存或降采样；首帧 pipeline 编译
   14 s 可以吃 Dawn 的 pipeline cache 持久化。
 
+### 6.13 地图编辑器 / 上帝模式（P363）
+
+**权威在哪**：编辑态在 `src/editor/`，固化后的世界在 `public/terrain/fixed-props.json`
++ `fixed-props-obstacles.bin`。运行时没有第三个地方。
+
+- **入口 `G`**。进模式会做四件事，缺一件都会坏：① `game.setEditFrozen(true)`（不调
+  `passInput`/`stepPlayer`、上行发零位移）② `game.setFreeCam(true)`（第三人称 boom 不许
+  写 camera.position）③ `controls.setPanelMode(true)`（**必须**：canvas 的 click 会重新抢
+  指针锁，正好吞掉放置那一击）④ `net.sendGm(true)`（服务器 `player.gm`，`damagePlayer`
+  直接 return）。
+- **相机是 `EditorCam`，不是 `freeFly`**。`freeFly.ts` 被 F1 复选框和所有 probe 用着，
+  靠指针锁转视角；编辑器要可见光标。两者互斥：进编辑器强制 `freeFly.enabled=false`，
+  退出还原原值。**不要把编辑器逻辑塞进 freeFly**。
+- **落地点必须走 `GroundPick`（高度场步进 + 二分），不准 raycast CDLOD 网格**：网格顶点
+  随 LOD 每帧变，同一个屏幕点会落到不同的世界坐标，而且和权威行走的 `heightAt` 不是同一
+  个面。射线朝上/出界返回 null，ghost 变淡。
+- **真树材质能脱离 `instanceVeg`**：`PoolPart.make()` 只造着色节点，实例变换（`positionNode`
+  / `castShadowPositionNode` / `maskNode` / `gbase` 读取）全在 `instanceVeg()` 里后挂。
+  所以独立 `InstancedMesh` 直接用 `make()` 是合法的——但 **R2 级几何**（R0 是 10 万三角
+  英雄树，几百个实例就崩）。带 `consts` 的池要自己补顶点属性（`PropCatalog.geoWithConsts`）。
+- **固化 = 注入 scatter，不是另一套绘制**。`runScatter(renderer, hf, seed, fixed)` 在四个
+  `append()` kernel 之后跑 `injectFixed`：CPU 写 staging storage buffer → 一个 compute
+  kernel 走同一个 `append()`（atomic 计数、容量检查）。所以放置的树拿到同样的剔除、
+  LOD 环、风动、阴影。**别用「再建一个 InstancedMesh 长期存在」来代替**——那会同时存在
+  两套 LOD 和两套阴影，且重启后不会自动加载。
+- **新增资源 = 加一条 `KIND_TABLE` + `fixedProps.js` 的 `PROP_CLS`**（两处必须同时改，
+  后者给固化用）。房子的 `cls = -1`：不注入散布，只进编辑层 + 碰撞表。
+- **碰撞是第二张表，不是改第一张**：`tools/bake-props-obstacles.mjs` 只读 JSON（记录里
+  自带 `h`/`r`，脚本够不到 veg catalog），写 `fixed-props-obstacles.bin`；
+  `obstacles.appendObstacles()` 合并并**重建 broadphase**。重跑 `bake-obstacles.mjs` 不会
+  带上 props，别指望它。
+- **`/api/props` 会自己烘焙**（`execFile` 内联跑脚本），写 JSON 时**同时写 `public/` 和
+  `dist/`**：静态 handler 只服务 dist，不镜像就得 rebuild 才生效。
+- **验证**：`npm run probe -- 300 node tools/probe-editor.mjs`。判据是三角数、角色零位移、
+  相机位移、像素差。**不要靠看图判断**（用户规则：截帧/视觉判读要单独下令）。
+
 ---
 
 ## 7. 补丁史与状态快照（P285–P340）
