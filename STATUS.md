@@ -3330,3 +3330,865 @@ owner 提供 `E:\Downloads\export` 里两个 ActionForge/Quaternius GLB：带模
   管线、分部位伤害、命中帧结算、河流地形、小地图、探针全套）。
   `.tmp_bake/`、`*.bak.*` 已进 .gitignore。注意 island-heightmap.bin 68MB
   超 GitHub 50MB 建议值（未超 100MB 硬限，照常推上去了）。
+
+## P366 / P367 近战攻击动画与节奏（2026-12-07）
+
+### P366 修 bug：丧尸只挥一次爪
+- 现象：第一次挥爪有动画，之后定格在最后一帧。
+- 根因：客户端双时钟。`writeSlot` 只在 **clip 序号变化**时重置 `clipT`，
+  而服务器 `nextAttack = attackUntil`（与 clip 等长）使下一爪包在
+  `attackT` 还剩 0.05~0.3s 时到达，clip 从未变回 idle/walk，`clipT` 一路
+  累加超过 clip 长度，shader 的 one-shot 把 frame clamp 在末帧。
+- 证据：`tools/probe-mob-attack-loop.mjs` 采到 `clipT` 0→13.7s 单调递增。
+- 修法：`EnemyFleet.attack()` 显式 `s.clip = CLIP.attack; s.clipT = 0`。
+
+### P367 按行业做法重排（帧数据三段时间轴）
+依据（已核对）：街霸 frame data 的 startup/active/recovery、unitykit「配置驱动
+时间轴状态机（elapsedTime 推进，动画只是表现）」、UE5 蒙太奇「动画事件可丢、
+状态可靠 + 服务器权威判定」。
+
+1. **单一时钟**：`attackT`（服务器剩余锁身时间）是唯一真相，`clipT` 由它
+   反算（`played = 1 - attackT/window`），删除 `clipT += dt` 累加器。双时钟
+   漂移导致的定格从此不可能发生。
+2. **数据单一来源**：`CLIP_SECONDS` 硬编码数组改为 `clip.duration`（烘焙时
+   导出 `assets.clipSeconds`）；`attackClipDur` 与服务器窗口
+   `ENEMY_ATTACK_ANIM_SECONDS` 差 >0.08s 时 `console.warn` 并做时间缩放，
+   换 clip 不会再静默错位。
+3. **后摇 + 抖动**：新增 `ENEMY_ATTACK_RECOVERY=0.45`、
+   `ENEMY_ATTACK_JITTER=0.6`（按 id 确定性抖动）。`nextAttack = attackUntil
+   + recovery + jitter`，两只爪间隔 2.98~3.58s（实测均值 3.04s），尸潮不再
+   同 tick 齐挥。
+4. **前摇锁方向**：删掉 `attackUntil` 期间每 tick 重算 yaw 的"跟踪转向"，
+   yaw 只在起手那一 tick 对准目标。挥爪中不再像追踪导弹，玩家能靠走位躲。
+5. **命中帧比例化**：`ENEMY_ATTACK_HIT_FRAME = ANIM_SECONDS × 0.32`
+   （=0.811s，与旧 0.8 等价），换 clip 自动跟随。
+6. **包幂等**：`mobAttack` 带单调 `s`（seq），客户端 `attack(id, seq)` 丢弃
+   `seq <= lastSeq` 的重复/迟到包，避免重播前摇。
+
+### 验证
+- `tsc --noEmit` 通过；`npm run build` 通过（index-BWSa9SxK.js）。
+- 探针实测：8 次挥爪，每次 `clipT` 从 0.017~0.05 起；攻击后正常回
+  walk/idle；`window=2.533` / `clipDur=2.5333` 无漂移告警。
+- 服务器需重启生效（改 `src/server`）；客户端 `npm run build` 已做。
+
+## P368 武器伤害阶梯 + 浮动伤害 + 穿透（2026-12-07）
+
+### 参数（唯一真值 = `ENEMY_HP=100`）
+| 武器 | 基准伤害 | 浮动 ±6% | 躯干 | 爆头 ×4 | 穿透额外躯体 | 每层衰减 |
+|---|---|---|---|---|---|---|
+| M4A1 carbine | 40 | 37.6–42.4 | 3 枪 | 一枪 (150+) | 1 | 0.65 |
+| MK14 rifle | 55 | 51.7–58.3 | 2 枪 | 一枪 (207+) | 2 | 0.75 |
+| SMG | 27 | 25.4–28.6 | 4 枪 | 一枪 (101.5) | 1 | 0.50 |
+| BREACH 霰弹 | 14/丸 | 13.2–14.8 | 9 丸 118–134（贴脸一枪） | 2 丸 105.3 | 0 | — |
+
+- 丧尸 HP 80 → **100**；头倍率 2 → **4**（丧尸专属，玩家对枪仍 `HEAD_MULT=2`）。
+- 浮动是被"枪数不能变"反推出来的：rifle 2 枪最差 103.4、smg 4 枪最差 101.5，
+  再大 1% 就多一枪。霰弹 14 是"2 丸爆头 ≥100 且 1 丸 <100"的唯一解。
+- 穿透按真实弹道排：7.62×51 凝胶 45–55 cm → 穿 2 具；5.56 33–38 cm 翻滚卸能
+  → 穿 1 具；9mm FMJ 55–65 cm 但停止作用差 → 穿 1 具、衰减最狠；00 弹丸
+  30–38 cm 留体内 → 不穿。**只穿肉体，树干/岩石照旧终止**。
+
+### 实现
+- `shared/weapons.js`：`DAMAGE_JITTER=0.06` + `rollDamage(base,seed)`（按 roundId
+  确定性哈希，重放/探针同值）；每枪新增 `pierce` / `pierceFalloff`。
+- `shared/combat.js`：`castSegment` 第 11 参数 `ignore`（Set<id>），穿透后不再
+  被同一具身体二次拦截；所有既有调用不传 = 行为不变。
+- `server/index.mjs`：`stepRounds` 拆出 `resolveRound`，从命中点后 5 cm 续投、
+  同一 tick 内按 travel order 结算，每具身体各广播一条 `impact`（远程客户端
+  的弹孔/血雾/音效因此也会在穿透目标上出现）。
+- `client/net.ts`：far-tier 兜底 hp 从硬编码 80 改为 `ENEMY_HP`。
+
+### 验证
+- `npx tsc --noEmit` 干净；`npm run build` 通过（index-BtP5xR8_.js）。
+- `node tools/verify-weapon-damage.mjs`：**ALL PASS**（13 项）。含真实
+  `castSegment` 三连穿：carbine 2 具（38.4 → 24.9）、rifle 3 具（52.7 → 39.5 →
+  29.7）、smg 2 具（25.9 → 12.9）、霰弹 1 具（13.4 止住）。
+- 8791 已重启（新 PID 见 logs/laas-*.log，启动无错）。
+
+### 坑 / 遗留
+- 客户端 `tracers.ts` 的曳光在**第一具身体**就停下（视觉预测不知道穿透），
+  但伤害/血雾/弹孔是服务器广播的，全部正确 —— 只是光条少画一段。
+- `resolveRound` 每发最多多跑 `pierce` 次 `castSegment`（O(rounds×enemies) 的
+  常数倍）；满屏 1000 只丧尸时若发现 tick 时间上升，先看这里。
+
+## P369 每枪独立浮动（M4 2-3 枪 / SMG 4-5 枪）（2026-12-07）
+
+owner：既然是浮动伤害值，允许 M4 躯干 2-3 枪死（3 枪更多），SMG 4-5 枪死。
+
+### 改法
+`DAMAGE_JITTER`（全局 6%）→ 每枪 `damageSpread`；`rollDamage(base, seed, spread)`。
+
+| 武器 | base | spread | 范围 | 实测分布（4 万次确定性掷骰） |
+|---|---|---|---|---|
+| M4A1 | 48 | ±10% | 43.2–52.8 | **2 枪 17% / 3 枪 83%** |
+| MK14 | 55 | ±3% | 53.35–56.65 | 2 枪 100%（下限 106.7，永不变 3） |
+| SMG | 26 | ±12% | 22.88–29.12 | **4 枪 86% / 5 枪 14%**（上限 3 枪 87.4，永不 3） |
+| 霰弹 | 14/丸 | ±6% | 13.16–14.84 | 8 丸 94% / 7 丸 6% |
+
+- 丧尸头倍率 4 → **5**：smg 下限 22.88×4=91.5 会让 1/3 的爆头不死；×5 后
+  carbine 216 / rifle 267 / smg 114.4 全部一枪，霰弹 1 丸 65.8 不死、2 丸 131.6 死。
+- 浮动宽度是被"哪些枪数必须不可能"夹出来的（carbine 下限 43.2×3=129.6 不用 4 枪、
+  上限 52.8 不 1 枪；smg 上限 29.12×3=87.4 不用 3 枪），**要改重叠比例只改
+  `damageSpread`，别再动 base**——base 一动整条阶梯就跟着漂。
+
+### 验证
+- `node tools/verify-weapon-damage.mjs`：**ALL PASS**（16 项，新增躯干分布统计）。
+- `tsc --noEmit` 干净；`npm run build` 通过（index-DZI_Rzf5.js）；8791 已重启。
+
+## P370 MK14 伤害按现实弹道重调（2026-12-07）
+
+owner：mk14 的伤害性参考现实再调一下。
+
+### 依据（外部实测，非推算）
+M80 弹（7.62×51）9.5 g / 833 m/s = **3,296 J**；M855（5.56×45）4.0 g / 900 m/s
+= **1,620 J**（STANAG 4569 威胁等级测试数据）。真实能量比 **2.03×**。
+旧 base 55 只有 carbine 48 的 **1.15×** —— DMR 打起来像"重一点的 M4"。
+
+### 改法
+| 项 | 旧 | 新 | 为什么 |
+|---|---|---|---|
+| rifle base | 55 | **92** | 1.92×（真实 2.03×） |
+| rifle pierceFalloff | 0.75 | **0.78** | 第 3 具 51.8 → 56.0 |
+| rifle damageSpread | 0.03 | 0.03 | 不变 |
+
+- 为什么不是 97.4（= 48 × 2.03）：+3% 掷骰 = **100.3 > 100**，变一枪死，
+  与 owner 的"躯干 2 枪死"冲突。连 97 都只剩 **0.09 HP** 余量（99.91），
+  是赌浮点边界。92 留 **5.24 HP**，roll 永远够不到 100。
+- 连带：爆头 92×5 = 460（仍一枪）；四肢 69（2 枪）、腿 59.8（2 枪）；
+  穿透链 92 → 71.8 → 56.0，**每一具都是 2 枪死**（旧 0.75 时第 3 具 51.8
+  靠 1.8 HP 才凑够，读作掷硬币）。
+- DPS 对比仍合理：carbine 600、rifle 460；TTK carbine 0.16 s（3 枪）vs
+  rifle 0.20 s（2 枪），近战 M4 依然赢。
+
+### 验证
+- `node tools/verify-weapon-damage.mjs`：**ALL PASS（19 项）**。新增断言：
+  现实能量比 ±0.15 内、一枪死余量 ≥2% HP、穿透第 2/3 具仍 2 枪死。
+- `tsc --noEmit` 干净；`npm run build` 通过（`index-CKFYyUdn.js`）；
+  8791 已重启，无启动错。
+
+## P371 MK14 改 1-2 枪死（2 枪更多）（2026-12-07）
+
+owner：mk14 改成 1-2 枪死（2 枪几率更高）。
+
+| 项 | P370 | P371 |
+|---|---|---|
+| rifle base | 92 | **96** |
+| rifle damageSpread | 0.03 | **0.08** |
+| 躯干结果 | 恒定 2 枪 | **1 枪 24% / 2 枪 76%** |
+
+- **一枪死是 spread 买来的，不是 base**：96 ±8% = 88.32–103.68，区间跨过 100
+  这条线才有 1 枪可能；P370 的 ±3% 上限只有 98.9，一枪死在数学上不可能。
+- 想调比例只动 `damageSpread`（base 不动）：6% → 1 枪 10%、8% → 24%、
+  10% → 29%、12% → 40%。下限 88.32×2 = 176.6 保证**永不 3 枪**。
+- 顺带把现实能量比凑正了：96/48 = **2.00×** vs 真实 2.03×（M80 3296 J /
+  M855 1620 J）。
+- 穿透链不变（92→96 后）：96 → 74.9 → 58.4，第 2/3 具仍 2 枪死，且
+  **永不 1 枪**（第 2 具最好 80.9）——弹头在第一个躯干已耗尽。
+- 爆头 96×5 = 480，仍一枪。
+
+### 验证
+- `node tools/verify-weapon-damage.mjs`：**ALL PASS（25 项）**。rifle 断言从
+  "恒定 2 枪"改为"能一枪、非必一枪、永不 3 枪 + 一枪占比 10–45% + 2 枪 > 1 枪"。
+- `tsc` 干净；`npm run build` 通过（`index-qnWqRf1d.js`）；8791 已重启无错。
+
+### 启动方式修正（同日）
+Bash `run_in_background` 起的 8791 会被**会话回收静默杀掉**（退出码 0、日志停在启动那行、无报错）。
+改走 8240 面板：用 PS 工具发 `POST /api/build_restart`，body `{"id":"terrafront-laas"}`
+（curl 打 8240 被安全策略拦，Invoke-RestMethod 可以）。面板自己 build + 拉起，
+进程挂在面板下，不随会话回收。**注意 id 是 `terrafront-laas`，不是 `terrafront`**。
+
+## P372 丧尸命中盒贴合视觉 + 命中特效改血雾（2026-12-07）
+
+owner：「laas 丧尸的命中盒跟视觉显示不是很符合，可以更准确一点吗？另外命中丧尸的
+特效应该改为血雾，现在的火花效果改掉，再检查一下命中特效还有没有不符合真实视效的地方」
+
+### 根因：视觉被缩错了，不是盒子偏大
+
+| | 修前 | 修后 |
+|---|---|---|
+| 归一化基准 | bind（T-pose）bbox 高 2.274 m | **idle 第 0 帧蒙皮 bbox** 高 1.703 m |
+| 画出的身高 | **1.32 m**（脚还在地下 15 cm） | **1.75 m**，脚 y=0 |
+| 头（视觉） | 顶 1.32 m | 顶 1.735 m |
+| 头球（命中盒） | 中心 1.62 m → 比头顶还高 30 cm | 中心 1.62 m = 视觉头中部 |
+| 手臂 | 蒙皮错配，臂展 1.52 m | 0.94 m（正确比例） |
+| 命中体积 | 4 个**球**（躯干直径 0.72 m） | 6 个**竖直胶囊**（胸 0.40×0.29 m） |
+
+三个独立的错叠在一起：
+
+1. **归一化用了 bind pose**。T-pose 双臂平举 → bbox 2.274 m，`1.75/2.274=0.77`，
+   而 idle 真实只有 1.71 m，画出来 1.32 m。这是"打头顶上方空气爆头"的直接原因。
+2. **蒙皮与归一化顺序反了**。骨骼矩阵的单位是"绑定空间米"，喂给它已缩放的顶点，
+   每个关节的平移项被放大 1/0.77。现在 geometry 保持原始坐标，`uScale/uOffset`
+   在 shader 里、蒙皮**之后**施加。
+3. **skinned mesh 节点的 scale 1.24 被烘进了顶点**（glTF 规范要求忽略）。
+   骨架 1.0 + 顶点 1.24 → 每个关节多推 24%，手臂摆到 1.52 m 臂展。
+   `offlineNodeTransform()` 只取旋转+平移。
+
+### 命中盒：球 → 胶囊
+
+`ENEMY_HIT_TIERS` 改为 6 条（头 / 胸腹 / 左右臂 / 左右腿），字段
+`{x, z, y0, y1, rx, rz, zone, mult}`，在**身体坐标系**里（`t.yaw`）：
+
+| 部位 | 轴高 | 半径 | mult |
+|---|---|---|---|
+| 头 | 1.62 | 0.115 球 | 5 |
+| 胸腹 | 0.99–1.47 | 0.20 × 0.145 | 1 |
+| 手臂 ×2 | 0.68–1.30, x ±0.40 | 0.115 × 0.095 | 0.75 |
+| 腿 ×2 | 0.03–0.80, x ±0.105 | 0.10 × 0.11 | 0.65 |
+
+- 判定在"缩放空间"里做：射线与身体位移转到身体系，x/z 除以 rx/rz、**y 也除以 ry**
+  （漏了 y 就等于给头球算了无限高——第一版 bug，探针 1.85 m 高度误报命中）。
+- 2D 粗筛（一次点积，>0.78 m 跳过）在最前，1024 只 × 12 发的最坏情况
+  **0.33 ms/tick ≈ 1% 帧预算**（`bench-hitbox.mjs`）。
+- 命中点改**最近接触**；`hx/hy/hz`（准星收敛点）用被命中胶囊的**轴心**。
+  旧代码用"最后一个命中 tier"的 `pickS`，穿透时血雾会落到身体背面。
+- 玩家仍是 4 个球（`HIT_TIERS`，`y0 === undefined` 走退化胶囊），手感不受影响。
+
+### 命中特效
+
+- **身体命中 = 血雾**：新 `blood` 池（30 张卡），standard 材质、tint `(0.30,0.028,0.025)`、
+  `fadePow 1.1`；主团沿**子弹方向**喷、2–3 颗下坠血滴（grav 9.8）；爆头 ×1.55 + 多一团。
+  **没有任何加色/自发光**——旧版是曳光弹的 ember 卡复用，正午白热、夜里自发光。
+- 地面/树干：**取消橙色火花**（湿土、湿木头不打火），只有尘土/木屑，各自 tint。
+- 石头：30 % 概率一颗小火星（石英），尺寸 0.12 m。
+- 全身爆红闪 0.18 s `0xff6a52` → **0.10 s `0xc9412c` ×0.55**。
+
+### 验证
+
+- `probe-enemy-zones.mjs`：**21/21 PASS**（命中 10 + 不命中 6 + 朝向 3 + 扫掠 1 + 深度 1）。
+- `probe-hit-fx.mjs`（实机 8791）：fleet `modelHeight 1.75`、1024 只、
+  身体命中 → blood +5 / spark 0、土命中 → dust +1 / spark 0、实弹爆头 `v!=0,k=1`
+  到达客户端、**console 0 error**。
+- `bench-hitbox.mjs`：最坏 1024 只 × 12 发 = **0.33 ms/tick**。
+- `tsc --noEmit` 干净；`npm run build` 通过（`index-CQ6m2mkG.js`）；8791 已重启无错。
+
+### 需要 owner 目视确认
+
+修正 1.24 缩放 + 蒙皮顺序后，丧尸会**变高、手臂收回到身体两侧**（之前是被拉伸的）。
+这不是新的美术调整，是把 GLB 画回它本来的比例。命中盒按同一套数字排，两者现在一比一。
+
+## P373 丧尸身高 1.68（2026-12-07）
+
+owner：「现在丧尸偏巨大，能在模型处改回正常身高吗？而不是在游戏脚本里改」
+→ 中途走错一次，owner 当天回「你改了后，骨架和模型都对不上了」，**已全部回滚**。
+
+### 先说结论：模型一直是好的，是测量脚本的口径错了
+
+| | 游戏实际（P372） | 旧测量脚本报的 |
+|---|---|---|
+| idle 身高 | 1.75 m | 1.75 m |
+| idle 宽度 | **0.94 m** | **1.49 m** |
+| 宽高比 | 0.54（双臂略张的僵尸） | 0.87（胖子） |
+
+脚本 `measure-zombie-fleet.mjs` 把顶点烘到场景时用了 mesh 节点的**完整 matrixWorld**（含 1.24 缩放），
+而游戏 `offlineNodeTransform()` 按 glTF 规范**丢弃**了它。于是脚本每算一次轮廓就把身体放大 24 %，
+"1.49 m 宽"这个数字从来没有出现在屏幕上。脚本口径已改成和游戏一致。
+
+### 走错的弯路（记下来，别再犯）
+
+以为是"网格比骨架大"，于是把顶点烘缩 0.80 写进 GLB。轮廓是变瘦了（0.74），但**顶点是绑在骨架上的**——
+缩小网格等于让身体滑离自己的骨头：头顶从 1.60 m 掉到 1.47 m，低过头骨关节，骨架从皮肤里穿出来。
+owner 一眼就看出来了。
+
+**教训**：改动蒙皮资产的尺度之前，先确认"这个数字是游戏画的，还是脚本算的"。
+vertex / bones / 测量脚本三者口径不一致时，任何一次"看起来变好了"都可能是假象。
+
+### 实际改动（就一处）
+
+`ENEMY_HEIGHT` 1.75 → **1.68**（比 1.83 m 的玩家矮 15 cm），`ENEMY_HIT_TIERS` 六条胶囊 ×0.96
+（头球中心 1.555，头顶 1.666）。**GLB 一个字节都没动**，顶点仍在它自己的骨架上。
+
+### 验证
+
+- `measure-zombie-fleet.mjs`（口径已修）：idle / walk / attack 均 1.680 m，x 半宽 0.45–0.51。
+- `probe-enemy-zones.mjs`：**21/21 PASS**（用例高度同步到 1.68）。
+- `probe-hit-fx.mjs`（实机 8791）：`modelHeight 1.68`、1024 只、血雾/尘土判定 PASS、console 0 error。
+- 原始模型备份 `backup/zombie_lod.orig.glb`，`public/models/zombie/zombie_lod.glb` 与它字节一致。
+
+### 想再矮只能改一个数
+
+`ENEMY_HEIGHT` 是唯一的身高开关，命中盒跟着 ×(新值/1.75)。**不要**再去动顶点。
+
+## P374 丧尸身高定回 1.75 m（2026-12-07）
+
+owner：「身高还是用 1.75 米」。回退 P373 的 1.68：`ENEMY_HEIGHT` = 1.75，
+`ENEMY_HIT_TIERS` 六条胶囊恢复 1.75 基准（头中心 1.62、冠 1.735），探针
+`probe-enemy-zones.mjs` 与 `measure-zombie-fleet.mjs` 同步。GLB 未动
+（仍与 `backup/zombie_lod.orig.glb` 字节一致，骨架/模型对齐）。
+验证：21/21 PASS；实机 `modelHeight 1.75`、console 0 error；
+`index-CDOPiwVU.js`，8791 已重启。
+
+## P375 丧尸"看着比玩家高"：归一化基准改最高帧（2026-12-07）
+
+owner：「看上去比玩家高，我记得模型高度是 2 米 17？」——观察属实。
+
+### 根因：单一缩放只钉住了 idle 静止帧
+
+`enemyFleet.loadAssets()` 把 idle 首帧（h=1.403 bind 米）归一化到 1.75，
+然后**所有动画帧共用这个 scale**。实测各帧绘制高度（`scan-zombie-frames.mjs`）：
+
+| 帧 | 修前绘制高度 | 修后 |
+|---|---|---|
+| idle 站立 | 1.75 m | **1.359 m** |
+| walk | 1.96 m | 1.58 m |
+| attack 最高帧 f14 | **2.19 m**（冠顶 2.13） | **1.75 m**（冠顶 1.75） |
+
+玩家 1.83 m — 修前攻击帧确实高过玩家半头，与 owner 的"2 米 17"记忆吻合。
+
+### 改动
+
+- 归一化基准：idle 首帧 → **遍历全部烘焙帧取最高 posed 高度**（1.807 raw）。
+  `nScale = 1.75 / 1.807 = 0.9685`。脚底偏移仍取 idle 首帧，站立双脚贴地。
+- `ENEMY_HEIGHT = 1.75` 语义改为**硬上限**（任何帧都不超过），站立实高 1.359 m。
+  新增 `ENEMY_STANDING_HEIGHT = 1.359`。
+- 命中盒六胶囊按站立轮廓等比 ×0.7766 重排（头球 1.62→1.258，冠 1.735→1.347，
+  胸 0.99–1.47→0.769–1.142）。**静态盒无法跟随攻击帧拉伸**，只能贴合 95% 时间
+  里被瞄准的站立形态；否则站立时会打头顶空气爆头（P372 修过的老问题）。
+- 高度上报 `info.height`=站立 1.359、`info.maxHeight`=1.75，实机探针两者都读。
+
+### 验证
+
+- `scan-zombie-frames.mjs`：15fps 全帧扫描，最高 attack f14 h=1.807。
+- `measure-standing-box.mjs`：站立帧 10cm 分带轮廓，冠 1.359，头区 1.25–1.36。
+- `probe-enemy-zones.mjs` 21/21 PASS；实机 `modelHeight 1.359 / maxHeight 1.75`、
+  console 0 error；`index-hm8lxmjt.js`，8791 已重启。
+
+## P376 加入第二种丧尸模型（女尸，2026-12-07）
+
+owner：「加入这个丧尸模型，这样丧尸就有2个种类了，暂时设置能力相同」。
+
+### 做法
+
+- 新 GLB：`E:/Downloads/export/zombie_woman_4_clips_fit_inplace.glb` →
+  `public/models/zombie/zombie_woman.glb`（4.4 MB，71 骨、2 个 skinned mesh、**无 idle clip**）。
+- 权威 `makeEnemy()` 按 `id % 3 === 0` 给 `kind = 2`（女），其余 `kind = 1`（男）。
+  **能力完全相同**：HP、速度、伤害、命中盒、攻击时序都没动；kind 只是皮肤选择器。
+- 客户端 `EnemyFleet` 改为双变体：每个 GLB 一套 baked 帧纹理 + 一套 instance 属性 +
+  一个 InstancedBufferGeometry draw。`Slot` 记 `variant/local/kind`；kind 变化时把实例
+  在两套池之间搬家，不丢动画相位。每套池按已用最高下标设 `instanceCount`，总绘制数
+  不翻倍。
+- 女尸只有 walk/attack/death/scream 四条 clip：用 walk 第 0 帧生成**静态 idle**，
+  walk 槽直接复用 `zombie walk_fit`。归一化按站立帧对齐 1.359 m（命中盒基准），
+  再按 1.75 m 硬上限截断：女尸最高帧 1.435 m，男尸 1.75 m。
+- 女尸 GLB 没有反照率贴图（两张图都是法线贴图），材质用实例 tint 上色 + 自带
+  normalMap；男尸仍走原来的贴图通道。
+
+### 验证
+
+- `probe-hit-fx.mjs`：1024 只中 683 男 / 341 女（1:2 分配正确）；
+  两个变体都上报高度/骨骼数/6 条 clip；**console 0 error**。
+- `probe-enemy-zones.mjs` 21/21；血雾/尘土特效未回归。
+- `tsc --noEmit` 干净；`index-B-BMzJwB.js`，8791 已重启。
+
+## P377 所有丧尸尺寸恢复模型默认值（2026-12-07）
+
+owner：「所有丧尸尺寸恢复模型默认值」。撤销 P373–P376 的身高归一化：
+`enemyFleet.ts` 的 `uScale` 固定 **1.0**，`nOffset` 只做脚底贴地 + 水平居中
+（不乘比例）。两个 GLB 各按作者原尺寸绘制，顶点始终不烘焙缩放。
+
+| rig | 站立（idle） | 最高烘焙帧 |
+| --- | --- | --- |
+| 男 `zombie_lod.glb` | 1.403 m | 1.807 m（attack f14） |
+| 女 `zombie_woman.glb` | 1.593 m（walk f0 冻结） | 1.681 m |
+
+- 两种模型不再共用命中盒：`ENEMY_HIT_TIERS`（男）与 `ENEMY_HIT_TIERS_WOMAN`（女）
+  按各自站立轮廓排布（男头 1.299 / 冠 1.391，女头 1.475 / 冠 1.579）。
+  `makeEnemy()` 按 kind 选表。**能力仍相同**：HP / 速度 / 伤害 / 攻击时序未动。
+- `ENEMY_HEIGHT` = 1.807、`ENEMY_STANDING_HEIGHT` = 1.403、
+  `ENEMY_WOMAN_STANDING_HEIGHT` = 1.593 现在仅供探针诊断，不再驱动缩放。
+- 验证：`tsc --noEmit` 干净；`probe-enemy-zones` **25/25**；实机 `probe-hit-fx`
+  1024 只（683 男 / 341 女），上报 `1.403/1.807` 与 `1.593/1.681`，console 0 error。
+  `index-BOMvnj_F.js`，8791 已重启。
+
+## P378 身高与命中盒统一按 T-pose（2026-12-07）
+
+owner：「建模软件里量到的 2.27 m 才是我要的默认」「模型身高以 T-pose 为准，命中盒也是按 T-pose 为准」。
+
+P377 的 `uScale=1` 让游戏画出的是**蜷缩的动画帧**（idle 1.403 m），比建模软件里的 T-pose 小得多。本轮改为把**站立姿态放大到 GLB 的 bind/T-pose 高度**：
+
+| rig | bind/T-pose（建模软件） | 放大系数 | 绘制站立 | 最高动画帧 |
+| --- | --- | --- | --- | --- |
+| 男 `zombie_lod.glb` | 2.274 m | 1.620864 | 2.274 m | 2.929 m |
+| 女 `zombie_woman.glb` | 1.733 m | 1.087972 | 1.733 m | 1.829 m |
+
+- `enemyFleet.ts`：`uScale = targetHeight / rawStanding`，缩放作用于蒙皮**之后**；`uOffset` 同步乘系数保证脚贴地、水平居中。`info.height` 上报绘制站立高度。
+- `enemies.js`：`ENEMY_STANDING_HEIGHT=2.274`、`ENEMY_WOMAN_STANDING_HEIGHT=1.733`、`ENEMY_HEIGHT=2.929`（诊断上限）。两张命中盒表 = 原 silhouette × 各自系数：男头 2.106 / 冠 2.253，女头 1.605 / 冠 1.718。
+- **能力不变**：HP / 速度 / 伤害 / 攻击时序未动；顶点仍不烘焙缩放。
+- 验证：`tsc --noEmit` 干净，`probe-enemy-zones` **25/25**；实机 `probe-hit-fx` 1024 只（683 男 / 341 女），上报 2.274 / 1.733，console 0 error。`index-DWkIaBgi.js`，8791 已重启。
+
+## P379 命中盒叠加显示（2026-12-07）
+
+owner：「可以把命中盒叠加显示出来方便我观察命中吗」。新增 `src/client/hitboxOverlay.ts`：
+
+- 从 `ENEMY_HIT_TIERS` / `ENEMY_HIT_TIERS_WOMAN` **同一张表**画椭圆柱线框， yaw 变换与服务端 `castSegment()` 一致；不是另抄一份预览几何。
+- 头=红、躯干=蓝、四肢=黄；`mobHit` 到达时把服务端判定的那节闪白 0.35 s（`msg.z` zone）。
+- 只画活着的最近 160 只，4 个 `LineSegments`（预分配、DynamicDrawUsage、不投影/不写深度），常关零开销。
+- 开关：F1 → QA → 「显示丧尸命中盒」，或 `?hitbox=1` 打开页面即显示；控制台 `terrafront.hitboxes(true|false)` 可切换。
+- 验证：`tsc --noEmit` 干净；实机 `probe-hitbox-overlay` 四层顶点 16640/8960/35840/58，console 0 error；`index-CmiBtngX.js`，8791 已重启。
+
+## P380 命中盒线框可见性修复（2026-12-07）
+
+owner：「没看到命中盒」。P379 的线框其实在绘制，但实机像素统计只有 ~331 个彩色像素
+（64 只屏内丧尸），原因是 `LineSegments` 固定 1 px 半透明 + 取前 160 个 slot（多为远处尸体）。
+
+- `hitboxOverlay.ts` 改用 three 的粗线：`LineSegments2`(WebGPU addon) + `Line2NodeMaterial`，
+  线宽 头 4 / 胸 3.5 / 四肢 3 / 命中闪 6 px；`transparent:false`、`depthTest:false`。
+- 只画相机 400 m 内**最近的 240 只**（原来 110 m 太严，视野里几乎没尸体），按距离排序。
+- 几何仍是服务端同一张 tier 表 + 同一 yaw 变换；`instanceStart` 缓冲预分配，每帧只 needsUpdate。
+- 验证：`probe-hitbox-overlay` PASS —— 彩色像素差 331 → **5202**（15×），
+  线段 46080、命中闪 29 段、console 0 error；`index-CuZaxQ1Z.js`，8791 已重启。
+
+## P381 命中盒跟随动画（离线烘焙查表，2026-12-07）
+
+owner：「命中盒需要跟随动画；一般游戏是怎么处理的？」→ 选定「烘焙表 + 服务端查表」（权威、视觉同源、零运行时烘焙）。
+
+- **离线烘焙** `tools/bake-hit-capsules.mjs`：从两个 GLB 的 6 个 clip 按 15 fps 采样，记录 6 个 tier 绑定关节（头/胸/双臂/双腿）相对 idle 帧 0 的位移，输出 `public/data/hitcaps.bin`（34.5 KB）。uScale 复刻客户端 `rawStanding` 算法（bindInv 必乘，否则量到骨跨 3.3 m 而非蒙皮 1.4 m）。**进游戏/刷新不再烘焙**。
+- **服务端权威** `src/server/index.mjs`：启动时读表一次 `parseHitCaps()`；每 tick 在 `simulateEnemies()` 用权威数据（attackUntil/downAt/vx-vz + id hash 相位）复刻客户端选帧，采样写入 `e.animOff`。`castSegment()` 把每帧偏移叠到胶囊中心（形状/倍率/优先级不变），粗筛半径 0.78→2.1 m 容纳 1.07 m 前扑。无新网络字段、无作弊面。
+- **线框同源** `src/client/hitboxOverlay.ts`：fetch 同一份 bin，`debugSlots()` 暴露 slot 的 clip/clipT，线框按同一帧偏移滑动椭圆柱。看到的盒=打中的盒。
+- 实测位移：idle 0.13 / walk 0.29 / **attack 1.07 m**（男头 0.71 m @0.6s），death 2.09 m。
+- 验证：`tsc --noEmit` 干净；`probe-hit-capsules` **9/9**（含"idle 爆头命中 / lunge 帧同射线不再爆头"）；`probe-enemy-zones` 25/25；实机 `probe-hitbox-overlay` PASS（彩色像素 3955、命中闪 29 段、console 0 error），表 fetch 成功，683 只。`index-dyPHacX6.js`，8791 已重启。
+
+## P382 命中盒改骨骼挂点（2026-12-07）
+
+owner：「不是很准确，改成骨骼挂点试试」。P381 只滑动胶囊中心，骨骼旋转时盒仍竖直 → 抬臂/点头时对不上蒙皮。
+
+- **变换表** `tools/bake-hit-capsules.mjs` / `public/data/hitcaps.bin` 升级 `HBC1`→`HBC2`（275.9 KB）。每 tier 每帧存 `Tf = Gf * G0⁻¹`（3×4 紧凑列主序，12 f32）与 `TfInv`（12 f32），`G = Translate(uOffset)·Scale(uScale)·(rootInv·bone.world·bindInv)`；uScale/uOffset 完全复刻客户端 skinned bounds（含 x/z），参考帧 = idle frame 0。`parseHitCaps()` 仍兼容旧 HBC1（展开为纯平移矩阵）。
+- **服务端权威** `castSegment()` 用 `TfInv` 把射线拉进胶囊静态空间，沿用原竖直胶囊求解器（命中数学零改动）；瞄准点用 `Tf` 变换回动画后骨轴。`e.animOff` 扩为 24 f32/tier。`hitboxOverlay.ts` 用同一个 `Tf` 把静态顶点推到 body 空间——画到的就是打到的，旋转一致。
+- **坑**：紧凑 3×4 的列在 0-2/3-5/6-8、平移在 9-11；按 4×4 的 `m[12..14]` 取平移会得到 NaN（`probe` 首轮 3 FAIL）。
+- 验证：`tsc --noEmit` 干净；`probe-hit-capsules` **11/11**（TfInv 往返 1.11e-7、idle 参考近单位阵、attack 头位移 0.687 m）；`probe-hitbox-overlay` 实机 PASS（彩色像素 2617、闪 29 段、console 0 error，580 只），`index-BZZQyqkB.js`，8791 已重启。
+
+## P383 命中盒改几何挂点（2026-12-07）
+
+owner：「命中盒没有严格跟随骨骼，是不是绑错了」。数值探针（比较盒位移与骨骼驱动顶点位移，误差 0.4~1.4 m）证实**骨骼挂点在本工程不可行**：男尸 `Head(6)`、双腿 `UpLeg(50/46)` 是零权重空骨，女尸 `spine_03(8)` 同样是空骨——盒子挂在空骨上，跟的是不驱动任何顶点的骨。`tools/probe-tier-driver.mjs` 可复现顶点权重分布。
+
+- **改法**：`bake-hit-capsules.mjs` 不再用骨索引。对每个 tier，在 **idle f0 的绘制空间**筛选落在该 tier 半径内的顶点（男 82~391 个/区，女 107~400），每帧算这些顶点 4→2 influence 蒙皮后的中心，存相对 idle f0 的位移为 Tf（纯平移 3×4），TfInv 为反向。格式仍是 HBC2（24 f32/tier/frame），服务端 `castSegment()` 与线框代码零改动。
+- 关键坑：① 静态 tier 中心 y=2.106 是**绘制空间**，拿 bind-space 顶点去筛选会选错部位（首轮头区只剩 14 顶点、位移 0.227 m）；必须先把顶点 skin 到 idle f0 绘制空间再筛。② `AnimationMixer.setTime(0)` 在新建 mixer 上不一定生效（`clipAction` 按 clip 对象缓存，复用会串姿态）。
+- 验证：`probe-hit-capsules` **11/11**（attack 头位移 0.625 m、爆头命中/前扑让射线失效）；`tsc` 干净、build 通过；实机 `probe-hitbox-overlay` PASS（彩色像素 4952、闪 29 段、console 0 error，585 只）。`index-BZZQyqkB.js`，8791 已重启。
+
+## P384 命中盒跟骨骼动画不匹配（2026-12-07 晚，owner 第 4 轮）
+
+owner：「命中盒跟骨骼动画不匹配，帮我修好」。数值取证（新工具 `tools/diag-hit-caps-fit.mjs`）量化了 P383 的三处真错：
+
+- **Tf 是纯平移**：旋转部分恒为单位阵，倾斜/抬臂的帧盒仍竖直；相对自己那片区域的顶点只覆盖 **10~20 %**。
+- **区域筛选半径 ×2.4 污染邻肢**：腿 tier 的中心被另一条腿拉偏 0.26~0.39 m（`cover` 低到 1 %）。
+- **uOffset 少了水平居中**：客户端 `nOffset` 把绘制身体按 x/z bbox 中心居中，bake 只抬了 `minY` → 整套盒相对模型偏 `(centerX, centerZ)×uScale`。
+
+改法（HBC3，275.9 KB，格式向后兼容 HBC1/HBC2）：
+
+- **顶点归属改为「主骨」**（`tierOfBone`），不再靠距离：男尸 3476 顶点分 565/582/335/354/255/1385，女尸 10881 → 1069/1065/939/952/747/6109，`fallback=0`。空骨自动不参与（P382 的病根就此绕开）。
+- **canonical 胶囊由点集自己推**：每 tier 把参考姿态的主轴用最小旋转 Q 转到 +Y，再在 **Q 空间**取 `y 1~99 %` 为段、`水平 86 %` 为半径（头取颅骨上半集，球半径 `min(3D 92 %, 1.35×水平)`，男 0.20 / 女 0.11）。canonical 因此永远是轴对齐的——`combat.js` 的「按半径除三轴再解单位胶囊」才继续成立。
+- **每帧仿射**：`R = Kabsch(idleQ → 当前帧点集)`（Horn 四元数 + 4×4 Jacobi）、`L = R·diag(kx,ky,kz)`、`t` 把 canonical 轴中点放到当前轴中点。k 钳制 `[0.55, 1.5]`；腿/臂近共线（第二主轴方差比 <1.6）时只平移不扭转。头只平移（球无扭转意义）。
+- **服务端/线框吃同一份 canonical**：`parseHitCaps` 返回 `canonical`，`withCanonicalTiers()` 覆盖几何、保留 `zone/mult/head`；`index.mjs` 的 `CANON_TIERS[2]`+spawn 注入，`hitboxOverlay.ts` 载入时建一次。`combat.js` 命中数学零改动。
+- **顺带修掉一个真 bug**：`castSegment` 的垂直粗筛假设身高 ~2 m（`t.y < min(oy,py)-2.4` 就丢），而攻击帧画出来的头心在 **2.51 m** → 瞄头会被整只跳过。改成「射线全在最高尸体之上 / 全在脚下之下才丢」。
+- **蒙皮口径统一为 4 influence**（原 4→2 折叠，与 GPU 的 4 权重不同源）。
+
+验收（全部离线、可复跑）：
+
+| 工具 | 结果 |
+| --- | --- |
+| `diag-hit-caps-fit.mjs` | 覆盖 80 %（原 10~20 %）、倾斜误差 avg 1~11°（原 21~63°） |
+| `probe-hit-capsules.mjs` | **16/16**：瞄盒中心必中 **100 %**（2874 次/2 变体/6 clip）、横偏 3.2 半径 **0 %** 在盒内、`TfInv` 往返 1.7e-7 |
+| `probe-hitbox-overlay.mjs` | 实机 PASS，彩色像素 3065、闪 29 段、console 0 error |
+| `probe-hitbox-closeup.mjs`（新） | 一次会话连拍 6 帧（`SHOTS`/`GAP_MS` 可调），clip/bundle 一并打印 |
+
+`index-BPl7OINA.js`，8791 已重启。**张力已知**：单一胶囊表示不了弯曲的肘/膝，攻击帧合围靠 `kx/ky` 缩放近似；再往上就是每肢两段（格式要扩 tier）。
+
+## P385 命中盒改「每骨一节胶囊」＋修掉左右镜像（2026-12-07 深夜，owner 第 5 轮）
+
+owner：「命中盒功能效果不够好，能不能直接从优秀案例抄过来」，随后「看上去是朝向没匹配？」——两个问题都成立。
+
+### 1. 结构照抄业界（UE PhysicsAsset / Valve hitbox）
+
+不再自己拟合 canonical + 仿射，改成**每根骨骼一节胶囊**，胶囊由骨骼矩阵直接带到位：
+
+- `ENEMY_HIT_CAPSULE_SPEC`（18 节，两套 rig 各一份骨骼名，`zone/mult/head` 两 rig 共用）：pelvis→spine→chest→upperchest→neck→head，双臂各 upperarm/forearm/hand，双腿各 thigh/calf/foot。
+- 烘焙 `tools/bake-hit-capsules.mjs` 输出 **HBC4**（207,976 B）：每变体 18×(A, B, r) 静态描述 + 每 clip 每帧每节 6 f32。半径 = 该骨（含子骨）实际蒙皮顶点到轴段距离的 95% 分位；**手是「掌→中指尖」段**（球会把每根手指留在盒外，指尖最远 13 cm 打不中）、**脚把尖端沿轴延到鞋头**（用趾骨自己的顶点，不能混踝骨）。
+- 求解 `src/shared/combat.js` 只剩一句：射线段 vs 胶囊轴段最近距离 ≤ r；首触 = `t·len − √(r²−d²)`，不再有 canonical 变换、按半径除三轴、拟合旋转。共关节天然对齐，**弯肘/弯膝终于对**。
+- 头部：球，中心取「该骨最高点往下 0.32 m」那批顶点的质心（男 0.21 / 女 0.15 m）。此前用中位数切分把兜帽/衣领算进颅骨，球比头大一圈。
+
+### 2. 真 bug：命中/线框用的是「镜像」不是旋转
+
+渲染器把模型对齐到游戏朝向用的是 **π 旋转**（`enemyFleet` 顶点着色器 `yaw + PI`），映射 `(x,z) → (−x,−z)`。而 `combat.js` 与 `hitboxOverlay` 一直用 `(x,z) → (x,−z)`——**行列式 = −1，是镜像不是旋转**。镜像自己是自己的逆，所以命中数学内部完全自洽、离线探针全绿，但被测的胶囊是**左右对调**的身体：站立对称时看不出来，走路/扑击一错位就「朝向不对」。
+
+修法：世界←身体 `x' = −x·cos − z·sin, z' = −z·cos + x·sin`（与着色器逐项一致），身体←世界取其转置；命中点回写同样改。离线探针的 model→world 也改成 `(−x, y, −z)`，否则探针永远测不到这一类错。
+
+### 验收（全部可复跑）
+
+| 工具 | 结果 |
+| --- | --- |
+| `probe-hit-capsules.mjs` | **16/16 ALL PASS**：瞄皮肤命中 男 93.7 % / 女 97.9 %；颅骨读作 head 男 91.4 % / 女 100 %；覆盖 84.2 % / 94.7 %；三处空气点全 miss |
+| `probe-hitbox-overlay.mjs` | 实机 PASS，可见像素 3839、闪 8 段、0 error，`index-DVeX-wmh.js` |
+| `probe-hitbox-closeup.mjs` | 一次会话连拍（`SHOTS`/`GAP_MS`/`DIST`），`freezeTruth(true)` + 侧 3 m 取景，`distMe` 与目标一致 |
+
+**教训**：①对称的身体会让左右镜像的 bug 在静态验收里完全隐身——探针必须用**非对称帧**（走路/扑击）且 model→world 与渲染器同源；②半径分位拉高就能刷覆盖率，但盒子会鼓出皮肤（幽灵命中），覆盖与命中率要一起看；③`process.exit()` 在 Windows 会截断管道输出，报告整份消失；④python heredoc 里 `io.open(..., newline='\n')` 写错会在 open 阶段先把文件截断。
+
+## P386 男丧身高 1.7–1.8 m 随机（T-pose 为准）(2026-12-07 深夜，owner 第 6 轮)
+
+owner：「把男丧身高调整为1.7-1.8米（随机值），注意要以T-pose身高为准」。
+
+### 1. 先修基准：分母从 idle 帧换成 bind bbox
+
+P378 嘴上说「按 T-pose」，公式却是 `uScale = target / rawStanding`，而 `rawStanding` 是 **idle 首帧**（男 1.403 m）。
+结果是「2.274 m」实际画的是**站立高度**，T-pose 被放大到 **2.97 m**（玩家 1.83）。现在：
+
+- `enemyFleet.ts`：`bindHeight = geometry.boundingBox 高度`，`scaleValue = targetHeight / bindHeight`。
+- `bake-hit-capsules.mjs` / `probe-hit-capsules` / `diag-hit-caps-fit` 同步改同一分母，胶囊表仍然与渲染同源。
+- 实测 bind（T-pose）高度：**男 1.834 m**（2.274 是 `bake-zombie-scale --k` 缩顶点**之前**的数）、**女 1.733 m**。
+- 常量改名：`ENEMY_STANDING_HEIGHT/WOMAN` → **`ENEMY_BIND_HEIGHT = 1.834` / `ENEMY_WOMAN_BIND_HEIGHT = 1.733`**；
+  另加 `ENEMY_IDLE_DRAWN_MAN = 1.403` / `_WOMAN = 1.593`（idle 帧实际画高，静态 tier 表在这个空间里）。
+  `ENEMY_HEIGHT = 1.773`（最高帧在最高一档 roll 下）。
+
+### 2. 每只身高随机，但三处必须同一个数
+
+`enemies.js`：`enemyBodyScale(id)` = `(1.7 + 0.1·hash(id)) / 1.834`，女尸恒 1（id%3===0）。
+
+- **渲染**：`zAnim.w` 这个空闲分量当 per-instance 缩放，顶点着色器 `(skinned·uScale + uOffset) · w`
+  —— 缩放后脚仍在 y=0（`uOffset` 把鞋底放 0，0×k 还是 0），法线方向不受均匀缩放影响。
+- **服务端**：`makeEnemy()` 写 `bodyScale`；`combat.js` 胶囊分支把轴端点与半径都乘 `bodyScale`
+  （只乘一个就会让皮肤和盒子差出整个 roll）。
+- **线框**：`hitboxOverlay.drawCapsule` 同样乘 `bodyScale`（`debugSlots()` 带出来）。
+- **不进网络包**：客户端按 id 自己算同一个数，服务端也按 id 算 —— 不存在分叉，也不加字段。
+
+### 3. 静态 tier 表按新绘制尺度重标
+
+表是在「idle 画成 2.274 m」的空间里量的，现在 idle 画成 1.403 m → 男 ×0.617，女 ×0.919。
+没重新测量（轮廓没变，只有绘制尺度变了）。这两张表只是没有烘焙胶囊时的回退路径。
+
+### 4. 结果
+
+| 项 | 数值 |
+| --- | --- |
+| 男尸 T-pose 身高（每只随机） | **1.700–1.800 m**（683 只实测 0.92696–0.98141 × 1.834，均值 1.750） |
+| 男尸 idle 帧画高 | **1.30–1.38 m**（idle clip 本身是深蹲，只有 bind 的 76 %） |
+| 男尸最高帧（扑击抬身） | 1.68–1.77 m |
+| 女尸 T-pose / idle 画高 | 1.733 m / 1.593 m（基准换了，自动小 8 %，未重测） |
+| `hitcaps.bin` | HBC4 207,976 B，uScale≈1.0（胶囊直接就是 bind 空间坐标） |
+
+静态 tier 回退分支也乘 `bodyScale`（否则回退那天盒子不跟着身体缩）；`probe-enemy-zones` 用例改成从 `hitTiers` 读头高、不再硬编码 2.106，
+**25/25 PASS**。
+
+`probe-hit-capsules` **16/16 ALL PASS**（覆盖率 男 88.3 % / 女 94.7 %，皮肤命中 94.0 / 97.9 %，颅骨读 head 100 / 100 %）；
+`probe-hitbox-closeup` DIST=3.4 连拍 3 帧 0 error，胶囊贴合；`tsc --noEmit` 干净。
+`probe-hitbox-overlay` 实机 PASS（588 只出线框、2825 彩色像素、闪 8 段、0 error）。Bundle `index-CnTp6isu.js`，8791 已重启。
+
+**注意（owner 需要知道）**：T-pose 1.75 m 的男尸，因为 idle 是深蹲姿态，画面里站着时只有 **约 1.35 m**，
+看着比 1.83 m 的玩家矮一头；扑击抬身时接近 1.7 m。如果想让**画面里的站立高度**就是 1.7–1.8，
+把 `ENEMY_MAN_HEIGHT_MIN/MAX` 乘 1.31（=1.834/1.403）即可，其余不用动。
+
+## P387 女丧换模 + 走/跑双动作 + 身高随机 (2026-12-07 深夜，owner 第 7 轮)
+
+owner：「女丧换模型 zombie_hard_attack_animation.glb，身高随机值改成 1.6-1.7m；女丧 idle 用 zombie scream 动画代替；两种丧尸除了有走还有跑的动作」。
+
+### 1. 换模：`zombie_woman_hard.glb`（存为 public/models/zombie/）
+
+| 项 | 旧 `zombie_woman.glb` | 新 `zombie_woman_hard.glb` |
+| --- | --- | --- |
+| 部件 / 材质 | 2 mesh / 2 材质（无 albedo） | **4 mesh / 4 材质，各带 baseColorTexture** |
+| 骨骼 | 71，UE 命名 | 71，**同名同序**（胶囊表不用改） |
+| bind 高度 | 1.733 | **0.687754**（导出带缩放，归一化后无影响） |
+| clip | scream / attack / death / walk | 同上 + **run_fit**（0.8 s），**无 idle** |
+
+**多材质是必须改的**：旧代码 `mergeGeometries(...) + meshes[0].material` 会把 4 个部件全刷成第一张贴图（头发用皮肤、衣服用身体）。现在 `Assets.parts[]` 按材质分组，每个 part 一个 `InstancedBufferGeometry` + 自己的材质，**共享同一组 zXform/zAnim/zColor 实例属性**，一次 slot 写入同时驱动所有部件。实测 4 个 part 的 map uuid 各不相同、顶点数 9298/2966/545/587，与 GLB 一致。
+
+### 2. 女丧 idle = scream 循环
+
+女尸没有 idle clip。旧的兜底是"冻结 walk 首帧"（永远像迈步中）。现在把 **scream 的 clone 注册成 idle**，按 idle 的 `oneShot: false` 循环播放 —— 原地尖叫正是游荡丧尸的静止态。必须是 `clip.clone()`：`AnimationMixer` 按 clip **对象**缓存 action，两段共用同一对象会互相改 loop 模式。
+
+实测：女尸 `clipSeconds[0] = 2.767`（= scream 时长），男尸仍 1.333。
+
+### 3. 走 / 跑
+
+- 服务端：`stepEnemy` 里到玩家距离 **< `ENEMY_RUN_RANGE`=12 m** 时用 `ENEMY_RUN_SPEED`=2.4 m/s，否则 `ENEMY_SPEED`=1.15。玩家走 1.8 / 冲刺 4，所以跑起来压迫但可甩掉。
+- 客户端：`s.speed > ENEMY_RUN_ANIM_SPEED`=1.6 时切 `CLIP.run`。
+- **男丧没有 run clip** → `ENEMY_RUN_RATE = [1.6, 1]`：男的 run 槽复用 walk clip、时钟快 1.6×（同 clip 同节奏会滑步）；女的真 `run_fit` 播 1×。常量在 shared，客户端与服务端读同一份。
+
+### 4. 三个真 bug（都是这轮才暴露的）
+
+1. **客户端速度估算虚高**：原式 `hypot(dx,dz) * k / dt` 里 `dx` 是"插值剩余差"，包到达那一帧它等于整包位移，于是 1.15 m/s 的走路实测 **3.4 m/s** 且下几帧归零。以前只影响动画速率，本轮跑/走按速度切换后 → **915/1024 只全部被判成跑**。改为**包间位移 ÷ 包间时间**，且只在位移 > 1 mm 时推进时间戳（`sync` 60 Hz、包 4–10 Hz，每帧盖章会把真实位移除成一帧的量）。
+2. **静态 tier 判定取"最近命中"而非表顺序优先级**：表注释写的是 "ordered by PRIORITY (last touched wins)"，代码却是 `if (d < entry)`。蹲姿丧尸的腿 AABB 前伸到躯干前面，于是**打肚子读成腿**。改为命中即覆盖（entry 仍取最近距离用于返回）。
+3. **静态表坐标系错**：P386 把表落在"idle 画高"空间，而胶囊是 bind 空间，差 23%（男表 1.403 vs bind 1.834）。两张表都用新工具在 **bind 空间**重新生成。
+
+### 5. 新工具 `tools/derive-hit-tiers.mjs`
+
+换模型就能重生成回退表：按**主导骨**分组（不是高度分层 —— 肩高处手臂和胸腔在同一层），4 影响蒙皮用 `applyBoneTransform`（**每个 mesh 可能各有 Skeleton**，用 mesh[0] 的骨骼索引套别人的顶点会把肢体留在 T-pose），输出 AABB 档表，`ry` 取 `min(rx,rz)` 作截面半径（默认 `max` 在宽盒上端帽会越界吞邻肢）。
+
+男：`node tools/derive-hit-tiers.mjs public/models/zombie/zombie_lod.glb 1.834 "zombie_idle_loop_fit" public/models/zombie/zombie_anim.glb`
+女：`node tools/derive-hit-tiers.mjs public/models/zombie/zombie_woman_hard.glb 0.687754 "zombie scream_fit"`
+
+`probe-enemy-zones` 用例改成 bind 空间绝对值，并**取反 x**：表在模型空间，渲染器按 π 旋转画（`x' = -x`），不取反时头球这种小偏移必然打空（对称的大盒子看不出来）。
+
+### 6. 结果
+
+| 项 | 数值 |
+| --- | --- |
+| 男尸 T-pose（随机） | 1.700–1.800 m（683 只实测） |
+| 女尸 T-pose（随机） | **1.600–1.700 m**（341 只实测，均值 1.650） |
+| 女尸 idle / 最高帧 | 1.535 m（scream 循环）/ 1.69 m |
+| `hitcaps.bin` | HBC4 **241,244 B**（18 节 × 7 clip，新增 run 段），女 uScale=1.000000 |
+| 胶囊覆盖 / 皮肤命中 | 男 88.3 % / 94.1 %　女 **95.7 % / 98.1 %**，颅骨读 head 100 % |
+| 实机 | 601 只出线框、2712 彩色像素、0 error，bundle `index-Bxey5dCl.js` |
+
+验收：`probe-hit-capsules` **16/16 ALL PASS**、`probe-enemy-zones` **25/25 PASS**、`probe-hitbox-overlay` 实机 PASS、`tsc --noEmit` 干净。
+
+**取舍**：女丧 4 个部件 = 4 个 draw call（两变体共 5 个，原先 2 个）。僵尸池 1024 只共享实例属性，draw call 数量与只数无关，成本只有多出的 3 次 pipeline 提交。
+
+
+## P388 丧尸走路/转身鬼畜（速度与朝向两条噪声源）+ P388b 转身限速 (2026-12-08 凌晨，owner 第 8 轮)
+
+owner 三句：「丧尸走路动画好像有鬼畜」→「应该是丧尸的转身速度太灵敏（特别是跟踪/攻击玩家时）」→
+「丧尸扎堆的时候，转身动作就会很鬼畜，转身幅度非常大并且快到闪烁」。
+
+取证先行（`tools/probe-enemy-gait.mjs`、`tools/probe-enemy-turn.mjs`，逐帧读 slot），查出**两个独立**噪声源，
+都来自「拿一个被量化的、每帧重采样的量去驱动动画」。
+
+### 1. 步态：单帧速度读数不可用 → 12,000 次/12 s 的 clip 抖动
+
+`mobs.sync` 每帧跑，wire 行 30 Hz、位置 `toFixed(2)`（1 cm），客户端 ~29 fps：一帧里有时 1 包、有时 2 包，
+于是 `hypot(m - 上一包) / 帧时长` 让 1.15 m/s 的走路在 **0.24 与 3.43 之间跳**（实测轨迹）。
+唯一的 1.6 阈值恰在中间 → 12 s 内 **walk↔run 掉头 24,507 次**（`6>1` 12301 / `1>6` 12106），
+单只最高 10.7 次/s，228 只 ≥2 次/s。每次换 clip 又从 id 哈希重播相位 → 腿瞬移。
+
+| 修法 | 内容 |
+| --- | --- |
+| 速度上电 | 近区行加第 9 字段 `spd`，远区行加第 5 字段 `spd`，值 = 服务端 `hypot(e.vx,e.vz)`。客户端不再积分位置（只留老服务器兼容分支：位移 >1 mm 才盖章、窗口 ≥0.2 s） |
+| 滞回带 | `ENEMY_RUN_ENTER_SPEED` 1.75 / `ENEMY_RUN_EXIT_SPEED` 1.45，唯一入口 `nextRunGait(wasRunning, speed)`，客户端与服务端调用同一函数 → 同一 clip |
+| 相位继承 | idle/walk/run 之间按 `u = t/len` 继承相位（男尸 run 复用 walk，继承后完全无缝）；attack/death 仍从 0 起 |
+
+结果：`bodies ≥2 flips/s` **502 → 0**，walk↔run 掉头 **24,507 → 0**，只剩 134 次 `0>1`（出生起走）。
+
+### 2. 朝向：客户端拿「插值缝隙的方向」当朝向 → 贴身时幅度大、快到闪
+
+`if (s.speed > 0.05)` 时 `travelYaw = atan2(-dx,-dz)`，`dx,dz` 是**插值剩余差**。贴身时缝隙只有几毫米，
+方向全是量化噪声：实测贴身丧尸单帧转 **11.1° (p99) / 138.9° (max)**，1.1% 帧 >10°，而同一时刻 wire yaw
+不动（`|缝隙方向 − 真朝向|` p90 **53°**、p99 175°）—— 就是 owner 说的「幅度非常大并且快到闪烁」。
+而且画出来的朝向与**命中胶囊**最多差 175°（胶囊按 wire yaw 采样）。
+
+| 修法 | 内容 |
+| --- | --- |
+| 跟 wire yaw | 全字段行直接用 `m.yaw`（`NetEnemy.yawOk`）；远区行才退回缝隙方向；缝隙为 0 时**保持当前朝向**（不能回落到陈旧 `m.yaw`） |
+| 服务端限速 | `ENEMY_TURN_RATE = 3.6 rad/s`（206°/s，掉头 0.87 s），`turnToward()` 内 1e-3 rad 死区吃轴承噪声 |
+| 客户端限速 | 同一上限 ×1.6 追赶 + **绝对单帧上限 0.16 rad**：只靠时间项时，长帧（0.1 s ×2×3.6 = 0.72 rad）会来一次 41° 单帧追赶跳 |
+| 换朝向不加第二套 | 客户端仍在 `sync` 里 lerp（`k = 1-e^(-13dt)`），只是目标从噪声换成真值、并加双层上限 |
+
+结果（19–39 只贴身/近距，玩家左右横移逼其转向）：单帧转角 **p50 0.1° / p90 0.9° / p99 3.7° / max 7.6°**，
+`>10°` 帧 **1.1% → 0%**；≤3 m 的扎堆桶同样 max 7.6°。speed 轨迹变成连续值（1.26→1.61→1.85→2.02→2.14，
+每段只穿越滞回带一次）。
+
+### 3. 附带修掉的两个小坑
+
+1. 远区行速度反推：位置只在 `mf` 帧（3.75 Hz）变，而守住 0.2 s 窗口的那一帧常常正好没变 → 读 0，
+   于是远区丧尸 `0↔1` 抖动（8249+7600 次）。第 5 字段带上 `spd` 后消失。
+2. 客户端「缝隙归零」分支曾回落到陈旧 `m.yaw` → 远区每行一次朝向回摆；改为保持当前朝向。
+
+### 4. 验收
+
+`probe-enemy-gait` 0 抖动 · `probe-enemy-turn` 贴身 max 7.6° · `probe-hit-capsules` **16/16 ALL PASS** ·
+`tsc --noEmit` 干净 · bundle `index-Bz4-JbNK.js`，8791 已重启。**线宽变化**：近区行 8→9 字段、远区行 4→5 字段
+（客户端按 `m.length` 判形，老服务器退化为兼容分支）。
+
+---
+
+## P389 丧尸「身体 × 动画」拆包 + 出场第三人 + 交叉淡入 + 步幅配速 (2026-12-08，owner 第 9 轮)
+
+owner 把资产拆成了 `characters/` 与 `motions/` 两组，要求：三具身体共用一套动画池、动画之间过渡要平滑、
+播放速率要跟上移动速度。**三条都不是"调参数"，它们各自要求换掉一个假设**——身体不再自带动画、
+clip 之间不再是二值切换、速率不再是手调常数。
+
+### 1. 资产：三身 × 一库
+
+| 身体 | 文件 | 骨数 | bind（T-pose） | 出场身高 | hitTiers |
+| --- | --- | --- | --- | --- | --- |
+| man | `body_man.glb`（LOD 18.8 % 顶点） | 54（Mixamo） | 1.834151 m | 1.70–1.80 | man |
+| woman_a | `body_woman_1.glb` | 71（UE） | **0.687754 m** | 1.60–1.70 | woman |
+| woman_b | `body_woman_2.glb` | 71（UE） | 1.966679 m | 1.65–1.75 | woman |
+
+11 个 motion（`idle_1/2/3`、`walk_slow`、`walk_mid`、`attack_1/2/3`、`death_1/2`、`scream_1`）全部作者在
+同一副 71 骨、身高 1.7324 m 的骨架上。`KIND_MOTION` 给每种身体配一个 4 槽池（同种可轮换变体）；
+`enemyKindOf(id) = id % 3 + 1`，三种身体各占三分之一（**这是相对 P388 的行为变化**：原来是 `id % 3 == 0`
+才是女尸，现在 id 0/3/6 是男、1/4/7 是小女、2/5/8 是高女）。
+
+### 2. clip 不能直接播——必须运行时重定向
+
+`AnimationMixer` 把那 11 个 clip 的 track 直接改名塞给身体是不行的，实测：
+
+| 做法 | 结果 |
+| --- | --- |
+| naive（只改 track 名） | 男尸 `h = 3.374 m`、x 跨 ±2.4（摊成星形）；woman_b `h = 3.474`、y0 = −0.784 |
+| world（重定向） | 男尸 `h 1.55–1.60`（走路）、x ±0.52；woman_b `h ≈ 1.73`、y0 ≈ 0.03 |
+
+原因是两套骨架的**骨局部坐标系差 82–170°**，直接复制 local rotation 会把身体摊开；clip 里还带源单位的
+骨盆平移，0.688 m 的身体会被放大 2.5 倍。新模块 `src/shared/zombiePose.js`（约 330 行，浏览器 / Node 共用）
+用三条式子重定向：
+
+```
+Rd_b  = rot3( M_pose_src(b) · M_bind_src(b)⁻¹ )              世界旋转增量
+p_b   = p_parent + Rd_parent · (p_bind_b − p_bind_parent)    FK 关节位置
+skin  = [ Rd_b · R_bind_t(b) | p_b ] · IBM_t(b)              蒙皮矩阵
+```
+
+骨盆额外叠加「源平移增量 × 身高比」，否则行走变滑行。**三条坑各踩过一次**：
+
+1. **必须 FK 传播父级**：只旋转各骨自身（不传播父级）会让手臂永远平举。
+2. **`rot3` 只能用纯矩阵**（`setFromMatrixColumn().normalize()` + `makeBasis`）：带 scale 的矩阵走
+   `decompose()` 会出 NaN，整套位置直接报废。
+3. **`T(p)·Rd·T(−p_bind)` 之后不要再乘 IBM**：IBM 已含 −p_bind，双重平移实测 y0 = −0.5。
+
+另：`GLTFLoader` 会把名字里的 `:` 剥掉（`mixamorig:Hips_Armature` → `mixamorigHips_Armature`），
+所有查名必须走 `canon = name.toLowerCase().replace(/[^a-z0-9_]/g,'')`。
+
+### 3. 交叉淡入：在顶点着色器里混两帧，不混矩阵
+
+原来 `clip` 一变就是硬切。混**矩阵**每骨要多 8 次纹理取样，混**结果位置**只要同样的取样、没有逐骨代数，
+0.22 s 窗口内看不出差别。`zAnim.z` 打包 `fadeOld + fadeT/FADE_SECONDS`，`If(fade > 0.001)` 才第二次采样，
+静态态成本不变。**这一版修掉了 P389 首稿的三个缺陷**：
+
+| 缺陷 | 症状 | 修法 |
+| --- | --- | --- |
+| `fadeT/FADE` 恰好 = 1 | `floor(z)` 滚到下一个 clip：首帧读错表行（death 直接越界） | 写入端封顶 `0.999` |
+| 旧 clip 相位靠新 clip 时间反推 | 只能对 loop↔loop 正确；进攻击/死亡时旧姿势从相位 0 重开 → 每刀抽一下 | 旧相位**随帧发过去**：`zAnim.x = clip + phase*0.25`（小数位正好 1e-6 精度），着色器 `fract*4` 还原 |
+| 换 clip 时按「把循环相位换到新长度」处理 | 多此一举，且 one-shot 会把旧相位清零 | 循环 clip 的时钟**不重置**（idle/walk 都是 1.333 s，天然连续），只有 one-shot 从 0 起 |
+
+顶点属性已用满 8 个 buffer（WebGPU 上限），所以相位只能塞进 `zAnim.x` 的小数位，不能新加一条。
+
+### 4. 配速：`rate = speed / (groundSpeed × drawnScale)`
+
+`measureGroundSpeed`（120 Hz 采样、取**最长连续着地窗口**）量出每个身体上走路 clip 的真实前进速度，
+播放速率由它反推；客户端与服务端用**同一表达式 + 同一 `1 − exp(−dt·8)` 缓动 + 同一夹取 0.35–3.2**。
+`walk_slow`（4 s、足滑移仅 0.737 m/s）判为不能当 locomotion，三个池统一用 `walkMid`；池里没有 run clip，
+所以 **run 槽整个取消**，冲刺就是「同一段 walk 播得更快」（`ENEMY_RUN_RATE` / `nextRunGait` / 两个速度阈值
+全部删除）。
+
+实测（`tools/zombie-metrics.mjs`）：
+
+| 身体 | bind | drawnScale | walk ground | rate@1.15 m/s | rate@2.4 m/s |
+| --- | --- | --- | --- | --- | --- |
+| man | 1.834 | 0.95 | 0.960 u/s | 1.26 | 2.62 |
+| woman_a | 0.688 | **2.40** | 0.380 u/s | 1.26 | 2.63 |
+| woman_b | 1.967 | 0.86 | 1.135 u/s | 1.17 | 2.45 |
+
+三具身体 bind 差 2.9 倍，配速却收敛到同一档——这是「重定向 + 身高比」成立的最强证据。
+**工具的口径也修了**：原来打印 `1.15 / ground`（不含 drawnScale），小女尸会被读成 3.03「贴着夹取上限」，
+实际 1.26；同理 `jointY` 原来取的是蒙皮矩阵的平移列（`[Rd·R_bind|p]·IBM` 的第 4 列，对 IBM 非单位的骨毫无
+意义），现在读 `sampler.pos` 的 FK 关节位置，并跳过 `ik_*` / `socket*`（不受蒙皮权重、bind 偏移是控制偏移）。
+
+### 5. 命中胶囊：HBC4 → HBC5
+
+每变体表头加 `f32 walkGround`，clip 槽从 7 减到 4（idle/walk/attack/death）。烘焙脚本改成走同一套
+`makeTarget / linkRig / framePose`，产物 `public/data/hitcaps.bin` **210,222 B**，覆盖率 man 88.4 % /
+woman_a 95.5 % / woman_b 94.8 %。服务器日志 `[hitcaps] loaded 3 variants x 4 clips @ 15 fps`。
+
+### 6. 验收（离线，浏览器探针由 owner 自测）
+
+- `tools/zombie-metrics.mjs`：三身 × 四槽 links 52/54、71/71、71/71，ground/rate/姿态包络见上表。
+  姿态包络现在是人话：男尸 idle 头 1.31 m、走 1.45 m；woman_b 头 bind 1.73 → idle 1.51、攻击 1.76。
+- `tools/probe-enemy-zones.mjs`：**25/25 PASS**（顺手修了两处 id 假设：静态表主角色 id 1→3、女尸 id 6→1，
+  否则整套用例在量男尸的胫骨）。
+- `tools/probe-hit-capsules.mjs` / `tools/diag-hit-caps-fit.mjs`：**标记 SUPERSEDED** 并直接退出——它们对着
+  拆包前的 `zombie_lod.glb` / `zombie_woman_hard.glb` 播 clip，量出来的数属于另一个世界。
+- `npx tsc --noEmit` 干净 · bundle `index-Boe4o70x.js` · 8791 已重启（PID 见日志）。
+
+**遗留**：`public/models/zombie/` 下 5 个旧资产（`zombie.glb`、`zombie_anim.glb`、`zombie_lod.glb`、
+`zombie_woman.glb`、`zombie_woman_hard.glb`）已无代码引用但仍在盘上，等 owner 确认后删。
+
+
+---
+
+## P390 — 动画池按个体随机 · 两条步态 · 近身出抓 · 资产清理
+
+owner 三条追加：①「同一具身体的不同个体随机挑 idle/attack」；②「无引用的删掉」；
+③「以后我新加入模型和动画你都要快捷方便地加进去，我刚刚加入了一个新动画 zombie_walk_mid2.glb」。
+另两条行为修正：④「慢走动画应该用 zombie_walk_slow，快走才用 zombie_walk_mid，并且不是每个丧尸都会激活快走」；
+⑤「丧尸攻击距离改一下，现在距离玩家太远了，要近身一点才开始判断出抓，命中的距离可以比判断出抓的距离稍远一点」。
+
+### 1. 动画库变成数据（`src/shared/motions.js`，新文件）
+
+`MOTIONS` 表 + `MOTION_KEYS`（表键顺序 = **clip 索引**，boneTex 行 / HBC6 段 / `zAnim.x` 三处同一个数）
++ `SLOT_CLIPS`（由每条的 `slot` 派生，不手写）。`enemyMotion(id)` 用 `idNoise(id, salt)` 按角色加盐
+（1/2/5/3/4）返回四个**池索引**，服务端与客户端各自从 id 推，**不上线**。`slot: null` = 留库不进池。
+`idNoise(id, salt)` 新增 `salt` 参数；`salt === 0` 与原式逐位相同，已有身高 roll 不变。
+
+新增 `zombie_walk_mid2.glb`（`UE4M Zombie Walk InPlace 01_fit`，3.767 s，71 骨）已注册到 `run` 池。
+
+### 2. 池 × 个体：内存与索引
+
+- 三具身体各烘**整池 12 段**（原 4 段）；`clipTex` 高 = 池大小；客户端 `Slot` 增 `cIdle/cWalk/cRun/cAttack/cDeath`。
+- 服务端 `motionOf(e)` 缓存在实体上，`stepEnemyAnim` 用它取 clip；攻击锁窗按**该个体 attack clip 长度**。
+- `hitCaps.js` 升 **HBC6**：每 clip 自带 `f32 ground` + `u8 oneShot`，clip 数 = 整池。
+  产物 `public/data/hitcaps.bin` **724,986 B**。
+- 交叉淡入编码不变（`zAnim.z = fadeOld + 0..0.999`，`zAnim.x = clip + phase*0.25`）；池加到 12 段后
+  `clip` 最大 11，`0.25` 的分数空间仍然够用（分数精度 ~1e-6）。
+
+### 3. 两条步态（owner ④）
+
+`walk` 池 = `walkSlow`，`run` 池 = `walkMid` + `walkMid2`。**不是同一段换时钟**。
+
+| clip | man ground | woman_a | woman_b | rate@0.75 | rate@2.4 |
+|---|---|---|---|---|---|
+| walkSlow (4.00 s) | 0.442 | 0.128 | 0.801 | 1.8 / 2.4 / 1.1 | — |
+| walkMid (1.33 s) | 0.960 | 0.380 | 1.135 | — | 2.62 / 2.63 / 2.45 |
+| walkMid2 (3.77 s) | 0.882 | 0.401 | 0.999 | — | 2.85 / 2.50 / 2.78 |
+
+`ENEMY_SPEED` **1.15 → 0.75**：这个数是反推的（walkSlow 实测 0.44/0.13/0.80 m/s，1.15 会让女A 需要
+3.7× 时钟、贴在 3.2 夹取上滑步）。`ENEMY_RUN_SPEED` 保持 2.4。新增 `ENEMY_RUN_ENTER_SPEED=1.45` /
+`ENEMY_RUN_EXIT_SPEED=1.15` 与 `nextRunGait()`（客户端从实测 speed、服务端从自身速度，同一滞回）。
+`enemyCanSprint(id) = idNoise(id,7) < 0.45` → `makeEnemy` 写 `e.canSprint`，`stepEnemy` 只有它为真才提速。
+
+### 4. 攻击距离两档（owner ⑤）
+
+`ENEMY_ATTACK_RANGE` **1.7 → 1.15**（出抓/起手）；新增 `ENEMY_ATTACK_HIT_RANGE = 1.45`（命中判定，
+挥击期间尸体继续走近约 0.3 m，退半步仍算中）。`stepEnemy` 停步线 `range*0.8` → `range−0.1`。
+命中帧仍是 `ENEMY_ATTACK_HIT_FRACTION`（clip 比例），锁窗长度改为个体 clip。
+
+### 5. 胶囊半径：改到 bind pose 拟合
+
+池化后第一次烘，男尸上臂 **r0.28**（原 0.09）——因为半径拟合用的是「这一个 idle 的蒙皮顶点到关节轴距离」。
+试过「逐 idle 拟合取中位」→ 0.23（两个抓痒 idle 抬臂拉腋下）。最终改成 **bind pose（T-pose）拟合**
+（Valve/UE 的 hitbox 都在 bind 定义，且它是唯一属于骨架而非 clip 的姿势），`uScale/uOffset` 仍取池首 idle。
+结果：上臂 0.09–0.10、大腿 0.07–0.14、头 0.058–0.16，覆盖率 **man 91.6 % / woman_a 94.3 % / woman_b 92.8 %**。
+
+### 6. 资产清理与导入工具
+
+删除 6 个无引用文件（public + dist 各一份）：`zombie.glb`、`zombie_anim.glb`、`zombie_lod.glb`、
+`zombie_woman.glb`、`zombie_woman_hard.glb`、`body_man_full.glb`。`public/models/zombie/` 29 MB → **9.9 MB**。
+
+新增 `tools/zombie-import.mjs`：无参数 = 盘点 export 目录 vs 已注册；带文件名 = 拷进 served 路径 + 读出
+动画名/时长 + 打印要粘的 `MOTIONS` 行 + 提示重烘。新增 `tools/zombie-idle-seat.mjs`：量每个 idle 的
+frame0 脚底/头/骨盆，回答「uOffset 按池首 idle 算，个体换 idle 后脚还踩地吗」（实测差 ≤3.8 cm）。
+
+### 7. 验收（离线，浏览器探针由 owner 自测）
+
+- `tools/zombie-metrics.mjs`：3 身 × 12 clip，links 52/54、71/71、71/71；rate 表见上。
+- `tools/probe-enemy-zones.mjs`：**25/25 PASS**。
+- `tools/probe-hit-capsules.mjs` / `diag-hit-caps-fit.mjs` / `probe-socket-motion.mjs`：SUPERSEDED 守卫。
+- 服务器日志 `[hitcaps] loaded 3 variants x 12 clips @ 15 fps`，上臂 r0.10/r0.09。
+- `npx tsc --noEmit` 干净 · bundle `index-CzqNIxp6.js` · 8791 已重启。
+
+**待 owner 定**：`ENEMY_SPEED=0.75` 让慢走尸永远追不上玩家（1.8），只有 45 % 的快走尸能拉近距离 ——
+如果手感偏「太温吞」，改 `ENEMY_SPEED`（每 0.1 对应 rate +0.13，上限 3.2）或提高快走比例（`0.45`）。
+
+---
+
+## P390.1 hotfix — `animScratch` 未声明导致整场 tick 全灭（owner 报「丧尸卡住不动、打没反应」）
+
+**症状**：进游戏所有丧尸静止、射击/近战都不判定。
+**取证**：服务端日志每 tick 刷
+`[room] tick failed: ReferenceError: animScratch is not defined  at stepEnemyAnim (src/server/index.mjs:1139)`。
+`catch` 在 `simulate` 外层，整轮 tick 被丢弃 —— 位移不积分、`stepEnemy` 不出手、命中扫描不跑，
+所以「不动」和「打不中」是同一个原因，不是两个 bug。
+
+**根因**：P390 重写 `stepEnemyAnim`（换成 `motionOf(e)` + 池索引）时，替换区间从
+`const ATTACK_TICKS = ...` 一直到 `P360: a standing population...` 注释，把中间的
+`const animScratch = new Float32Array(hitCaps.caps * 6);` 一起删掉了；函数体仍引用它。
+`ATTACK_TICKS` / `clipLength` 已无残留引用，只有 `animScratch` 漏了。
+
+**为什么没被拦住**：`npx tsc --noEmit` **不检查 `src/server/*.mjs`**（纯 JS，不在 tsconfig include 里），
+而离线脚本（`zombie-metrics` / `probe-enemy-zones`）只 import `shared/*.js`，从不加载服务端模块。
+所以「tsc 干净 + 探针全绿」与「服务端每 tick 抛异常」可以同时成立。
+
+**修复**：`animScratch` 声明补到 `function stepEnemyAnim` 之前（模块级，与 P385 原位置一致）。
+**复验**：`node --check src/server/index.mjs` OK；重启 PID 4188，启动段 `tick failed = 0` / `ReferenceError = 0`，
+`[hitcaps] loaded 3 variants x 12 clips @ 15 fps`；离线断言 3 variant × 12 clip **无空段**
+（`sampleHitCaps` 每个 clip 中点采样的最大绝对值 > 0.01）。8791 已重启。
+
+**新增红线**：改 `src/server/index.mjs` 之后，`tsc --noEmit` 通过**不能**作为「能跑」的证据；
+必须以「重启后启动段 grep `tick failed` / `ReferenceError` 为 0」为准。

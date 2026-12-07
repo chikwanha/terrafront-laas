@@ -28,30 +28,361 @@ import { slopeDegAt, SLOPE_SLIDE_MIN_DEG } from './movement.js';
 import { resolveObstacles } from './obstacles.js';
 
 export const ENEMY_KIND = 1;
-/** Walk speed, m/s. Slower than a player's 1.8 walk so kiting works. */
-export const ENEMY_SPEED = 1.15;
-export const ENEMY_HP = 80;
-/** P362: rendered zombie height. The GLB is normalized to this in the client,
- *  and the hit tiers below are laid out against the same number — changing one
- *  without the other silently makes the crosshair disagree with the model. */
-export const ENEMY_HEIGHT = 1.75;
+/**
+ * P376: second visual variety. The authority tags a spawn with this kind so
+ * every client renders the same model for the same id. ABILITIES ARE IDENTICAL
+ * — HP, speed, damage, hit tiers and attack timing are untouched; the kind is
+ * a pure skin selector, not a difficulty tier.
+ *
+ * P389 (owner: "另外加入 zombie_woman_2.glb 模型作为第二种女丧尸"): three bodies
+ * now — 1 man, 2 woman_a, 3 woman_b — assigned by `enemyKindOf(id)`.
+ */
+export const ENEMY_KIND_WOMAN = 2;
+export const ENEMY_KIND_WOMAN_2 = 3;
+export const ENEMY_BODY_COUNT = 3;
+/**
+ * P389/P390: the ROLES of the state machine. Both the client's bone texture and
+ * the authority's capsule file are indexed by pool index, NOT by these numbers
+ * (HBC6); a role only says which pool a mob draws from.
+ *
+ * P390 (owner: "慢走动画应该用 zombie_walk_slow，快走才用 zombie_walk_mid"):
+ * `run` is back as a real role — but it selects a DIFFERENT clip, not the same
+ * clip at a different clock. The pool has three walk cycles and they do not
+ * travel the same distance per stride (measured on the 1.97 m woman:
+ * walk_slow 0.80, walk_mid 1.14, walk_mid2 1.00 m/s), so the two gaits are two
+ * clips and the playback rate stays near 1. P389 removed the slot because there
+ * was only one usable cycle; that is no longer true.
+ */
+export const ENEMY_CLIP_ORDER = ['idle', 'walk', 'run', 'attack', 'death'];
+export const ENEMY_CLIP = { idle: 0, walk: 1, run: 2, attack: 3, death: 4 };
+/**
+ * Slow-gait speed, m/s. P390: DERIVED from the clip, not from a feeling. The
+ * slow cycle is a 4 s dragging shamble whose feet travel 0.44 m/s (man) /
+ * 0.13 m/s (the 0.69 m woman, before her 2.4x draw scale) / 0.80 m/s (the
+ * 1.97 m woman). Driving 1.15 m/s with it asks for a 2.7x-3.7x clock — the
+ * small woman was pinned on the 3.2 clamp and skated. At 0.75 m/s every body
+ * lands at 1.1x-2.4x, which is a shamble that still reads as one.
+ *
+ * 0.75 also makes the gait ladder meaningful: a slow mob can never catch a
+ * player walking at 1.8, so a crowd only closes distance when some of its
+ * bodies sprint (see `enemyCanSprint`).
+ */
+export const ENEMY_SPEED = 0.75;
+/**
+ * P387 (owner: "两种丧尸除了有走还有跑的动作"): a mob breaks into a run once the
+ * player is inside this radius. Outside it, walking keeps the old kiting feel
+ * for a player crossing the island; inside it, the run is what makes a crowd
+ * feel like it is closing in.
+ */
+export const ENEMY_RUN_RANGE = 12;
+/**
+ * Run speed, m/s, driven by the `run` pool clips (walk_mid / walk_mid2). The
+ * player walks 1.8 and sprints 4, so a sprinting mob closes on a walking player
+ * and can still be outrun.
+ */
+export const ENEMY_RUN_SPEED = 2.4;
+/**
+ * Gait hysteresis, m/s. A single threshold flaps: the authority's speed is the
+ * CLAMPED top speed, but the client sees the MEASURED speed of a body that is
+ * being pushed sideways by its neighbours, so a mob at exactly the threshold
+ * flips clip on alternate frames — the P388 failure, 12,000 switches in 12 s.
+ * Enter high, leave low.
+ */
+export const ENEMY_RUN_ENTER_SPEED = 1.45;
+export const ENEMY_RUN_EXIT_SPEED = 1.15;
+/** Gait state machine shared by the client (from measured speed) and the
+ *  authority (from its own top speed) so the two cannot pick different clips. */
+export function nextRunGait(running, speed) {
+  return running ? speed > ENEMY_RUN_EXIT_SPEED : speed > ENEMY_RUN_ENTER_SPEED;
+}
+/**
+ * P390 (owner: "不是每个丧尸都会激活快走"): only some bodies ever sprint. A
+ * crowd where every member can accelerate reads as one creature with one mood;
+ * a mix of shamblers and runners is what makes a horde legible at a distance.
+ *
+ * Deterministic in the id (a reconnect or a second client must not re-roll it)
+ * and salted away from the body / height / clip rolls, so "can sprint" is not
+ * correlated with being tall or having a particular idle.
+ */
+export function enemyCanSprint(id) {
+  return idNoise(id, 7) < 0.45;
+}
+/**
+ * P388b (owner: "应该是丧尸的转身速度太灵敏（特别是跟踪/攻击玩家时），看上去就
+ * 鬼畜了"): the authority used to write `e.yaw = atan2(...)` outright every tick.
+ * A bearing to a player standing 1 m away is a wildly sensitive input — half a
+ * metre of strafe is 30° — and a body crowded by neighbours gets its bearing
+ * recomputed against a player it is already touching. A hard turn-rate ceiling
+ * is what a body has instead of a neck; it also makes the wire yaw a smooth
+ * function, so the client can chase it without ever overshooting.
+ *
+ * 3.6 rad/s = 206°/s: a full about-face takes 0.87 s, still fast enough to keep
+ * up with a strafing player at 4 m, slow enough that the mesh cannot vibrate.
+ */
+export const ENEMY_TURN_RATE = 3.6;
+/** Shortest signed angle from `cur` to `target`, radians in (-π, π]. */
+export function wrapAngle(a) {
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
+}
+/**
+ * Rotate `cur` toward `target` by at most `maxStep` radians. The 1e-3 dead zone
+ * is what kills the micro-jitter: without it every 0.06° of bearing noise is a
+ * new orientation written to the instance buffer.
+ */
+export function turnToward(cur, target, maxStep) {
+  const d = wrapAngle(target - cur);
+  if (Math.abs(d) <= 1e-3) return cur;
+  return cur + Math.sign(d) * Math.min(Math.abs(d), Math.max(0, maxStep));
+}
+/**
+ * P368 (owner: "加强伤害值…例如目前的丧尸HP100"): 80 → 100. The damage ladder in
+ * `shared/weapons.js` is now anchored to this number — change it and every
+ * shots-to-kill figure in that doc block moves with it.
+ */
+export const ENEMY_HP = 100;
+/**
+ * P386 (owner: "男丧身高 1.7–1.8 m 随机，以 T-pose 为准"): the reference is the
+ * BIND POSE — the T-pose a modelling tool shows — and each male body rolls its
+ * own height inside that window. The DENOMINATOR of the scale is the bind bbox,
+ * not an animation frame: P378 divided by the crouched idle frame (1.403 m), so
+ * its "2.274 m" was really the IDLE height and the body stood 2.97 m in T-pose.
+ * Both rows below are measured bind bboxes of the shipped meshes (P389 split
+ * the bodies from the clips, so these are `body_*.glb` — see ENEMY_BODIES):
+ *   man      `body_man.glb`      1.834 m   (idle frame 1.34 m)
+ *   woman A  `body_woman_1.glb`  0.688 m   (the export really is that small)
+ *   woman B  `body_woman_2.glb`  1.967 m   (idle frame 1.26 m)
+ * (2.274 m was the man's pre-bake number — `tools/bake-zombie-scale.mjs` shrank
+ * his mesh to the skeleton's own units, which is why the bind height dropped.)
+ * Scale lands AFTER skinning, never on the vertices; a uniform per-body
+ * multiplier on top of it is the height roll, and the drawn body and its hit
+ * capsules take the SAME multiplier, so the two cannot drift apart.
+ *
+ * `ENEMY_HEIGHT` is the tallest animated frame at the tallest roll — a
+ * diagnostic upper bound, not a number any code resizes with.
+ */
+export const ENEMY_HEIGHT = 1.773;
+/**
+ * P389: one entry per body KIND (index = kind - 1). `bindHeight` is the T-pose
+ * height measured in the same space `enemyFleet` bakes in (root-relative, node
+ * scale dropped) with `tools/body-metrics.mjs` — man 1.834151, woman_a 0.687754
+ * (the file is authored small; irrelevant, every body is normalised by this
+ * number), woman_b 1.966679. `min`/`max` are the per-mob T-pose roll the owner
+ * asked for, in metres.
+ */
+export const ENEMY_BODIES = [
+  { label: 'man', bindHeight: 1.834151, heightMin: 1.70, heightMax: 1.80, hitTiers: 'man' },
+  { label: 'woman_a', bindHeight: 0.687754, heightMin: 1.60, heightMax: 1.70, hitTiers: 'woman' },
+  { label: 'woman_b', bindHeight: 1.966679, heightMin: 1.65, heightMax: 1.75, hitTiers: 'woman' },
+];
+/** Kept for the tools/probes that still name the two original bodies. */
+export const ENEMY_BIND_HEIGHT = ENEMY_BODIES[0].bindHeight;
+export const ENEMY_WOMAN_BIND_HEIGHT = ENEMY_BODIES[1].bindHeight;
+/** Index into `ENEMY_BODIES` for an authority kind (1..3). */
+export const enemyBodyIndex = (kind) => Math.min(ENEMY_BODY_COUNT, Math.max(1, kind | 0)) - 1;
+/** Deterministic kind from a mob id: same id, same body, on every client. */
+export const enemyKindOf = (id) => (Math.abs(id | 0) % ENEMY_BODY_COUNT) + 1;
+
+/**
+ * Deterministic 0..1 from a mob id: a reconnect must not re-roll the body.
+ *
+ * P390: `salt` gives INDEPENDENT rolls from the same id, which is how one mob
+ * picks a body height AND an idle AND an attack AND a death without those four
+ * choices correlating (an id that rolled a tall body would otherwise also roll
+ * "the third idle" for every body). `salt === 0` is byte-for-byte the old
+ * formula, so existing body heights do not change when this is used for the
+ * motion pools.
+ */
+export function idNoise(id, salt = 0) {
+  const base = (id | 0) ^ 0x9e3779b9;
+  const h = salt === 0 ? base
+    : (Math.imul(base, 0x9e3779b1) + Math.imul(salt | 0, 0x85ebca6b)) | 0;
+  const x = Math.imul(h, 0x85ebca6b) >>> 0;
+  return ((x >>> 8) & 0xffffff) / 0x1000000;
+}
+
+/**
+ * P386: per-body height multiplier, 1 = that variant's bind height. The
+ * authority stamps it on the mob and every client derives the SAME number from
+ * the same id, so the wire format needs no new field and the two cannot
+ * disagree — a client-only roll would put the hit capsules on a different body
+ * than the one being drawn.
+ */
+export function enemyBodyScale(id) {
+  const body = ENEMY_BODIES[enemyKindOf(id) - 1];
+  return (body.heightMin + (body.heightMax - body.heightMin) * idNoise(id)) / body.bindHeight;
+}
 /**
  * P362: per-body-part hit tiers, stacked bottom to top like HIT_TIERS for
  * players. `zone`: 0 head, 1 torso, 2 limb; `mult` is the damage multiplier.
  * The shoulders tier is intentionally wider than the torso's upper edge so a
  * swing at an outstretched arm reads as a limb hit, not a whiff.
+ *
+ * P368/P369: the head multiplier is 5 (was 2) and it is ZOMBIE-ONLY — players
+ * keep `HEAD_MULT = 2` in combat.js, and the two are never multiplied together
+ * (see `stepRounds`: a mob hit uses `shotOut.mult` alone). 5 is what makes "one
+ * round to the skull drops it" true for all three guns without inflating the
+ * body numbers: carbine 48 → 240, rifle 96 → 480, SMG 26 → 130. It has to be 5
+ * and not 4 because the SMG now rolls ±12 %: its floor is 22.88, and ×4 that is
+ * 91.5 — one headshot in three would have failed. A single 14-damage pellet is
+ * 70, so the shotgun still needs TWO pellets (140) exactly as the owner asked.
+ */
+/**
+ * P372 (owner: "丧尸的命中盒跟视觉显示不是很符合"): body-part volumes that
+ * actually follow the rendered silhouette.
+ *
+ * The old table was four SPHERES. A sphere is the same width side-on and
+ * front-on, so a 0.72 m torso ball sat 25 cm of empty air off each flank and
+ * 20 cm off the chest/back; the head ball's centre (1.62 m) was above the
+ * drawn crown. The result read as "I shot past him and he died" / "I hit his
+ * chest and nothing happened".
+ *
+ * The numbers below were MEASURED from the posed GLB, not guessed
+ * (`tools/measure-zombie-silhouette.mjs` prints the per-5 cm half-width and
+ * depth of the idle/walk/attack clips). Each entry is a vertical CAPSULE in the
+ * body's own frame:
+ *
+ *   x, z   horizontal offset of the axis from the body centre, metres
+ *          (+x = his right, +z = his front — the rig faces +Z before the
+ *          shader's PI flip, which is why the offsets read "forward")
+ *   y0,y1  axis span, metres above his feet
+ *   rx,rz  horizontal radii — narrower front-to-back than side-to-side, which
+ *          is what a chest actually is (CS:GO's 2015 capsule hitboxes follow the
+ *          same rule: a hitbox must not poke out of the skin)
+ *   head   the tier wins the priority tie (a head brush is never a body hit)
+ *
+ * Every number sits inside the skin on purpose (85–95 % coverage) — flush boxes
+ * make edge shots feel like misses. The standing form is what is aimed at most
+ * of the time; the attack frame stretches the mesh and a static box cannot
+ * follow it, which is a deliberate trade-off.
+ *
+ * P368/P369 damage ladder is unchanged: head 5, torso 1.
+ */
+/**
+ * P377: laid out against each model's NATIVE standing silhouette, not a
+ * normalised one. The man table is the old 1.359 m table ×(1.403/1.359); the
+ * woman table is the same anatomy ×(1.593/1.359). Measurements come from the
+ * posed GLB (`measure-standing-box.mjs`), not from a guess. Capsule priority
+ * and the damage ladder are unchanged: head 5, torso 1, limbs 0.75/0.65.
+ *
+ * The two tables differ only by the rigs' natural size. HP, speed, damage and
+ * attack timing stay identical for both kinds, as before.
+ */
+/**
+ * P386: both tables were re-based to the new drawn size, because the space they
+ * were measured in is "the idle pose as drawn". The old game drew that idle at
+ * 2.274 m (man) / 1.733 m (woman); with the bind-based denominator the same
+ * frame is drawn at 1.403 m / 1.593 m, so every entry is the old value ×
+ * (new drawn idle / old drawn idle): man ×1.403/2.274 = 0.617, woman
+ * ×1.593/1.733 = 0.919. Nothing was re-measured — the silhouette did not
+ * change, only the number the game scales it to. Capsule priority and the
+ * damage ladder are unchanged: head 5, torso 1, limbs 0.75/0.65.
+ *
+ * These tables are the FALLBACK path only (players/tools have no baked capsule
+ * file); a zombie always carries the baked capsule set instead.
  */
 export const ENEMY_HIT_TIERS = [
-  // Ordered by PRIORITY (last touched wins), not by height: the torso must
-  // beat the arm sphere at clavicle height, and the head must beat both when
-  // the round grazes the top of the shoulders.
-  { y: 1.36, r: 0.30, head: false, zone: 2, mult: 0.75 }, // arms
-  { y: 0.49, r: 0.34, head: false, zone: 2, mult: 0.65 }, // legs
-  { y: 1.02, r: 0.36, head: false, zone: 1, mult: 1 },    // torso
-  { y: 1.62, r: 0.13, head: true, zone: 0, mult: 2 },     // head (top = 1.75 m)
+  // Ordered by PRIORITY (last touched wins): the torso must beat the arm
+  // capsule at clavicle height, and the head must beat both at the shoulders.
+  //
+  // P387: regenerated in BIND space (soles at 0, body `ENEMY_BIND_HEIGHT` tall)
+  // with `tools/derive-hit-tiers.mjs` — the same space the baked capsules live
+  // in, so `bodyScale` moves both by the same factor. P386 left this table in
+  // "idle drawn" space, 23 % shorter than the capsules it stands in for.
+  // `ry` is the END-CAP radius (min of the two horizontal extents), not half the
+  // box height: a stooped body's AABB is deep, and a big cap rounds past the
+  // box ends into the neighbouring part.
+  { x: -0.393, z: -0.146, y0: 0.238, y1: 1.456, rx: 0.407, ry: 0.293, rz: 0.293, head: false, zone: 2, mult: 0.75 }, // right arm
+  { x:  0.446, z: -0.107, y0: 0.141, y1: 1.347, rx: 0.353, ry: 0.353, rz: 0.441, head: false, zone: 2, mult: 0.75 },  // left arm
+  { x: -0.198, z: -0.253, y0: 0.000, y1: 0.953, rx: 0.214, ry: 0.214, rz: 0.282, head: false, zone: 2, mult: 0.65 }, // right leg
+  { x:  0.184, z: -0.071, y0: 0.002, y1: 0.983, rx: 0.201, ry: 0.201, rz: 0.416, head: false, zone: 2, mult: 0.65 },  // left leg
+  { x: -0.043, z: -0.112, y0: 0.913, y1: 1.526, rx: 0.283, ry: 0.283, rz: 0.448, head: false, zone: 1, mult: 1 },     // chest + belly
+  { x: -0.148, z:  0.397, y0: 1.633, y1: 1.633, rx: 0.119, ry: 0.119, rz: 0.119, head: true,  zone: 0, mult: 5 },     // head (crown 1.796)
 ];
-/** Centre-to-centre distance at which the mob starts clawing. */
-export const ENEMY_ATTACK_RANGE = 1.7;
+
+export const ENEMY_HIT_TIERS_WOMAN = [
+  // P387: generated from the woman's own silhouette later rescaled nowhere —
+  // the numbers below are hers. P389/P390: this table is only the FALLBACK on a
+  // body without baked capsules (`e.hitCaps`); every live mob uses HBC6. Her
+  // arms hang close to the torso in that pose, which is why the arm boxes are
+  // narrow — that is the silhouette, not a typo.
+  { x: -0.060, z:  0.015, y0: 0.375, y1: 0.531, rx: 0.024, ry: 0.024, rz: 0.101, head: false, zone: 2, mult: 0.75 }, // right arm
+  { x:  0.059, z:  0.042, y0: 0.366, y1: 0.538, rx: 0.056, ry: 0.056, rz: 0.080, head: false, zone: 2, mult: 0.75 }, // left arm
+  { x: -0.069, z: -0.059, y0: 0.002, y1: 0.377, rx: 0.079, ry: 0.059, rz: 0.059, head: false, zone: 2, mult: 0.65 }, // right leg
+  { x:  0.075, z: -0.004, y0: 0.000, y1: 0.374, rx: 0.073, ry: 0.073, rz: 0.087, head: false, zone: 2, mult: 0.65 }, // left leg
+  { x:  0.015, z: -0.047, y0: 0.320, y1: 0.591, rx: 0.066, ry: 0.066, rz: 0.076, head: false, zone: 1, mult: 1 },    // chest + belly
+  { x: -0.015, z:  0.020, y0: 0.625, y1: 0.625, rx: 0.051, ry: 0.051, rz: 0.051, head: true,  zone: 0, mult: 5 },    // head (crown 0.676)
+];
+
+/**
+ * P385 — the hit capsule SET: one capsule per bone, in body space, posed by the
+ * bone. This is the industry construction, not an invention: Valve's hitbox
+ * sets store `{bone, box, radius}` in bone space and carry it with the bone's
+ * animated matrix; Unreal's PhysicsAsset puts one capsule/box on every bone of
+ * the body. Both are correct for the same reason — the skin is driven by the
+ * same bone matrices, so a rigid capsule attached to a bone cannot drift from
+ * the drawn limb, and a joint (elbow, knee) is simply the shared endpoint of
+ * two capsules. Nothing is fitted per frame, so nothing can drift.
+ *
+ * `bone`/`child` name the two JOINTS of the capsule (the bone's head and its
+ * child's head); `kind:'sphere'` is a ball carried by the bone (head, hands),
+ * where the joint is not the centre of the mass. `fallbackR` is used only when
+ * the bone deforms too few vertices to measure a radius from.
+ *
+ * Order is the table index in `hitcaps.bin` (`ENEMY_HIT_CAPSULE_SPEC[i]`
+ * describes capsule i for BOTH rigs), so combat.js can read zone/mult by
+ * position while the geometry stays rig-specific.
+ *
+
+ *
+ * Damage ladder unchanged: head 5, torso 1, arm 0.75, leg 0.65.
+ */
+export const ENEMY_HIT_CAPSULE_SPEC = [
+  // torso chain, bottom to top
+  { id: 'pelvis', man: ['mixamorigHips', 'mixamorigSpine'], woman: ['pelvis', 'spine_01'], zone: 1, mult: 1, fallbackR: 0.15 },
+  { id: 'spine', man: ['mixamorigSpine', 'mixamorigSpine1'], woman: ['spine_01', 'spine_02'], zone: 1, mult: 1, fallbackR: 0.14 },
+  { id: 'chest', man: ['mixamorigSpine1', 'mixamorigSpine2'], woman: ['spine_02', 'spine_03'], zone: 1, mult: 1, fallbackR: 0.15 },
+  { id: 'upperchest', man: ['mixamorigSpine2', 'mixamorigNeck'], woman: ['spine_03', 'neck_01'], zone: 1, mult: 1, fallbackR: 0.14 },
+  { id: 'neck', man: ['mixamorigNeck', 'mixamorigHead'], woman: ['neck_01', 'Head'], zone: 1, mult: 1, fallbackR: 0.07 },
+  { id: 'head', kind: 'sphere', man: ['mixamorigHead'], woman: ['Head'], head: true, zone: 0, mult: 5, fallbackR: 0.11 },
+  // arms
+  { id: 'upperarm_l', man: ['mixamorigLeftArm', 'mixamorigLeftForeArm'], woman: ['upperarm_l', 'lowerarm_l'], zone: 2, mult: 0.75, fallbackR: 0.06 },
+  { id: 'forearm_l', man: ['mixamorigLeftForeArm', 'mixamorigLeftHand'], woman: ['lowerarm_l', 'hand_l'], zone: 2, mult: 0.75, fallbackR: 0.05 },
+  // A hand is a CLAW here: palm -> middle fingertip, not a ball on the wrist.
+  // A sphere centred on the palm left every finger outside the hitbox (a
+  // fingertip sat up to 13 cm out, so a shot at a visible claw missed).
+  { id: 'hand_l', man: ['mixamorigLeftHand', 'mixamorigLeftHandMiddle3'], woman: ['hand_l', 'middle_03_l'], zone: 2, mult: 0.75, fallbackR: 0.06, hand: true },
+  { id: 'upperarm_r', man: ['mixamorigRightArm', 'mixamorigRightForeArm'], woman: ['upperarm_r', 'lowerarm_r'], zone: 2, mult: 0.75, fallbackR: 0.06 },
+  { id: 'forearm_r', man: ['mixamorigRightForeArm', 'mixamorigRightHand'], woman: ['lowerarm_r', 'hand_r'], zone: 2, mult: 0.75, fallbackR: 0.05 },
+  { id: 'hand_r', man: ['mixamorigRightHand', 'mixamorigRightHandMiddle3'], woman: ['hand_r', 'middle_03_r'], zone: 2, mult: 0.75, fallbackR: 0.06, hand: true },
+  // legs
+  { id: 'thigh_l', man: ['mixamorigLeftUpLeg', 'mixamorigLeftLeg'], woman: ['thigh_l', 'calf_l'], zone: 2, mult: 0.65, fallbackR: 0.10 },
+  { id: 'calf_l', man: ['mixamorigLeftLeg', 'mixamorigLeftFoot'], woman: ['calf_l', 'foot_l'], zone: 2, mult: 0.65, fallbackR: 0.08 },
+  { id: 'foot_l', man: ['mixamorigLeftFoot', 'mixamorigLeftToeBase'], woman: ['foot_l', 'ball_l'], zone: 2, mult: 0.65, fallbackR: 0.06, foot: true },
+  { id: 'thigh_r', man: ['mixamorigRightUpLeg', 'mixamorigRightLeg'], woman: ['thigh_r', 'calf_r'], zone: 2, mult: 0.65, fallbackR: 0.10 },
+  { id: 'calf_r', man: ['mixamorigRightLeg', 'mixamorigRightFoot'], woman: ['calf_r', 'foot_r'], zone: 2, mult: 0.65, fallbackR: 0.08 },
+  { id: 'foot_r', man: ['mixamorigRightFoot', 'mixamorigRightToeBase'], woman: ['foot_r', 'ball_r'], zone: 2, mult: 0.65, fallbackR: 0.06, foot: true },
+];
+
+/** Centre-to-centre distance at which the mob STARTS a claw (commits the swing).
+ *  P390 (owner: "现在距离玩家太远了，要近身一点才开始判断出抓"): 1.7 -> 1.15.
+ *  At 1.7 the two bodies were still a forearm apart — an arm's length plus two
+ *  capsule radii is ~1.2 m, so 1.7 meant a mob clawed the AIR in front of the
+ *  player and the player read it as a phantom hit. 1.15 puts the wind-up inside
+ *  actual touching distance. */
+export const ENEMY_ATTACK_RANGE = 1.15;
+/**
+ * P390 (owner: "命中的距离可以比判断出抓的距离稍远一点"): the CONTACT test, run
+ * when the swing's active frame lands — deliberately looser than the wind-up
+ * range. The mob has stepped in during the wind-up (separation keeps pushing it
+ * toward the target), and a player who backs off half a step during the swing
+ * still ate the claw in the animation. 1.45 = 0.3 m of grace, which is about the
+ * distance the mob closes between committing and connecting; beyond that the
+ * swing misses, which is the dodge window this whole delayed-hit design exists
+ * for.
+ */
+export const ENEMY_ATTACK_HIT_RANGE = 1.45;
 /**
  * P275: vertical tolerance for the claw. `ENEMY_ATTACK_RANGE` is a PLANAR test
  * (x/z only) and enemies are pinned to `terrainHeight`, so a mob in the riverbed
@@ -67,21 +398,52 @@ export const ENEMY_ATTACK_HEIGHT = 1.8;
  * ~7 s of life, which is long enough to shoot a hole and leave.
  */
 export const ENEMY_ATTACK_DAMAGE = 6;
+/**
+ * Minimum re-swing gate. P367: this is now a FLOOR only — `nextAttack` takes
+ * `max(cooldown, attackUntil + recovery + jitter)`, and since the clip is
+ * 2.533 s the recovery term always wins. Raising the swing cadence therefore
+ * means editing `ENEMY_ATTACK_RECOVERY`, not this value.
+ */
 export const ENEMY_ATTACK_COOLDOWN = 1.2;
 /**
  * P362c: duration of the client's standing attack clip (`zombie attack_fit`).
  * The authority locks a swinging body in place for exactly this long and holds
  * the next swing until it elapses, so the animation is always fully visible.
- * Keep in sync with CLIP_SECONDS[attack] in client/enemyFleet.ts.
+ * Keep in sync with `CLIP_SECONDS_FALLBACK` in client/enemyFleet.ts.
+ *
+ * P390: this is now a FALLBACK / UI constant only. Each mob draws one of three
+ * swings from the pool (1.8 / 2.5 / 3.4 s) and the authority locks the body for
+ * ITS OWN clip's length, read from the HBC6 table (`clipSecondsOf`). Anything
+ * that needs "how long is a swing" must ask the table, not this number.
  */
 export const ENEMY_ATTACK_ANIM_SECONDS = 2.533;
 /**
  * P362d: seconds into the swing at which the claw actually connects. Damage is
  * no longer applied when the wind-up starts — the authority schedules it for
  * this frame, so the swing has a real dodge window and the hurt feedback lands
- * when the animation shows contact. Keep < ENEMY_ATTACK_ANIM_SECONDS.
+ * when the animation shows contact.
+ *
+ * P367: expressed as a FRACTION of the clip (industry frame-data practice: a
+ * hit frame is a timeline position, not a magic number). Re-exporting the clip
+ * now moves the contact point with it instead of silently mis-timing the hit.
  */
-export const ENEMY_ATTACK_HIT_FRAME = 0.8;
+export const ENEMY_ATTACK_HIT_FRACTION = 0.32;
+export const ENEMY_ATTACK_HIT_FRAME = ENEMY_ATTACK_ANIM_SECONDS * ENEMY_ATTACK_HIT_FRACTION;
+/**
+ * P367: recovery gap AFTER the swing clip ends, seconds. Frame-data convention
+ * is startup -> active -> recovery, and recovery is the window the victim gets
+ * to punish. Without it `nextAttack = attackUntil` re-armed the claw on the
+ * very tick the clip finished, so a mob in range swung forever with no
+ * readable rhythm and the player never got a beat to shoot back.
+ */
+export const ENEMY_ATTACK_RECOVERY = 0.45;
+/**
+ * P367: per-body recovery jitter, seconds. A crowd is spawned in batches, so
+ * without a spread every mob in the disc enters recovery and re-swings on the
+ * same tick — the whole horde pulses like one animation. Deterministic on the
+ * id (not Math.random) so the authority and any replay agree.
+ */
+export const ENEMY_ATTACK_JITTER = 0.6;
 /**
  * P360: hard cap on how many mobs may damage ONE player in the same tick. Nine
  * bodies can physically ring a capsule; without this the per-tick damage was
@@ -134,9 +496,13 @@ export const ENEMY_CORPSE_SECONDS = 2.5;
 export const ENEMY_SPAWN_CLEARANCE = 45;
 
 export function makeEnemy(id, x, z, tick = 0) {
+  // P389: one in three ids per body. Deterministic from the id so a
+  // snap/reconnect never re-skins an existing mob.
+  const kind = enemyKindOf(id);
+  const body = ENEMY_BODIES[kind - 1];
   return {
     id,
-    kind: ENEMY_KIND,
+    kind,
     x,
     z,
     y: terrainHeight(x, z),
@@ -144,9 +510,19 @@ export function makeEnemy(id, x, z, tick = 0) {
     vz: 0,
     yaw: 0,
     hp: ENEMY_HP,
+    /** P386: per-body drawn-size multiplier relative to this variant's bind
+     *  height (1 = authored T-pose size). Derived from the id, so the client
+     *  rolls the identical number without a wire field, and the hit capsules
+     *  (which are baked in bind space) use it on the authority side. */
+    bodyScale: enemyBodyScale(id),
+    /** P390: whether this body ever takes the fast gait. Derived from the id,
+     *  so the client and the authority agree without a wire field. */
+    canSprint: enemyCanSprint(id),
     /** P362: body-part hitboxes travel with the authority body, so a client
      *  cannot choose its own headshot geometry. */
-    hitTiers: ENEMY_HIT_TIERS,
+    // P389: fallback tiers are per RIG FAMILY (both women share the same bone
+    // names); a zombie in the world carries baked capsules instead.
+    hitTiers: body.hitTiers === 'man' ? ENEMY_HIT_TIERS : ENEMY_HIT_TIERS_WOMAN,
     dead: false,
     downAt: 0,
     nextAttack: tick + Math.round(ENEMY_ATTACK_COOLDOWN * 30),
@@ -203,17 +579,30 @@ export function stepEnemy(e, target, neighbors, dt, solid = true) {
   if (e.dead) return e;
   let mx = 0;
   let mz = 0;
+  // P387: distance to the player also picks the gait. `speed` is the top speed
+  // this tick is allowed to reach; the separation force below only redirects,
+  // so a runner still has to be pushed toward the target by this term.
+  // P390: only a mob that rolled `canSprint` may take the fast gait — the rest
+  // are shamblers for life, which is what makes a horde read as individuals.
+  let speed = ENEMY_SPEED;
   if (target && !target.dead) {
     const dx = target.x - e.x;
     const dz = target.z - e.z;
     const d = Math.hypot(dx, dz) || 1;
+    if (e.canSprint && d < ENEMY_RUN_RANGE) speed = ENEMY_RUN_SPEED;
     // Stop a hair short of the body so the attack range is reachable without
-    // the two capsules occupying the same point.
-    if (d > ENEMY_ATTACK_RANGE * 0.8) {
+    // the two capsules occupying the same point. P390: `ENEMY_ATTACK_RANGE` is
+    // 1.15 now, so the old `* 0.8` stop line (0.92 m) would park two bodies
+    // inside each other; `- 0.1` keeps ~1.05 m, just inside the wind-up ring.
+    if (d > ENEMY_ATTACK_RANGE - 0.1) {
       mx = dx / d;
       mz = dz / d;
     }
-    e.yaw = mx || mz ? Math.atan2(-mx, -mz) : Math.atan2(-dx, -dz);
+    // P388b: the bearing is the DESIRED facing, not the written one. See
+    // ENEMY_TURN_RATE — a body turns at a finite rate, and the client chases
+    // this same number, so a player who circles a mob cannot make it vibrate.
+    const bearing = mx || mz ? Math.atan2(-mx, -mz) : Math.atan2(-dx, -dz);
+    e.yaw = turnToward(e.yaw || 0, bearing, ENEMY_TURN_RATE * dt);
   }
   if (neighbors) {
     let sx = 0;
@@ -235,8 +624,8 @@ export function stepEnemy(e, target, neighbors, dt, solid = true) {
   const len = Math.hypot(mx, mz);
   if (len > 1) { mx /= len; mz /= len; }
   const k = 1 - Math.exp(-dt * (len > 0.05 ? 11 : 8));
-  e.vx += (mx * ENEMY_SPEED - e.vx) * k;
-  e.vz += (mz * ENEMY_SPEED - e.vz) * k;
+  e.vx += (mx * speed - e.vx) * k;
+  e.vz += (mz * speed - e.vz) * k;
   const [cx, cz] = clampToWorld(e.x + e.vx * dt, e.z + e.vz * dt, 10);
   if (cx !== e.x + e.vx * dt) e.vx = 0;
   if (cz !== e.z + e.vz * dt) e.vz = 0;

@@ -704,6 +704,7 @@ export function initDebugPanel(
       <button class="btn" data-act="rig-reset">复位当前枪</button></div>
     <div class="grp"><h3>QA</h3>
       <label><input type="checkbox" id="qa-lowcarry"> 钉住低姿收枪</label>
+      <label><input type="checkbox" id="qa-hitbox"> 显示丧尸命中盒</label>
       <div><button class="btn" data-act="spawn">回到出生点</button><button class="btn" data-act="origin">传送到 (0,0)</button></div>
       <div><button class="btn" data-act="save">保存设置</button><button class="btn" data-act="load">读取设置</button>
       <button class="btn" data-act="export">导出参数</button></div>
@@ -747,6 +748,12 @@ export function initDebugPanel(
   });
   const adapt = panel.querySelector('#qa-adapt') as HTMLInputElement;
   const lowCarry = panel.querySelector('#qa-lowcarry') as HTMLInputElement;
+  const hitbox = panel.querySelector('#qa-hitbox') as HTMLInputElement;
+  hitbox.checked = game.hitboxes();
+  hitbox.addEventListener('change', () => {
+    game.hitboxes(hitbox.checked);
+    msg.textContent = hitbox.checked ? '命中盒：开（头红 / 胸蓝 / 四肢黄，命中闪白）' : '命中盒：关';
+  });
   const godFly = panel.querySelector('#qa-godfly') as HTMLInputElement;
   const weaponSel = panel.querySelector('#qa-weapon') as HTMLSelectElement;
   // P332: the spread dropdown. Rows for the other three guns stay in the DOM

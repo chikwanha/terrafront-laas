@@ -8,6 +8,7 @@
  * the server's movement, ballistics and reload rules stay authoritative.
  */
 import { Vector3 } from 'three/webgpu';
+import { HitboxOverlay } from '../client/hitboxOverlay.js';
 import type { Engine } from '../core/Engine';
 import type { LaasHooks } from '../core/Hooks';
 
@@ -126,6 +127,8 @@ export interface TerrafrontGame {
    *  frame and a session has a handful of peers. */
   peers(): { id: number; x: number; z: number; alive: boolean }[];
   lowCarry(on?: boolean): boolean;
+  /** P379: toggle live zombie hit-box wireframes. */
+  hitboxes(on?: boolean): boolean;
   /** P291: render all four guns once behind the boot overlay so their WebGPU
    *  pipelines are compiled before the player can swap. */
   warmupWeapons(onStep?: (fraction: number) => void): Promise<void>;
@@ -366,6 +369,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   // per-enemy avatar record. `EnemyFleet` keeps interpolation and slot reuse.
   const mobs = new EnemyFleet();
   scene.add(mobs.group);
+  // P379: authority-tier wireframes, off unless ?hitbox=1 or toggled in F1.
+  const hitOverlay = new HitboxOverlay();
+  scene.add(hitOverlay.group);
+  if (new URLSearchParams(location.search).get('hitbox') === '1') hitOverlay.setEnabled(true);
   const tracers = new Tracers();
   tracers.setCamera(camera);
   scene.add(tracers.group);
@@ -596,6 +603,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     if (msg.by === net.id) toast('击杀 +1');
   };
   net.onMobHit = (msg) => {
+    if (hitOverlay.on) hitOverlay.flashHit(msg.id, msg.z ?? (msg.k ? 0 : 1), performance.now() / 1000);
     if (msg.by === net.id) {
       hitTimer = 0.12;
       hitmark.style.opacity = '1';
@@ -606,7 +614,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     if (msg.by === net.id) toast('击杀 +1');
   };
   net.onMobAttack = (msg) => {
-    mobs.attack(msg.id);
+    mobs.attack(msg.id, msg.s ?? 0);
   };
   net.onAmmo = (msg) => {
     if (msg.w) setWeaponType(msg.w);
@@ -691,7 +699,9 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       t: performance.now(),
     });
     if (shotLog.length > 96) shotLog.shift();
-    tracers.impact(shotEnd, msg.v !== 0, msg.b);
+    // P372: carry the surface kind and the head flag through — the effect now
+    // differs per surface, and a head hit puts out far more spray than a leg.
+    tracers.impact(shotEnd, msg.v !== 0, msg.b, { kind: msg.s, head: msg.k === 1 });
     if ((msg.s === 2 || msg.s === 3) && Array.isArray(msg.n)) {
       bulletHoles.add(shotEnd.x, shotEnd.y, shotEnd.z, msg.n[0], msg.n[1], msg.n[2]);
     }
@@ -705,10 +715,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     localTargets.length = 0;
     for (const [id, p] of net.players) {
       if (id === net.id) continue;
-      localTargets.push({ id, x: p.x, y: p.y, z: p.z, dead: !p.alive });
+      localTargets.push({ id, x: p.x, y: p.y, z: p.z, yaw: p.yaw, dead: !p.alive });
     }
     for (const [id, m] of net.mobs) {
-      localTargets.push({ id, x: m.x, y: m.y, z: m.z, dead: !m.alive });
+      localTargets.push({ id, x: m.x, y: m.y, z: m.z, yaw: m.yaw, dead: !m.alive });
     }
     return localTargets;
   };
@@ -1596,6 +1606,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     // P360: the whole mob population is one instanced draw. Interpolation and
     // slot reuse live in `EnemyFleet`, so this is the only mob call per frame.
     mobs.sync(net.mobs, dt);
+    if (hitOverlay.on) {
+      const eye = engine.camera.position;
+      hitOverlay.update(mobs.debugSlots(), performance.now() / 1000, eye.x, eye.z);
+    }
     for (const id of [...remotes.keys()]) {
       if (!net.players.has(id)) {
         scene.remove(remotes.get(id)!.avatar.group);
@@ -1778,6 +1792,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       if (typeof on === 'boolean') lowCarryForce = on;
       return lowCarryForce ?? wallHolstered;
     },
+    hitboxes: (on) => {
+      if (typeof on === 'boolean') hitOverlay.setEnabled(on);
+      return hitOverlay.on;
+    },
     // P291 — first-swap stutter. P277 preloads the GLBs, but three/WebGPU still
     // builds a render + shadow pipeline the FIRST time a gun's node materials
     // are drawn: measured 110–150 ms frame stalls at the swap boundary for
@@ -1913,6 +1931,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
        *  click the start card). Safe to call twice. */
       enterRoom: () => { wantEnter = true; tryEnter(); },
       lowCarry: game.lowCarry,
+      hitboxes: game.hitboxes,
       faceGateDeg: game.faceGateDeg,
       setFaceGateDeg: game.setFaceGateDeg,
       pitchGateDeg: game.pitchGateDeg,

@@ -16,10 +16,16 @@
  * the shot, so aiming at a head at 200 m and getting a body hit is a real
  * consequence of drop, not a bug.
  *
- * Bodies are four stacked spheres swept across the tick (a capsule per tick).
- * A 780 m/s round moves 26 m per tick, so a point test would tunnel through
+ * Bodies are vertical capsules swept across the tick (a capsule per tick). A
+ * 780 m/s round moves 26 m per tick, so a point test would tunnel through
  * everyone; sweeping both the round and the body also means a strafing target
  * cannot slide out of its own hitbox between ticks.
+ *
+ * P372: a body is a LIST of capsules in its own frame — head, chest, two arms,
+ * two legs for a zombie (see `ENEMY_HIT_TIERS`) — not one fat sphere per part.
+ * A sphere is as wide front-to-back as it is side-to-side, which put 25 cm of
+ * empty air off each flank; the capsule is the shape CS:GO moved to in 2015 for
+ * exactly the "hitbox must not poke out of the skin" reason.
  */
 import { terrainHeight } from './terrain.js';
 import { obstacleHit, pointObstacle, rayObstacles } from './obstacles.js';
@@ -151,6 +157,24 @@ export const HIT_TIERS = [
 ];
 
 /**
+ * P372: horizontal reach of the widest body volume (a zombie's hanging arms at
+ * ±0.515 m, plus the round's own sweep), squared. It backs the one-dot-product
+ * reject that runs before the per-tier capsules, so a 1000-mob island does not
+ * pay eight closest-approach solves for every body on the far side of the
+ * ridge. The test measures the distance to the INFINITE sight line, which is
+ * never larger than the distance to the segment — so it can only be generous,
+ * never reject a real hit.
+ */
+const BODY_BROAD_R = 0.78;
+const BODY_BROAD_R2 = BODY_BROAD_R * BODY_BROAD_R;
+// P381: a lunging arm/head moves up to ~1.1 m from the idle centre. A target
+// with a baked per-frame offset needs a wider reject radius or the cheap
+// one-dot-product test throws away the exact hit it was meant to protect.
+// Static bodies (players, tools) keep the tight 0.78 m reject.
+const BODY_ANIM_BROAD_R = 2.1;
+const BODY_ANIM_BROAD_R2 = BODY_ANIM_BROAD_R * BODY_ANIM_BROAD_R;
+
+/**
  * Nearest ray-sphere intersection distance, or -1.
  * `d` must be unit length.
  */
@@ -279,7 +303,7 @@ function segSeg(p1x, p1y, p1z, q1x, q1y, q1z, p2x, p2y, p2z, q2x, q2y, q2z, out)
  * widen it for a round that only spans one tick — a bullet loses nothing, the
  * terrain is smooth at that scale, and it halves the noise evaluations.
  */
-export function castSegment(ox, oy, oz, px, py, pz, targets, out = shotOut, targetDt = 0, step = 0.9, minT = 0, bodyMinT = 0) {
+export function castSegment(ox, oy, oz, px, py, pz, targets, out = shotOut, targetDt = 0, step = 0.9, minT = 0, bodyMinT = 0, ignore = null) {
   let dx = px - ox;
   let dy = py - oy;
   let dz = pz - oz;
@@ -337,34 +361,210 @@ export function castSegment(ox, oy, oz, px, py, pz, targets, out = shotOut, targ
   // P362: mobs carry their own body-part tiers; players keep HIT_TIERS. Both
   // write the same zone/mult so the authority stays the only place damage is
   // decided — a client cannot pick a favourable hitbox by editing a packet.
+  //
+  // P372: a tier is a VERTICAL CAPSULE in the body's own frame (`y0/y1` axis,
+  // `rx/rz` horizontal radii, optional `x/z` offset). A bare sphere is the
+  // degenerate case (`y0 === y1`, `rx === rz`) — that is how the player table
+  // keeps working untouched.
   let zone = 1;
   let mult = 1;
   out.hx = 0;
   out.hy = 0;
   out.hz = 0;
 
-  // Tier choice is by PRIORITY, not by entry order. The four spheres overlap —
-  // the shoulder sphere reaches 1.76 m and the head centre is at 1.70 m — so a
-  // close-range head shot arrives from 36 cm below and clips the shoulder on the
+  // Tier choice is by PRIORITY, not by entry order. The volumes overlap — the
+  // chest capsule reaches the clavicle and the head sits inside that overlap —
+  // so a close-range head shot arrives from below and can clip the chest on the
   // way in. Calling that a body hit is what made headshots a coin flip. Any
-  // contact with the head sphere wins; otherwise the highest sphere touched
-  // decides (`HIT_TIERS` is ordered bottom to top, so the last hit is the best).
-  // Distance still comes from the nearest contact of any tier, so a near body
-  // always beats a far one.
+  // contact with the head volume wins; otherwise the LAST hit tier wins (the
+  // tables are ordered low -> high priority). Distance still comes from the
+  // nearest contact of any tier, so a near body always beats a far one.
   for (const t of targets) {
     if (t.dead) continue;
+    // P368: a round that is still travelling after passing through a body must
+    // not be caught by that same body again. The authority keeps a per-round
+    // Set of ids it has already damaged and hands it in here; `null` (every
+    // sight-line caller) keeps the old behaviour untouched.
+    if (ignore && ignore.has(t.id)) continue;
     const mvx = (t.vx || 0) * targetDt;
     const mvz = (t.vz || 0) * targetDt;
+
+    // Cheap 2D reject before any closest-approach maths. A body is at most
+    // ~1.2 m across including the hanging arms; anything whose horizontal
+    // distance to the sight line exceeds that cannot be touched, and this is
+    // one dot product instead of eight segment tests. With ~1000 mobs on the
+    // island this is the difference between a 9x cost and a 1.2x cost.
+    const vx0 = t.x - ox;
+    const vz0 = t.z - oz;
+    const hLen = Math.hypot(dx, dz);
+    if (hLen > 1e-6) {
+      const along = (vx0 * dx + vz0 * dz) / hLen;
+      const perp2 = vx0 * vx0 + vz0 * vz0 - along * along;
+      const broad2 = t.animOff ? BODY_ANIM_BROAD_R2 : BODY_BROAD_R2;
+      if (perp2 > broad2) continue;
+    }
+    // P384: the vertical reject used to assume a ~2 m body standing on the
+    // ray, so a shot aimed at the head of a standing/lunging frame (the drawn
+    // crown reaches 2.93 m; canonical head centre measured at 2.51 m) was
+    // skipped outright — the round passed through a head the player could see.
+    // Reject only when the ray is entirely above the tallest possible body or
+    // entirely below its feet.
+    const rayLoY = Math.min(oy, py);
+    const rayHiY = Math.max(oy, py);
+    if (t.y - 0.5 > rayHiY || t.y + 3.0 < rayLoY) continue;
+
+    // Rotate the round (and the body's travel) into the body's own frame: +X is
+    // his right, +Z is the way he faces. `t.yaw` follows the game convention
+    // yaw 0 -> -Z, so right = (cos, sin) and forward = (sin, -cos) after the PI
+    // turn below. Everything is measured FROM the body, so the ray origin uses
+    // (o - t).
+    //
+    // P385: the capsule table is in the RIG's own space (Mixamo: +X is his
+    // LEFT, +Z is the way the mesh faces). The renderer aligns that to the game
+    // by rotating PI (`enemyFleet`: yaw + PI), which maps (x, z) -> (-x, -z).
+    // The old code applied (x, z) -> (x, -z) instead — a REFLECTION, det = -1,
+    // not a rotation. It is its own inverse, so hit maths stayed self-consistent
+    // and every offline probe passed, but the tested capsule set was the body
+    // MIRRORED left-for-right: idle hid it, and the owner rightly saw a hitbox
+    // that "doesn't match the facing" the moment the body lunged or walked.
+    const cy = Math.cos(t.yaw || 0);
+    const sy = Math.sin(t.yaw || 0);
+    const wx0 = ox - t.x;
+    const wz0 = oz - t.z;
+    // body <- world: transpose of the renderer's rotation by yaw + PI.
+    const oLx = -wx0 * cy + wz0 * sy;
+    const oLz = -wx0 * sy - wz0 * cy;
+    const pLx = -(px - t.x) * cy + (pz - t.z) * sy;
+    const pLz = -(px - t.x) * sy - (pz - t.z) * cy;
+    const mvLx = -mvx * cy + mvz * sy;
+    const mvLz = -mvx * sy - mvz * cy;
+
     let entry = Infinity;
-    let pickTier = null;
     let pickS = 0;
+    let pickTier = null;
+    // Common result fields, filled by whichever construction this body uses.
+    let hitHead = false;
+    let hitZone = 1;
+    let hitMult = 1;
+    let hitAx = 0; let hitAy = 0; let hitAz = 0;
+    let hitBx = 0; let hitBy = 0; let hitBz = 0;
+    const anim = t.animOff ?? null;
+    const caps = t.hitCaps ?? null;
+    if (caps && anim) {
+      // P386: the table is baked in BIND space, i.e. at the variant's authored
+      // T-pose size (scale 1). Every mob rolls its own height, and its capsules
+      // are that same baked set times the same factor — axis endpoints and
+      // radius both. Scaling one and not the other would move the skin and the
+      // box apart by exactly the roll.
+      const bs = t.bodyScale ?? 1;
+      // P385: capsule sweep, one capsule per bone. A capsule is an AXIS segment
+      // plus a scalar radius (UE PhysicsAsset puts one on every bone; Valve's
+      // hitbox sets are `{bone, box, radius}` carried by the bone matrix), so
+      // the whole test is "distance between the round segment and that axis".
+      // No canonical frame, no per-axis division, no fitted transform: the bake
+      // already applied the bone pose, and a joint is just the shared endpoint
+      // of two capsules, which is why a bent elbow finally reads correctly.
+      let headCi = -1;
+      let headD = Infinity;
+      let headS = 0;
+      let pickCi = -1;
+      for (let ci = 0; ci < caps.length; ci++) {
+        const cap = caps[ci];
+        const b = ci * 6;
+        // Body travel moves the capsule: the stored axis is where the body was
+        // at the start of the step, so both endpoints shift with it.
+        const a0x = anim[b] * bs + mvLx;
+        const a0y = anim[b + 1] * bs;
+        const a0z = anim[b + 2] * bs + mvLz;
+        const b0x = anim[b + 3] * bs + mvLx;
+        const b0y = anim[b + 4] * bs;
+        const b0z = anim[b + 5] * bs + mvLz;
+        segSeg(oLx, oy - t.y, oLz, pLx, py - t.y, pLz, a0x, a0y, a0z, b0x, b0y, b0z, segOut);
+        const rr = cap.r * bs;
+        if (segOut.d2 > rr * rr) continue;
+        // FIRST CONTACT, not closest approach: the round enters the capsule
+        // where the chord begins, so subtracting the half-chord keeps the
+        // reported distance honest (a graze behind a wall must not win).
+        const d = Math.max(0, segOut.t * len - Math.sqrt(rr * rr - segOut.d2));
+        if (cap.head && d < headD) { headD = d; headCi = ci; headS = segOut.s; }
+        if (d < entry) { entry = d; pickCi = ci; pickS = segOut.s; }
+      }
+      // A skull hit is never reported as a body hit. The torso column's end
+      // hemisphere reaches into the skull (a capsule's cap is as wide as its
+      // shaft), so from the front the chest can be a few centimetres CLOSER to
+      // the camera than the skull it overlaps. A 0.6 m tolerance covers a whole
+      // body thickness: shoot through the chest into the head and the head wins,
+      // which is both the generous read and the one players expect.
+      if (headCi >= 0 && headD <= entry + 0.6) { pickCi = headCi; pickS = headS; entry = headD; }
+      if (pickCi < 0) continue;
+      const cap = caps[pickCi];
+      const b = pickCi * 6;
+      hitHead = !!cap.head;
+      hitZone = cap.zone ?? (hitHead ? 0 : 1);
+      hitMult = cap.mult ?? 1;
+      hitAx = anim[b] * bs + mvLx; hitAy = anim[b + 1] * bs; hitAz = anim[b + 2] * bs + mvLz;
+      hitBx = anim[b + 3] * bs + mvLx; hitBy = anim[b + 4] * bs; hitBz = anim[b + 5] * bs + mvLz;
+      if (entry >= best) continue;
+      if (entry < bodyMinT) continue;
+      best = entry;
+      target = t.id;
+      head = hitHead;
+      zone = hitZone;
+      mult = hitMult;
+      kind = 1;
+      onx = 0; ony = 0; onz = 0;
+      // Report the AXIS point of the part that was hit (inside the body), never
+      // a point on the skin: the solver converges the barrel on it, and a
+      // surface point would bias the pattern outward.
+      const hx = hitAx + (hitBx - hitAx) * pickS;
+      const hy = hitAy + (hitBy - hitAy) * pickS;
+      const hz = hitAz + (hitBz - hitAz) * pickS;
+      // world <- body, the same rotation the renderer applies.
+      out.hx = t.x - hx * cy - hz * sy;
+      out.hy = t.y + hy;
+      out.hz = t.z - hz * cy + hx * sy;
+      continue;
+    }
+
+    // Static construction: players and tools keep the hand-authored vertical
+    // capsules in HIT_TIERS (they have no baked table).
     const tiers = t.hitTiers ?? HIT_TIERS;
-    for (const tier of tiers) {
-      const cy = t.y + tier.y;
-      segSeg(ox, oy, oz, px, py, pz, t.x, cy, t.z, t.x + mvx, cy, t.z + mvz, segOut);
-      if (segOut.d2 > tier.r * tier.r) continue;
+    // P386: the static tables are in DRAWN space at the body's roll of 1, so a
+    // rolled body uses the same multiplier its capsules use. Players have no
+    // roll and keep the hand-authored boxes untouched.
+    const bs = t.bodyScale ?? 1;
+    for (let ti = 0; ti < tiers.length; ti++) {
+      const tier = tiers[ti];
+      const ty0 = (tier.y0 ?? tier.y) * bs;
+      const ty1 = (tier.y1 ?? tier.y) * bs;
+      const rx = (tier.rx ?? tier.r ?? 0.2) * bs;
+      const rz = (tier.rz ?? tier.r ?? 0.2) * bs;
+      // The vertical radius is what rounds the end caps, and it has to scale Y
+      // too: an unscaled Y would let a shell passing 23 cm above an 11.5 cm head
+      // still read as a hit.
+      const ry = tier.ry ? tier.ry * bs : Math.max(rx, rz);
+      // Divide each axis by its radius: the capsule becomes unit-radius, so one
+      // closest-approach solve decides the hit and `segOut.t` stays the distance
+      // along the round.
+      const cxL = (tier.x ?? 0) * bs;
+      const czL = (tier.z ?? 0) * bs;
+      const ax = oLx / rx - cxL / rx;
+      const ay = (oy - t.y) / ry;
+      const az = oLz / rz - czL / rz;
+      const bx = pLx / rx - cxL / rx;
+      const by = (py - t.y) / ry;
+      const bz = pLz / rz - czL / rz;
+      const mx = mvLx / rx;
+      const mz = mvLz / rz;
+      segSeg(ax, ay, az, bx, by, bz, mx, ty0 / ry, mz, mx, ty1 / ry, mz, segOut);
+      if (segOut.d2 > 1) continue;
       const d = segOut.t * len;
       if (d < entry) entry = d;
+      // P387: LAST MATCH WINS, which is what the tables' order documents
+      // ("ordered by PRIORITY — the torso must beat the arm capsule"). Taking
+      // the nearest match instead let a stooped body's leg box, whose AABB juts
+      // forward of the chest, claim shots through the belly: the leg is nearer
+      // to the muzzle even when the round is passing through the torso.
       pickTier = tier;
       pickS = segOut.s;
     }
@@ -376,12 +576,13 @@ export function castSegment(ox, oy, oz, px, py, pz, targets, out = shotOut, targ
     zone = pickTier.zone ?? (head ? 0 : 1);
     mult = pickTier.mult ?? 1;
     kind = 1;
-    onx = 0;
-    ony = 0;
-    onz = 0;
-    out.hx = t.x + mvx * pickS;
-    out.hy = t.y + pickTier.y;
-    out.hz = t.z + mvz * pickS;
+    onx = 0; ony = 0; onz = 0;
+    const hx = (pickTier.x ?? 0) * bs;
+    const hy = ((pickTier.y0 ?? pickTier.y) + (pickTier.y1 ?? pickTier.y)) * 0.5 * bs;
+    const hz = (pickTier.z ?? 0) * bs;
+    out.hx = t.x - hx * cy - hz * sy + mvx * pickS;
+    out.hy = t.y + hy;
+    out.hz = t.z - hz * cy + hx * sy + mvz * pickS;
   }
 
   if (target === 0 && best >= len - 1e-4) return -1;

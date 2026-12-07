@@ -3,6 +3,7 @@
  * whose position the client predicts and then quietly corrects.
  */
 import { terrainHeight } from '../shared/terrain.js';
+import { ENEMY_HP, enemyKindOf } from '../shared/enemies.js';
 
 export interface NetPlayer {
   id: number;
@@ -39,6 +40,11 @@ export interface NetEnemy {
   hp: number;
   alive: boolean;
   kind: number;
+  /** P388: the authority's own speed (near tier only). The client draws the
+   *  gait from this instead of integrating a 1 cm-quantised position stream. */
+  spd?: number;
+  /** P388b: this row carried yaw. Far-tier rows are 4 fields and omit it. */
+  yawOk?: boolean;
 }
 
 type Input = {
@@ -99,8 +105,9 @@ export class Net {
   /** A mob took a hit / died. Death is where a ragdoll will attach later. */
   onMobHit?: (msg: { id: number; by: number; hp: number; k?: number; z?: number }) => void;
   onMobDown?: (msg: { id: number; by: number }) => void;
-  /** P361: a mob swung at somebody; drives the attack clip on the fleet. */
-  onMobAttack?: (msg: { id: number; by: number }) => void;
+  /** P361: a mob swung at somebody; drives the attack clip on the fleet.
+   *  P367: `s` is the authority's monotonic swing id (dedupe). */
+  onMobAttack?: (msg: { id: number; by: number; s?: number }) => void;
   /**
    * P300: `hello` — the socket is up but the room does not have a body for us
    * yet. Carries the id and the landing point so the menu camera can look at
@@ -217,22 +224,38 @@ export class Net {
             const cur = this.mobs.get(id);
             if (m.length >= 8) {
               const [, x, y, z, yaw, hp, alive, kind] = m;
+              // P388: 9th field is the authority's speed. Absent from an older
+              // server (and from every far row) — the fleet then falls back to
+              // integrating position over a whole far row.
+              const spd = m.length >= 9 ? Number(m[8]) : undefined;
               if (cur) {
                 cur.x = Number(x); cur.y = Number(y); cur.z = Number(z);
                 cur.yaw = Number(yaw); cur.hp = Number(hp);
                 cur.alive = alive === 1; cur.kind = Number(kind) || 1;
+                cur.spd = spd; cur.yawOk = true;
               } else {
-                this.mobs.set(id, { id, x: Number(x), y: Number(y), z: Number(z), yaw: Number(yaw), hp: Number(hp), alive: alive === 1, kind: Number(kind) || 1 });
+                this.mobs.set(id, { id, x: Number(x), y: Number(y), z: Number(z), yaw: Number(yaw), hp: Number(hp), alive: alive === 1, kind: Number(kind) || 1, spd, yawOk: true });
               }
             } else {
               const x = Number(m[1]);
               const z = Number(m[2]);
               const y = terrainHeight(x, z);
               const alive = m[3] === 1;
+              // P388: the far row carries its speed as a 5th field (an older
+              // server sends 4 and the fleet then integrates position instead).
+              const spd = m.length >= 5 ? Number(m[4]) : undefined;
+              // P376: the far-tier row omits `kind`, but the authority assigns
+              // the skin deterministically from the id. Derive the same number
+              // here so a distant woman does not pop into a man when she walks
+              // into the near tier.
+              const kind = enemyKindOf(id);
               if (cur) {
-                cur.x = x; cur.y = y; cur.z = z; cur.alive = alive;
+                cur.x = x; cur.y = y; cur.z = z; cur.alive = alive; cur.kind = kind;
+                // A far row carries no yaw (the fleet uses the travel direction),
+                // but it does carry speed — dropping that would regress the gait.
+                cur.spd = spd; cur.yawOk = false;
               } else {
-                this.mobs.set(id, { id, x, y, z, yaw: 0, hp: alive ? 80 : 0, alive, kind: 1 });
+                this.mobs.set(id, { id, x, y, z, yaw: 0, hp: alive ? ENEMY_HP : 0, alive, kind, spd, yawOk: false });
               }
             }
           }

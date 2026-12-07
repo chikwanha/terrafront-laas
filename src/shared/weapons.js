@@ -98,7 +98,11 @@ export const WEAPONS = {
   // all inside the published 5–10 MOA band, while the mechanical number stays
   // readable as the group a bench/prone shooter would get.
   carbine: {
-    name: 'CARBINE', damage: 26, cooldown: 0.08, mag: 30, reserve: 300,
+    name: 'CARBINE', damage: 48, damageSpread: 0.10, cooldown: 0.08, mag: 30, reserve: 300,
+    // P368: 5.56×45 M855 — 33-38 cm of 10 % gel, i.e. one torso and out. It
+    // tumbles and dumps most of its energy in the first body, so it carries
+    // through ONE more body at 65 % and no further.
+    pierce: 1, pierceFalloff: 0.65,
     reload: 2.1, spread: 0.00073, hold: 0.0014544, adsSpread: 0.42, recoil: 1.0, recovery: 0.36,
     speed: 880, drag: 0.00104, effective: 500, pellets: 1, tracer: 0xffe29a,
     zero: 600,
@@ -106,7 +110,29 @@ export const WEAPONS = {
     curve: { max: 120, n95: 8, delay: 0.15, rate: 180, reset: 0.2 },
   },
   rifle: {
-    name: 'MARKSMAN', damage: 42, cooldown: 0.2, mag: 20, reserve: 160,
+    // P370 (owner: "mk14 的伤害性参考现实再调一下") / P371 (owner: "mk14 改成
+    // 1-2 枪死（2 枪几率更高）"): 55 → 96, spread 3 % → 8 %.
+    //
+    // Real M80 ball out of an 18" MK14 is 9.5 g at ~833 m/s = 3,296 J; M855 out
+    // of the carbine is 4.0 g at ~900 m/s = 1,620 J (STANAG 4569 test data).
+    // The cartridge is 2.03x the carbine's energy and the old 55 was only 1.15x
+    // — the DMR hit like a slightly heavier M4, which is not what a full-power
+    // battle-rifle round does. 96 / 48 = **2.00x**, i.e. the real ratio.
+    //
+    // 96 ±8 % = 88.32-103.68 rolls 100 HP down in ONE round 24 % of the time and
+    // in TWO 76 % — the owner's "2 shots more likely" with a real chance of the
+    // one-shot a 7.62 torso hit deserves. The band is wide on purpose: at ±3 %
+    // the top is 98.9 and a one-shot is impossible; the 8 % is what buys it.
+    // Never 3: the floor 88.32 × 2 = 176.6.
+    damage: 96, damageSpread: 0.08, cooldown: 0.2, mag: 20, reserve: 160,
+    // P368/P370: 7.62×51 M80 — 45-55 cm of gel, the deepest of the four. Two
+    // extra bodies at 78 % each (74.9 / 58.4 on a 100 HP mob, i.e. each of them
+    // still down in 2) is what a battle rifle actually does to a line of
+    // unarmoured bodies; the old 75 % left the third body at 51.8, which is 2
+    // rounds by a 1.8 HP margin and read as a coin flip. The chain never
+    // one-shots (best second body 80.9), which is the point: the round has
+    // already spent itself on the first torso.
+    pierce: 2, pierceFalloff: 0.78,
     reload: 2.6, spread: 0.00044, hold: 0.0017453, adsSpread: 0.36, recoil: 1.45, recovery: 0.78,
     speed: 853, drag: 0.00062, effective: 800, pellets: 1, tracer: 0xffd28a,
     zero: 800,
@@ -116,14 +142,23 @@ export const WEAPONS = {
     curve: { max: 220, n95: 5, delay: 0.15, rate: 180, reset: 0.35 },
   },
   smg: {
-    name: 'VULTURE SMG', damage: 17, cooldown: 0.075, mag: 30, reserve: 300,
+    name: 'VULTURE SMG', damage: 26, damageSpread: 0.12, cooldown: 0.075, mag: 30, reserve: 300,
+    // P368: 9 mm FMJ is a drill — 55-65 cm of gel, it exits a torso with most of
+    // its speed. One extra body only, and it pays the steepest falloff (50 %)
+    // because a 124 gr ball round leaves little behind: it punches a hole, it
+    // does not tear one.
+    pierce: 1, pierceFalloff: 0.50,
     reload: 1.7, spread: 0.00087, hold: 0.0020362, adsSpread: 0.55, recoil: 0.60, recovery: 0.18,
     speed: 400, drag: 0.0028, effective: 200, pellets: 1, tracer: 0x9ad8ff,
     zero: 200,
     curve: { max: 25, n95: 12, delay: 0.15, rate: 180, reset: 0.2 },
   },
   shotgun: {
-    name: 'BREACH', damage: 9, cooldown: 0.25, mag: 8, reserve: 64,
+    name: 'BREACH', damage: 14, damageSpread: 0.06, cooldown: 0.25, mag: 8, reserve: 64,
+    // P368: a single 00 pellet (8.4 mm, 3.5 g, ~400 m/s) reaches 30-38 cm of gel
+    // and stays there, so pellets do NOT penetrate: `pierce: 0` keeps each one
+    // in the first body it touches.
+    pierce: 0, pierceFalloff: 1,
     reload: 2.9, spread: 0.013, aimError: 0.00058, hold: 0.0017453, adsSpread: 0.75,
     recoil: 1.70, recovery: 0.6,
     speed: 280, drag: 0.0060, effective: 70, pellets: 9, tracer: 0xffc878,
@@ -133,6 +168,61 @@ export const WEAPONS = {
 };
 
 export const WEAPON_ORDER = ['carbine', 'rifle', 'smg', 'shotgun'];
+
+/**
+ * P368 (owner: "加强伤害值…所有伤害可以是一个浮动值") — the damage ladder is now
+ * anchored to the ZOMBIE's 100 HP (see `ENEMY_HP`), not to a per-gun feel
+ * number, and every round rolls its own damage.
+ *
+ * P369 (owner: "既然是浮动伤害值，那么允许 m4 打躯干 2-3 枪死（3 枪死几率更高），
+ * smg 则 4-5 枪死"): the roll is now PER GUN (`damageSpread`), because "how
+ * often the count changes" is a design property of each weapon, not one global
+ * percentage. A count only flips when the roll lands near the HP boundary, so
+ * the width of the band is what buys the overlap:
+ *
+ *   carbine  48 ±10 %  → 2 shots ~17 %, 3 shots ~83 %   (48 × 2 = 96 mean)
+ *   rifle    96 ±8 %   → 1 shot 24 %, 2 shots 76 %  (88.32 × 2 = 176.6, never 3)
+ *   smg      26 ±12 %  → 4 shots ~86 %, 5 shots ~14 %   (26 × 4 = 104 mean)
+ *   shotgun  14 ±6 %   → 9 pellets 118-134 = one shell at contact, ~7 = two
+ *
+ * The band widths are the smallest that produce the wanted overlap while
+ * keeping the impossible cases impossible: the carbine's 3-shot floor is
+ * 43.2 × 3 = 129.6 (never needs 4) and its 1-shot ceiling 52.8 (never kills in
+ * 1); the SMG's 3-shot ceiling is 29.12 × 3 = 87.4 (never kills in 3).
+ *
+ * Heads (zombie tier multiplier 5, `ENEMY_HIT_TIERS`): carbine 216 at the worst
+ * roll, rifle 480, SMG 114.4 — every one of them one-shot, and the SMG is why
+ * the multiplier is 5 rather than 4: its ±12 % floor is 22.88, which × 4 is
+ * 91.5 and would have made one headshot in three fail. A shotgun pellet is
+ * 65.8-74.2, so TWO pellets (131.6 worst case) put a zombie down and one does
+ * not.
+ *
+ * The roll is DETERMINISTIC on the round id, so a replay, a probe and the
+ * authority all agree; clients never roll their own damage (they only see the
+ * `mobHit` hp that came out of this).
+ */
+export const DAMAGE_JITTER = 0.06;
+
+/** One 32-bit integer hash -> [0,1). Same mixer as `hash2` below. */
+function hash1(seed) {
+  let x = Math.imul((seed | 0) ^ 0x9e3779b9, 0x85ebca6b);
+  x ^= x >>> 13;
+  x = Math.imul(x, 0xc2b2ae35);
+  x ^= x >>> 16;
+  return (x >>> 0) / 4294967296;
+}
+
+/**
+ * A round's damage: base ±`spread` (the weapon's own `damageSpread`, falling
+ * back to `DAMAGE_JITTER`), deterministic on `seed`.
+ */
+export function rollDamage(base, seed, spread = DAMAGE_JITTER) {
+  const b = Number(base);
+  if (!Number.isFinite(b)) return 0;
+  const j = Number(spread);
+  if (!(j > 0)) return b;
+  return b * (1 + (hash1(seed) * 2 - 1) * j);
+}
 
 /**
  * P324 (owner: "武器上抬归零范围按对应武器设定，超过最大归零后只能按最大归零

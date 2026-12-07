@@ -78,6 +78,23 @@ const DUST_LIFE = 0.75;
 /** Dust clouds in flight at once. Rounds land at most a few times per second
  *  even in a full exchange; 16 covers a burst walked across a hillside. */
 const MAX_DUST = 16;
+/**
+ * P372 (owner: "命中丧尸的特效应该改为血雾"): blood spray.
+ *
+ * A bullet into a body does not spark. What leaves is a mist of atomised blood
+ * plus a handful of droplets, and both are DARK — blood is a low-albedo,
+ * strongly absorbing liquid, so it reads as a maroon smear that briefly blocks
+ * the light behind it, never as an orange glow. That is the whole reason the old
+ * emitter looked wrong: it was the tracer's additive ember card, reused, so the
+ * hit flashed white-hot at noon and lit the grass at night.
+ *
+ * 0.5 s of life: a 5 cm chest cavity holds ~0.3 L, which leaves as a puff small
+ * enough to dissipate in half a second at walking speeds.
+ */
+const BLOOD_LIFE = 0.5;
+/** Blood puffs alive at once. A shotgun lands 9 pellets; the cap is what keeps a
+ *  point-blank blast from painting the camera. */
+const MAX_BLOOD = 30;
 
 /** Candela. A real 7.62 tracer is a few cd and lights up essentially nothing —
  *  this is deliberately far above reality so a round crossing close by visibly
@@ -148,6 +165,10 @@ export interface FlightTarget {
   x: number;
   y: number;
   z: number;
+  /** P372: needed by the capsule hit test — the body's own frame decides where
+   *  the chest faces. Missing yaw falls back to 0, which is the same body with
+   *  his front along -Z. */
+  yaw?: number;
   dead: boolean;
 }
 
@@ -207,6 +228,13 @@ interface Dust {
   life: number;
   maxLife: number;
   size: number;
+  /** P372: differs between soil and blood. Dust decelerates hard and turns
+   *  buoyant; blood keeps its momentum and then falls. */
+  drag: number;
+  grav: number;
+  /** Upward drift the puff settles into (metres/second). 0 for blood: it only
+   *  ever goes down, which is what separates a spray from a cloud. */
+  buoy: number;
   /** Cumulative in-plane rotation, radians — the billow slowly corkscrews. */
   rot: number;
   spin: number;
@@ -262,7 +290,11 @@ function loadDustTextures() {
  * uniforms); the graph is identical across them so the pipeline compiles once
  * and the pool costs nothing but uniform writes.
  */
-function makeDustMaterial(tex: Texture): {
+function makeDustMaterial(
+  tex: Texture,
+  tint: [number, number, number] = [0.6, 0.54, 0.42],
+  fadePow = 1.6,
+): {
   mat: MeshStandardNodeMaterial; lifeU: Uni; tintU: Uni;
 } {
   const mat = new MeshStandardNodeMaterial({
@@ -288,13 +320,15 @@ function makeDustMaterial(tex: Texture): {
   // world-up vector explicitly with the view matrix instead.
   mat.normalNode = cameraViewMatrix.mul(vec4(0, 1, 0, 0)).xyz.normalize();
   const lifeU = uniform(1);
-  const tintU = uniform(vec3(0.6, 0.54, 0.42));
+  const tintU = uniform(vec3(tint[0], tint[1], tint[2]));
 
   const mask = texture(tex).sample(uv()).a;
   // Fade the density (not just the colour) so the puff dissipates instead of
-  // shrinking to a hard-edged disc. Aggressive at the tail: life^1.6.
+  // shrinking to a hard-edged disc. Dust keeps its body for most of its life
+  // (life^1.6); blood thins almost linearly — a mist is optically thin from the
+  // first frame, and a slow fade made it read as red smoke.
   mat.colorNode = tintU;
-  mat.opacityNode = mask.mul(pow(lifeU, float(1.6)));
+  mat.opacityNode = mask.mul(pow(lifeU, float(fadePow)));
   return { mat, lifeU, tintU };
 }
 
@@ -408,10 +442,12 @@ export class Tracers {
   private readonly flights: Flight[] = [];
   private readonly sparks: Spark[] = [];
   private readonly dust: Dust[] = [];
+  private readonly blood: Dust[] = [];
   private readonly freeStreaks: Mesh[] = [];
   private readonly freeHeads: Mesh[] = [];
   private readonly freeSparks: Mesh[] = [];
   private readonly freeDust: Dust[] = [];
+  private readonly freeBlood: Dust[] = [];
 
   private readonly dir = new Vector3();
   private readonly mid = new Vector3();
@@ -471,7 +507,19 @@ export class Tracers {
       m.receiveShadow = true;
       m.renderOrder = 6; // after opaque geometry; depth-tested since P211
       this.group.add(m);
-      this.freeDust.push({ mesh: m, lifeU: fx.lifeU, tintU: fx.tintU, life: 0, maxLife: DUST_LIFE, size: 1, rot: 0, spin: 0, vx: 0, vy: 0, vz: 0, bx: 0, by: 0, bz: 0 });
+      this.freeDust.push({ mesh: m, lifeU: fx.lifeU, tintU: fx.tintU, life: 0, maxLife: DUST_LIFE, size: 1, drag: 2.2, grav: 0, buoy: 0.15, rot: 0, spin: 0, vx: 0, vy: 0, vz: 0, bx: 0, by: 0, bz: 0 });
+    }
+    // P372: blood mist. Dark, matte, and driven by the real lights — a spray in
+    // shade is nearly black, which is what makes it read as liquid and not as a
+    // decal. Same node graph as dust, so it shares the compiled pipeline.
+    for (let i = 0; i < MAX_BLOOD; i++) {
+      const fx = makeDustMaterial(dustTextures[(i * 3) % DUST_FRAMES], [0.30, 0.028, 0.025], 1.1);
+      const m = new Mesh(quadGeo, fx.mat);
+      m.visible = false;
+      m.frustumCulled = false;
+      m.renderOrder = 6;
+      this.group.add(m);
+      this.freeBlood.push({ mesh: m, lifeU: fx.lifeU, tintU: fx.tintU, life: 0, maxLife: BLOOD_LIFE, size: 0.4, drag: 1.9, grav: 9.8, buoy: 0, rot: 0, spin: 0, vx: 0, vy: 0, vz: 0, bx: 0, by: 0, bz: 0 });
     }
   }
 
@@ -531,16 +579,42 @@ export class Tracers {
     this.camera = camera;
   }
 
-  /** Where a round stopped, as reported by the authority. */
-  impact(pos: Vector3, body: boolean, id: number) {
+  /**
+   * Where a round stopped, as reported by the authority.
+   *
+   * P372: `opts` carries what the old signature threw away — the surface kind
+   * (`kind`: 0 terrain, 2 trunk, 3 rock) and whether the head was hit. Both
+   * change the effect, because a body hit is blood, not sparks, and a head hit
+   * puts out several times the spray of a leg hit.
+   */
+  impact(pos: Vector3, body: boolean, id: number, opts: { kind?: number; head?: boolean } = {}) {
+    // The round's own velocity is the spray direction. Grab it before the
+    // flight is released: blood leaves the far side of the body, along the
+    // bullet, and a puff that ignores that reads as a red sticker.
+    let dx = 0;
+    let dy = 0;
+    let dz = 0;
     if (id !== 0) {
       for (let i = this.flights.length - 1; i >= 0; i--) {
-        if (this.flights[i].id !== id) continue;
+        const f = this.flights[i];
+        if (f.id !== id) continue;
+        const v = Math.hypot(f.vx, f.vy, f.vz) || 1;
+        dx = f.vx / v; dy = f.vy / v; dz = f.vz / v;
         this.releaseFlight(i);
         break;
       }
     }
-    this.puff(pos, body);
+    if (dx === 0 && dy === 0 && dz === 0 && this.camera) {
+      // A round we did not fire (or one already expired): the impact normal is
+      // unknown, so use the line of sight — blood sprays away from the shooter.
+      const c = this.camera.position;
+      const vx = pos.x - c.x;
+      const vy = pos.y - c.y;
+      const vz = pos.z - c.z;
+      const v = Math.hypot(vx, vy, vz) || 1;
+      dx = vx / v; dy = vy / v; dz = vz / v;
+    }
+    this.puff(pos, body, dx, dy, dz, opts.kind ?? 0, opts.head === true);
   }
 
   /**
@@ -649,17 +723,21 @@ export class Tracers {
       this.billboard(s.mesh);
     }
 
-    // Ground dust: expands while fading, decelerates as it billows. Brightness
-    // is no longer faked here — the Standard material takes it from the real
-    // lights, so a plume in shade is dark and one crossing a tracer's pool
-    // lights up without any per-frame bookkeeping.
-    for (let i = this.dust.length - 1; i >= 0; i--) {
-      const d = this.dust[i];
+    // Ground dust and blood share one integrator: same billboard plumbing, same
+    // fade curve, but different drag/gravity — a plume lofts, a spray falls.
+    this.stepPuffs(this.dust, this.freeDust, dt);
+    this.stepPuffs(this.blood, this.freeBlood, dt);
+  }
+
+  /** Expand, drift, face the camera, fade. One pass per puff. */
+  private stepPuffs(list: Dust[], free: Dust[], dt: number) {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const d = list[i];
       d.life -= dt;
       if (d.life <= 0) {
         d.mesh.visible = false;
-        this.freeDust.push(d);
-        this.dust.splice(i, 1);
+        free.push(d);
+        list.splice(i, 1);
         continue;
       }
       const k = 1 - d.life / d.maxLife;
@@ -669,10 +747,11 @@ export class Tracers {
       d.bx += d.vx * dt;
       d.by += d.vy * dt;
       d.bz += d.vz * dt;
-      // Drift decays; the residual rise is the hot-gas buoyancy of the flash.
-      d.vx *= Math.exp(-dt * 2.2);
-      d.vz *= Math.exp(-dt * 2.2);
-      d.vy += (0.15 - d.vy) * dt * 1.6;
+      // Momentum decays, then the vertical behaviour decides what it is: dust
+      // settles into a slow buoyant rise, blood simply falls.
+      d.vx *= Math.exp(-dt * d.drag);
+      d.vz *= Math.exp(-dt * d.drag);
+      d.vy += (d.buoy - d.vy) * dt * 1.6 - d.grav * dt;
       d.rot += d.spin * dt;
       this.placeCard(d.mesh, d.bx, d.by, d.bz, size * 0.5);
       this.billboard(d.mesh);
@@ -830,15 +909,32 @@ export class Tracers {
     mesh.quaternion.setFromRotationMatrix(this.basis);
   }
 
-  private puff(pos: Vector3, body: boolean) {
-    // Ground dust is spawned FIRST and unconditionally: the ember spark pool
-    // can be exhausted by a fast burst, and an early return here used to skip
-    // the dust entirely — the exact "no dust at all" symptom.
-    if (!body) this.spawnDust(pos);
+  /**
+   * Route one impact to the right effect.
+   *
+   * P372: a body hit is BLOOD. The previous version reused the tracer's hot
+   * additive dot for every body hit, so shooting a zombie threw an orange spark
+   * that glowed on its own at midnight — a combustion effect on a wound. Body
+   * hits now emit a dark mist along the bullet plus a few falling droplets, and
+   * no light at all. Stone keeps a sparse glint (quartz in granite really does
+   * throw sparks); soil and bark do not, because damp earth and wood do not.
+   */
+  private puff(pos: Vector3, body: boolean, dx: number, dy: number, dz: number, kind: number, head: boolean) {
+    if (body) {
+      this.spawnBlood(pos, dx, dy, dz, head);
+      return;
+    }
+    // Ground dust is spawned FIRST and unconditionally: the other pools can be
+    // exhausted by a fast burst, and an early return here used to skip the dust
+    // entirely — the exact "no dust at all" symptom.
+    this.spawnDust(pos, kind);
+    if (kind === 3 && Math.random() < 0.3) this.spawnSpark(pos, 0.12);
+  }
+
+  private spawnSpark(pos: Vector3, size: number) {
     const spark = this.freeSparks.pop() ?? this.recycleOldestSpark();
     if (!spark) return;
     spark.visible = true;
-    const size = body ? 0.34 : 0.2;
     spark.scale.set(size * 0.3, size * 0.3, 1);
     this.placeCard(spark, pos.x, pos.y, pos.z, size * 0.15);
     this.billboard(spark);
@@ -860,19 +956,87 @@ export class Tracers {
     });
   }
 
+  /**
+   * P372: blood mist at a body hit.
+   *
+   * One soft mist card plus a few droplets, all pushed ALONG the round: a
+   * high-velocity projectile leaves most of its energy on the far side, so the
+   * spray goes forward, not radially. The mist is `0.4 m` wide and lives half a
+   * second; a head hit multiplies the size and adds a second card, which is the
+   * legible difference the player already expects from a headshot.
+   */
+  private spawnBlood(pos: Vector3, dx: number, dy: number, dz: number, head: boolean) {
+    const big = head ? 1.55 : 1;
+    // Main mist. One card is enough at body-hit range: a shotgun lands nine
+    // pellets in the same tenth of a second, and two cards each turned the
+    // chest into a solid red disc.
+    this.pushBlood(pos, dx, dy, dz, 0.38 * big, BLOOD_LIFE * (1 + (big - 1) * 0.4), 1.9, 0.55, 0.9);
+    if (head) {
+      // A skull hit is a wider, faster burst — the one place the extra card is
+      // legible instead of muddy.
+      this.pushBlood(pos, dx, dy, dz, 0.30, BLOOD_LIFE * 0.85, 1.4, 0.7, 3.5);
+    }
+    // Droplets: small, fast, and straight down once the energy is gone.
+    const drops = head ? 3 : 2;
+    for (let i = 0; i < drops; i++) {
+      this.pushBlood(pos, dx, dy, dz, 0.07 + Math.random() * 0.05, 0.22 + Math.random() * 0.12, 3.2, 3.5, 9.8);
+    }
+  }
+
+  private pushBlood(
+    pos: Vector3, dx: number, dy: number, dz: number,
+    size: number, life: number, speed: number, drag: number, grav: number,
+  ) {
+    const d = this.freeBlood.pop() ?? this.recycleOldestBlood();
+    if (!d) return;
+    d.mesh.visible = true;
+    d.maxLife = life;
+    d.life = life;
+    d.size = size;
+    d.drag = drag;
+    d.grav = grav;
+    d.buoy = 0;
+    d.rot = Math.random() * Math.PI * 2;
+    d.spin = (Math.random() - 0.5) * 2.2;
+    d.bx = pos.x;
+    d.by = pos.y;
+    d.bz = pos.z;
+    this.placeCard(d.mesh, d.bx, d.by, d.bz, size * 0.5 + CARD_PUSH_EPS);
+    // Fan around the round's direction: mostly forward, a little sideways.
+    const jx = (Math.random() - 0.5) * 1.1;
+    const jy = (Math.random() - 0.5) * 1.1;
+    const jz = (Math.random() - 0.5) * 1.1;
+    const v = speed * (0.7 + Math.random() * 0.6);
+    d.vx = (dx + jx) * v;
+    d.vy = (dy + jy) * v;
+    d.vz = (dz + jz) * v;
+    d.lifeU.value = 1;
+    // Blood is dark and slightly variable: a fresh spray is maroon, a thin one
+    // reads almost black against foliage.
+    const j = (Math.random() - 0.5) * 0.05;
+    (d.tintU.value as Vector3).set(0.30 + j, 0.028 + j * 0.3, 0.025 + j * 0.2);
+    d.mesh.scale.set(size * 0.22, size * 0.22, 1);
+    this.blood.push(d);
+  }
+
   /** Raise a dirt plume at a ground impact. Tint is dry-meadow soil with a
-   *  little per-impact hue jitter so a burst doesn't stamp identical clouds. */
-  private spawnDust(pos: Vector3) {
+   *  little per-impact hue jitter so a burst doesn't stamp identical clouds.
+   *  P372: bark and stone get their own tint — a grey puff off a tree trunk was
+   *  one of the tells that the effect was a single generic cloud. */
+  private spawnDust(pos: Vector3, kind = 0) {
     const d = this.freeDust.pop() ?? this.recycleOldestDust();
     if (!d) return;
     d.mesh.visible = true;
     d.maxLife = DUST_LIFE * (0.85 + Math.random() * 0.3);
     d.life = d.maxLife;
-    d.size = 0.95 + Math.random() * 0.55;
+    d.size = kind === 0 ? 0.95 + Math.random() * 0.55 : 0.5 + Math.random() * 0.3;
+    d.drag = 2.2;
+    d.grav = 0;
+    d.buoy = 0.15;
     d.rot = 0;
     d.spin = (Math.random() - 0.5) * 1.6;
     d.bx = pos.x;
-    d.by = pos.y + 0.12;
+    d.by = pos.y + 0.06;
     d.bz = pos.z;
     this.placeCard(d.mesh, d.bx, d.by, d.bz, 0.11 + CARD_PUSH_EPS);
     // A little outward-and-up drift, then buoyancy takes over: the plume
@@ -883,7 +1047,16 @@ export class Tracers {
     d.vy = 0.55 + Math.random() * 0.3;
     d.lifeU.value = 1; // a recycled cloud still carries the tail value ~0
     const j = (Math.random() - 0.5) * 0.12;
-    (d.tintU.value as Vector3).set(0.6 + j, 0.54 + j * 0.8, 0.42 + j * 0.5);
+    if (kind === 2) {
+      // Bark / splintered wood: dark, dry, low contrast.
+      (d.tintU.value as Vector3).set(0.34 + j * 0.5, 0.26 + j * 0.4, 0.19 + j * 0.3);
+    } else if (kind === 3) {
+      // Stone dust: neutral grey, and it hangs instead of lofting.
+      (d.tintU.value as Vector3).set(0.55 + j * 0.5, 0.55 + j * 0.5, 0.56 + j * 0.5);
+      d.buoy = 0.05;
+    } else {
+      (d.tintU.value as Vector3).set(0.6 + j, 0.54 + j * 0.8, 0.42 + j * 0.5);
+    }
     d.mesh.scale.set(0.22, 0.22, 1);
     // CRITICAL: hand the cloud to update(). Without this the sprite sits at
     // its spawn scale/opacity forever — a static decal instead of a plume.
@@ -933,6 +1106,15 @@ export class Tracers {
   private recycleOldestDust(): Dust | null {
     if (this.dust.length === 0) return null;
     const oldest = this.dust.shift();
+    if (!oldest) return null;
+    oldest.mesh.visible = false;
+    return oldest;
+  }
+
+  /** P372: same for blood — a shotgun blast can outrun the pool. */
+  private recycleOldestBlood(): Dust | null {
+    if (this.blood.length === 0) return null;
+    const oldest = this.blood.shift();
     if (!oldest) return null;
     oldest.mesh.visible = false;
     return oldest;

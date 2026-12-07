@@ -41,16 +41,17 @@ import {
   HEAD_MULT,
   MUZZLE_SPEED,
   aimPoint,
+  castSegment,
   muzzlePoint,
   setMuzzleOffset,
   setShoulderOffset,
   shotOut,
   solveLaunchDir,
-  stepRound,
+  stepBallistics,
   viewPoint,
   zeroedAimPoint,
 } from '../shared/combat.js';
-import { WEAPONS, WEAPON_ORDER, weaponOf, spreadOffset, spreadRadius, breathFactor, setBreathGain, setBreathPeriod, setHoldScale, setMovePerMs, setMoveExponent, setMoveVertical, setZeroRange, zeroRange, PELLET_SEED_STEP, SWITCH_SECONDS, setBloomPerRecoil, setBaseMoa, setMaxMoa, setConeMoa, setN95, setRecoveryDelay, setRecoveryRate, setResetWindow, resetSpreadMoa, baseMoa, maxMoa, coneMoa, n95Of, recoveryDelayOf, recoveryRateOf, resetWindowOf, curveMoa, newSpreadState, noteShot, spreadMoaAt, stepSpread } from '../shared/weapons.js';
+import { WEAPONS, WEAPON_ORDER, weaponOf, spreadOffset, spreadRadius, breathFactor, rollDamage, setBreathGain, setBreathPeriod, setHoldScale, setMovePerMs, setMoveExponent, setMoveVertical, setZeroRange, zeroRange, PELLET_SEED_STEP, SWITCH_SECONDS, setBloomPerRecoil, setBaseMoa, setMaxMoa, setConeMoa, setN95, setRecoveryDelay, setRecoveryRate, setResetWindow, resetSpreadMoa, baseMoa, maxMoa, coneMoa, n95Of, recoveryDelayOf, recoveryRateOf, resetWindowOf, curveMoa, newSpreadState, noteShot, spreadMoaAt, stepSpread } from '../shared/weapons.js';
 import { advanceHours, sanitizeTimePatch, timeMessage, timeStateFromSaved } from '../shared/time.js';
 import {
   buildEnemyGrid,
@@ -60,12 +61,20 @@ import {
   ENEMY_ATTACK_DAMAGE,
   ENEMY_ATTACK_HEIGHT,
   ENEMY_ATTACK_RANGE,
+  ENEMY_ATTACK_HIT_RANGE,
+  nextRunGait,
   ENEMY_CORPSE_SECONDS,
   ENEMY_FAR_STRIDE,
   ENEMY_ATTACK_ANIM_SECONDS,
-  ENEMY_ATTACK_HIT_FRAME,
+  ENEMY_ATTACK_HIT_FRACTION,
+  ENEMY_ATTACK_JITTER,
+  ENEMY_ATTACK_RECOVERY,
   ENEMY_HIT_INTERVAL,
   ENEMY_HP,
+  ENEMY_SPEED,
+  ENEMY_BODIES,
+  enemyBodyIndex,
+  enemyKindOf,
   ENEMY_MAX_TOTAL,
   ENEMY_MID_RADIUS,
   ENEMY_MID_STRIDE,
@@ -76,6 +85,11 @@ import {
   sampleEnemySpawn,
   stepEnemy,
 } from '../shared/enemies.js';
+import {
+  parseHitCaps, sampleHitCaps, hitCapsFor,
+  clipSecondsOf, groundSpeedOf, isOneShot,
+} from '../shared/hitCaps.js';
+import { enemyMotion } from '../shared/motions.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const DIST = join(ROOT, 'dist');
@@ -93,6 +107,20 @@ const HEIGHTMAP = join(
   'terrain',
   WORLD === 'island' ? 'island-heightmap.bin' : 'laas-heightmap.bin',
 );
+// P381: per-frame hit-capsule offsets, baked offline from both GLBs. The
+// authority reads it ONCE at boot; entering a map or refreshing a client never
+// pays a bake. The QA wireframe fetches this same file, so the box drawn and
+// the box tested come from one source of truth.
+const HITCAPS = join(ROOT, 'public', 'data', 'hitcaps.bin');
+const hitCaps = parseHitCaps(readFileSync(HITCAPS));
+console.log(`[hitcaps] loaded ${hitCaps.variants.length} variants x `
+  + `${hitCaps.variants[0].clips.length} clips @ ${hitCaps.fps} fps`);
+// P385: one capsule per bone, straight from the baked table (HBC6). The
+// authority tests the SAME endpoints the QA wireframe draws — there is no
+// second construction to drift from.
+const HIT_CAPS = ENEMY_BODIES.map((_, i) => hitCapsFor(hitCaps, i));
+console.log(`[hitcaps] ${hitCaps.caps} bone capsules/variant: ` +
+  `${HIT_CAPS[0].map((c) => `${c.id} r${c.r.toFixed(2)}`).join(' ')}`);
 const hmBuf = readFileSync(HEIGHTMAP);
 installHeightmap(hmBuf.buffer.slice(hmBuf.byteOffset, hmBuf.byteOffset + hmBuf.byteLength));
 console.log(`[room] world=${WORLD} baked heightfield installed`, JSON.stringify(heightmapInfo()));
@@ -253,6 +281,9 @@ const zeroAimScratch = [0, 0, 0];
 const muzzleOut = [0, 0, 0];
 /** Last backend report posted by a client (why it is on WebGL2, if it is). */
 let lastGpu = null;
+/** P367: monotonic swing id. The client uses it to ignore duplicates so a
+ *  late packet cannot restart a claw that is already mid-swing. */
+let mobAttackSeq = 0;
 /**
  * The Sun/Moon/star clock lives here, NOT in the browser. Every client predicts
  * between broadcasts so the sky moves smoothly, but this object is the truth.
@@ -384,9 +415,22 @@ function snapshot() {
   for (const e of enemies.values()) {
     const d = e.targetDist ?? 0;
     if (e.dead || d < ENEMY_NEAR_RADIUS) {
-      mobs.push([e.id, +e.x.toFixed(2), +e.y.toFixed(2), +e.z.toFixed(2), +e.yaw.toFixed(2), Math.round(e.hp), e.dead ? 0 : 1, e.kind]);
+      // P388: 9th field is the body's OWN speed. The client used to integrate
+      // it from consecutive positions, but 30 Hz rows sampled at ~29 fps make
+      // that read 0.7 m/s one frame and 1.7 the next, which flipped the gait
+      // clip back and forth several times a second. The authority already knows
+      // the number `stepEnemyAnim` uses to pick the clip, so it ships it and the
+      // client cannot disagree about a single frame.
+      mobs.push([e.id, +e.x.toFixed(2), +e.y.toFixed(2), +e.z.toFixed(2),
+        +e.yaw.toFixed(2), Math.round(e.hp), e.dead ? 0 : 1, e.kind,
+        +Math.hypot(e.vx || 0, e.vz || 0).toFixed(2)]);
     } else if (mobileFull) {
-      mobs.push([e.id, +e.x.toFixed(1), +e.z.toFixed(1), e.dead ? 0 : 1]);
+      // P388: the 5th field is the speed here too. The client cannot integrate it
+      // from 0.1 m-quantised rows that land every 8 ticks — the sample it divides
+      // by often falls on a tick where the position has not moved yet, so a far
+      // walker alternated 0.0 / 1.9 m/s and its clip flickered idle↔walk.
+      mobs.push([e.id, +e.x.toFixed(1), +e.z.toFixed(1), e.dead ? 0 : 1,
+        +Math.hypot(e.vx || 0, e.vz || 0).toFixed(2)]);
     }
   }
   // No bullets array any more: hitscan means the only thing a client needs to
@@ -708,8 +752,9 @@ function fire(player) {
     const pdz = dirOut[2];
     if (p === 0) { headX = pdx; headY = pdy; headZ = pdz; }
     pelletDirs.push([+pdx.toFixed(5), +pdy.toFixed(5), +pdz.toFixed(5)]);
+    const rid = roundId++;
     const round = {
-      id: roundId++,
+      id: rid,
       owner: player.id,
       x: muzzleOut[0],
       y: muzzleOut[1],
@@ -718,7 +763,12 @@ function fire(player) {
       vy: pdy * w.speed,
       vz: pdz * w.speed,
       drag: w.drag,
-      damage: w.damage,
+      // P368/P369: the gun's own ±roll, deterministic on the round id (see
+      // rollDamage), plus the cartridge's penetration budget — how many EXTRA
+      // bodies it carries through and what each one costs.
+      damage: rollDamage(w.damage, rid, w.damageSpread),
+      pierce: w.pierce ?? 0,
+      pierceFalloff: w.pierceFalloff ?? 1,
       weapon: player.weapon,
       born: tick,
       target0: view.target,
@@ -761,6 +811,72 @@ function fire(player) {
  * start of the tick to where it stands now — that is the whole point of doing
  * this per tick instead of as a ray.
  */
+/** Bodies this round has already damaged — it cannot catch them twice. */
+const pierceIgnore = new Set();
+/** Impacts of one round this tick, in travel order. */
+const pierceHits = [];
+
+/**
+ * P368: resolve one round for this tick, following it THROUGH bodies while the
+ * cartridge still has penetration left.
+ *
+ * `round.pierce` counts EXTRA bodies beyond the first, `round.pierceFalloff` is
+ * the multiplier each one costs (`0.65^depth` on the rolled damage). Only flesh
+ * is penetrated: terrain, trunks and rocks stop the round dead, exactly as
+ * before — a bullet that punched through a tree would make the whole
+ * `rayObstacles` cover model a lie.
+ *
+ * Returns false while the round is still in the air (nothing inside this
+ * tick's segment), true once it is spent. `pierceHits` is filled either way.
+ */
+function resolveRound(round, dt, targets) {
+  const ox = round.x;
+  const oy = round.y;
+  const oz = round.z;
+  stepBallistics(round, dt);
+  pierceHits.length = 0;
+  pierceIgnore.clear();
+  let sx = ox;
+  let sy = oy;
+  let sz = oz;
+  let depth = 0;
+  const budget = Math.max(0, round.pierce | 0);
+  for (;;) {
+    const hit = castSegment(sx, sy, sz, round.x, round.y, round.z, targets, shotOut, dt, 2, 0, 0, pierceIgnore);
+    if (hit < 0) return depth > 0; // still flying (or the tail of a pierce run is clear)
+    // The reticle wins on a body it was covering at launch — same rule the
+    // single-hit version applied (`stepRound`).
+    if (shotOut.target !== 0 && shotOut.target === round.target0) shotOut.head = round.head0 === 1;
+    if (shotOut.target === 0) {
+      // Terrain / trunk / rock / end of range: the round ends here.
+      pierceHits.push({
+        target: 0, head: false, zone: 1, mult: 1, kind: shotOut.kind, depth,
+        x: shotOut.x, y: shotOut.y, z: shotOut.z,
+        nx: shotOut.nx, ny: shotOut.ny, nz: shotOut.nz,
+      });
+      return true;
+    }
+    pierceHits.push({
+      target: shotOut.target, head: shotOut.head, zone: shotOut.zone, mult: shotOut.mult, kind: 1, depth,
+      x: shotOut.x, y: shotOut.y, z: shotOut.z,
+      nx: 0, ny: 0, nz: 0,
+    });
+    if (depth >= budget) return true; // out of penetration: it stops in this body
+    pierceIgnore.add(shotOut.target);
+    depth++;
+    // Resume a hair past the entry point, still aiming at the END of this
+    // tick's travel: the round has already covered the first part of it.
+    const dx = round.x - sx;
+    const dy = round.y - sy;
+    const dz = round.z - sz;
+    const len = Math.hypot(dx, dy, dz) || 1;
+    const bump = Math.min(0.05, len * 0.5);
+    sx = shotOut.x + (dx / len) * bump;
+    sy = shotOut.y + (dy / len) * bump;
+    sz = shotOut.z + (dz / len) * bump;
+  }
+}
+
 function stepRounds(dt) {
   for (let i = rounds.length - 1; i >= 0; i--) {
     const round = rounds[i];
@@ -770,42 +886,46 @@ function stepRounds(dt) {
     }
     for (const e of enemies.values()) if (!e.dead) roundTargets.push(e);
 
-    if (!stepRound(round, dt, roundTargets, shotOut)) {
+    if (!resolveRound(round, dt, roundTargets)) {
       if (tick - round.born > BULLET_FLIGHT * TICK_RATE) rounds.splice(i, 1);
       continue;
     }
 
-    if (shotOut.target) {
-      const victim = players.get(shotOut.target)?.player;
-      const mob = enemies.get(shotOut.target);
-      if (victim || mob) {
-        hitsLanded++;
-        if (shotOut.head) headshots++;
-        // P362: players keep the old head multiplier; mobs use their own
-        // per-body-part table from castSegment. Applying HEAD_MULT here as well
-        // would double-count a zombie headshot (2 x 2).
-        const base = round.damage ?? BULLET_DAMAGE;
-        if (victim) damagePlayer(victim, base * (shotOut.head ? HEAD_MULT : 1), round.owner);
-        else damageEnemy(mob, base * shotOut.mult, round.owner, shotOut.zone);
+    const falloff = round.pierceFalloff ?? 1;
+    for (let h = 0; h < pierceHits.length; h++) {
+      const hitInfo = pierceHits[h];
+      if (hitInfo.target) {
+        const victim = players.get(hitInfo.target)?.player;
+        const mob = enemies.get(hitInfo.target);
+        if (victim || mob) {
+          hitsLanded++;
+          if (hitInfo.head) headshots++;
+          // P362: players keep the old head multiplier; mobs use their own
+          // per-body-part table from castSegment. Applying HEAD_MULT here as
+          // well would double-count a zombie headshot.
+          // P368: each body past the first costs `falloff` of the damage.
+          const base = (round.damage ?? BULLET_DAMAGE) * Math.pow(falloff, hitInfo.depth);
+          if (victim) damagePlayer(victim, base * (hitInfo.head ? HEAD_MULT : 1), round.owner);
+          else damageEnemy(mob, base * hitInfo.mult, round.owner, hitInfo.zone);
+        }
       }
+      broadcast({
+        t: 'impact',
+        b: round.id,
+        o: [+hitInfo.x.toFixed(2), +hitInfo.y.toFixed(2), +hitInfo.z.toFixed(2)],
+        // `t` is the WIRE MESSAGE TYPE for every other packet; a second `t` key
+        // here silently overwrote 'impact' with the victim id, so the client's
+        // switch never dispatched this message at all. Rename the payload field.
+        v: hitInfo.target,
+        k: hitInfo.head ? 1 : 0,
+        // P142: surface kind (2 trunk, 3 rock) + surface normal, so every client
+        // can stamp a bullet-hole decal flat on the bark/stone. 0 = terrain.
+        s: hitInfo.kind === 2 || hitInfo.kind === 3 ? hitInfo.kind : 0,
+        n: hitInfo.kind >= 2
+          ? [+hitInfo.nx.toFixed(3), +hitInfo.ny.toFixed(3), +hitInfo.nz.toFixed(3)]
+          : undefined,
+      });
     }
-
-    broadcast({
-      t: 'impact',
-      b: round.id,
-      o: [+shotOut.x.toFixed(2), +shotOut.y.toFixed(2), +shotOut.z.toFixed(2)],
-      // `t` is the WIRE MESSAGE TYPE for every other packet; a second `t` key
-      // here silently overwrote 'impact' with the victim id, so the client's
-      // switch never dispatched this message at all. Rename the payload field.
-      v: shotOut.target,
-      k: shotOut.head ? 1 : 0,
-      // P142: surface kind (2 trunk, 3 rock) + surface normal, so every client
-      // can stamp a bullet-hole decal flat on the bark/stone. 0 = terrain.
-      s: shotOut.kind === 2 || shotOut.kind === 3 ? shotOut.kind : 0,
-      n: shotOut.kind >= 2
-        ? [+shotOut.nx.toFixed(3), +shotOut.ny.toFixed(3), +shotOut.nz.toFixed(3)]
-        : undefined,
-    });
     rounds.splice(i, 1);
   }
 }
@@ -954,6 +1074,80 @@ function isEditorFrozen() {
 }
 
 /**
+ * P382: authority-side animation clock. The client derives its clip/phase from
+ * interpolated packets; the server cannot read that without trusting the
+ * client. Instead we RECREATE the same choice from authority data we already
+ * own (attackUntil, downAt, vx/vz) and sample the baked bone-socket table.
+ * No new network fields, no cheating surface: `animOff` (24 floats per tier:
+ * Tf + TfInv) is written here, every tick, on the server's own objects — the
+ * exact moment `castSegment` reads it.
+ *
+ * Frame timing mirrors enemyFleet.writeSlot: idle/walk phase is seeded from
+ * the id hash on clip change and advances at the movement rate; attack plays
+ * from the authority lock window; death starts at downAt.
+ */
+/** Per-mob motion indices, cached on the entity: `enemyMotion` is 5 hashes and
+ *  this runs 30 times a second for up to 1024 bodies. Deriving it from the id
+ *  is what lets the authority sample the SAME clip the client draws — the
+ *  choice never goes on the wire. */
+function motionOf(e) {
+  if (!e.motionOf) e.motionOf = enemyMotion(e.id);
+  return e.motionOf;
+}
+
+/** Reusable capsule scratch. These were dropped when `stepEnemyAnim` was
+ *  rewritten to sample the per-mob motion pool and the tick started throwing
+ *  `ReferenceError`, which kills the whole room tick (no movement AND no hit
+ *  tests) — that is the "all zombies frozen" regression of P390. */
+const animScratch = new Float32Array(hitCaps.caps * 6);
+
+function stepEnemyAnim(e, dt) {
+  const variant = enemyBodyIndex(e.kind);
+  const m = motionOf(e);
+  let clip;
+  let t;
+  if (e.dead) {
+    clip = m.death;
+    t = Math.max(0, (tick - e.downAt) / TICK_RATE);
+  } else if (tick < e.attackUntil) {
+    clip = m.attack;
+    const len = clipSecondsOf(hitCaps, variant, clip);
+    const lock = Math.max(1, e.attackTicks || Math.round(len * TICK_RATE));
+    t = (1 - (e.attackUntil - tick) / lock) * len;
+  } else {
+    const speed = Math.hypot(e.vx || 0, e.vz || 0);
+    const moving = speed > 0.28;
+    // P390: two gaits, two clips. `nextRunGait` is the same latch the client
+    // runs (from the same measured speed), so both sides switch on the same
+    // frame instead of one drawing a shamble while the other samples a sprint.
+    // A mob that cannot sprint never reaches the enter threshold anyway —
+    // `stepEnemy` caps it at ENEMY_SPEED.
+    e.animRun = nextRunGait(!!e.animRun, speed);
+    clip = moving ? (e.animRun ? m.run : m.walk) : m.idle;
+    if (moving) {
+      // Must be the exact expression enemyFleet.writeSlot uses: measured ground
+      // speed of THIS mob's clip, scaled by the body.
+      const gs = groundSpeedOf(hitCaps, variant, clip);
+      const target = gs > 1e-4 ? speed / (gs * (e.bodyScale || 1)) : 1;
+      const goal = Math.min(3.2, Math.max(0.35, target));
+      const prev = e.animRate === undefined ? 1 : e.animRate;
+      e.animRate = prev + (goal - prev) * (1 - Math.exp(-dt * 8));
+    } else {
+      e.animRate = 1;
+    }
+    const len = clipSecondsOf(hitCaps, variant, clip);
+    const seed = ((e.id * 37) % 97) / 97 * len;
+    t = (e.animClip === clip ? e.animT : seed) + dt * e.animRate;
+    if (t > 60) t -= 60;
+  }
+  e.animClip = clip;
+  e.animT = t;
+  sampleHitCaps(hitCaps, variant, clip, t, animScratch);
+  if (!e.animOff) e.animOff = new Float32Array(hitCaps.caps * 6);
+  e.animOff.set(animScratch);
+}
+
+/**
  * P360: a standing population over the whole play disc, simulated in three
  * distance tiers. Every decision is authority-side; clients interpolate the
  * snapshot. Corpses linger for the death pose until the ragdoll pass replaces
@@ -999,6 +1193,7 @@ function simulateEnemies(dt) {
       if (!spot) break;
       const id = nextEnemyId++;
       const e = makeEnemy(id, spot[0], spot[1], tick);
+      e.hitCaps = HIT_CAPS[enemyBodyIndex(e.kind)];
       enemies.set(id, e);
       // Spawn announcement is still useful: a client that receives it can show
       // the body immediately instead of waiting for the next snapshot row.
@@ -1011,6 +1206,7 @@ function simulateEnemies(dt) {
   enemiesMid.length = 0;
   enemiesFar.length = 0;
   for (const e of enemies.values()) {
+    stepEnemyAnim(e, dt);
     if (e.dead) continue;
     let target = null;
     let best = Infinity;
@@ -1030,13 +1226,12 @@ function simulateEnemies(dt) {
     buildEnemyGrid(enemiesNear, enemyGrid);
     for (let i = 0; i < enemiesNear.length; i++) {
       const e = enemiesNear[i];
-      // P362c: a swinging body is planted. It may keep facing its target (so
-      // the claw reads), but the animation owns its feet until it ends.
-      if (tick < e.attackUntil) {
-        const t = e.target;
-        if (t && !t.dead) e.yaw = Math.atan2(-(t.x - e.x), -(t.z - e.z));
-        continue;
-      }
+      // P362c/P367: a swinging body is planted for the whole clip. Frame-data
+      // convention is that the wind-up LOCKS the facing — the body commits to
+      // the direction it started in. This branch used to re-aim at the target
+      // every tick, which made the claw track a strafing player like a homing
+      // missile and removed the dodge window the delayed hit was built for.
+      if (tick < e.attackUntil) continue;
       collectNeighbors(e, enemyGrid, enemyNeighbors);
       stepEnemy(e, e.target, enemyNeighbors, dt, true);
     }
@@ -1075,9 +1270,12 @@ function simulateEnemies(dt) {
     // wind-up does not.
     const victim = mob.target;
     if (!victim || victim.dead) continue;
-    // P275 height gate: `ENEMY_ATTACK_RANGE` is planar and mobs are pinned to
-    // the terrain, so the vertical test still decides reach.
-    if (Math.hypot(victim.x - mob.x, victim.z - mob.z) > ENEMY_ATTACK_RANGE
+    // P275 height gate: the range tests are planar and mobs are pinned to the
+    // terrain, so the vertical test still decides reach.
+    // P390: the CONTACT test is looser than the wind-up gate (owner: "命中的距离
+    // 可以比判断出抓的距离稍远一点") — the mob keeps stepping in during the
+    // wind-up, and a player who backs off half a step still ate the swing.
+    if (Math.hypot(victim.x - mob.x, victim.z - mob.z) > ENEMY_ATTACK_HIT_RANGE
       || Math.abs(victim.y - mob.y) > ENEMY_ATTACK_HEIGHT) continue;
     if (tick - (victim.lastMobHit ?? -999) < hitGate) continue;
     const n = enemyAttackTally.get(victim.id) || 0;
@@ -1101,12 +1299,33 @@ function simulateEnemies(dt) {
     if (!target || e.targetDist > ENEMY_ATTACK_RANGE
       || Math.abs(target.y - e.y) > ENEMY_ATTACK_HEIGHT
       || tick < e.nextAttack) continue;
-    // P362c: the swing animation must finish before the body may walk again
-    // or start another swing — cooldown alone was shorter than the clip.
-    e.attackUntil = tick + Math.round(ENEMY_ATTACK_ANIM_SECONDS * TICK_RATE);
-    e.nextAttack = Math.max(tick + Math.round(ENEMY_ATTACK_COOLDOWN * TICK_RATE), e.attackUntil);
-    broadcast({ t: 'mobAttack', id: e.id, by: target.id });
-    pendingMobHits.push({ at: tick + Math.round(ENEMY_ATTACK_HIT_FRAME * TICK_RATE), mobId: e.id });
+    // P362c/P367: startup -> active -> recovery, the frame-data timeline every
+    // action game uses. `attackUntil` is the clip (startup + active + the
+    // in-clip recovery); the extra ENEMY_ATTACK_RECOVERY gap on top is the
+    // punish window, and the id-derived jitter keeps a batched crowd from
+    // pulsing in lockstep.
+    // Facing is committed HERE, once, at wind-up (see the near-tier loop).
+    e.yaw = Math.atan2(-(target.x - e.x), -(target.z - e.z));
+    // P390: the lock window is THIS mob's own attack clip, because the pool
+    // holds three swings of different lengths (1.8 / 2.5 / 3.4 s). The hit frame
+    // stays a FRACTION of the clip, so the claw still lands on the animation's
+    // contact frame whatever swing was drawn.
+    const atkTicks = Math.max(1, Math.round(
+      clipSecondsOf(hitCaps, enemyBodyIndex(e.kind), motionOf(e).attack) * TICK_RATE));
+    e.attackTicks = atkTicks;
+    e.attackUntil = tick + atkTicks;
+    const jitter = ((e.id * 37) % 97) / 97 * ENEMY_ATTACK_JITTER;
+    e.nextAttack = Math.max(
+      tick + Math.round(ENEMY_ATTACK_COOLDOWN * TICK_RATE),
+      e.attackUntil + Math.round((ENEMY_ATTACK_RECOVERY + jitter) * TICK_RATE),
+    );
+    // P367: monotonic id so the client can drop a duplicate / reordered packet
+    // instead of restarting the clip it is already playing.
+    broadcast({ t: 'mobAttack', id: e.id, by: target.id, s: ++mobAttackSeq });
+    pendingMobHits.push({
+      at: tick + Math.max(1, Math.round(atkTicks * ENEMY_ATTACK_HIT_FRACTION)),
+      mobId: e.id,
+    });
   }
 }
 
