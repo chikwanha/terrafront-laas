@@ -312,6 +312,17 @@ export class Net {
     else this.queue.push(payload);
   }
 
+  /**
+   * Map editor: hold the mob simulation while the map is being laid out. The
+   * flag rides the player object on the server, so a socket that dies in the
+   * editor releases the room without a goodbye packet.
+   */
+  sendEditorFreeze(on: boolean) {
+    const payload = JSON.stringify({ t: 'editorFreeze', on: !!on });
+    if (this.ws?.readyState === 1) this.ws.send(payload);
+    else this.queue.push(payload);
+  }
+
   sendSwitch(weapon: string) {    const payload = JSON.stringify({ t: 'switch', w: weapon });
     if (this.ws?.readyState === 1) this.ws.send(payload);
   }

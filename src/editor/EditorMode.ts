@@ -31,6 +31,7 @@ interface ControlsLike {
 
 interface NetLike {
   sendGm(on: boolean): void;
+  sendEditorFreeze(on: boolean): void;
   sendTime(patch: { h?: number; s?: number; a?: boolean; az?: number; el?: number }): void;
   onProps?: (msg: { props: PlacedProp[] }) => void;
 }
@@ -413,6 +414,9 @@ export function installEditorMode(opts: EditorOptions): EditorMode {
     game.setFreeCam(true);
     game.setEditFrozen(true);
     net?.sendGm(true);
+    // P365: hold the mobs. Room-wide by necessity — they are authority-owned,
+    // so a client-side freeze would snap back the moment the mode closes.
+    net?.sendEditorFreeze(true);
     cam.enabled = true;
     // Camera: rise to ENTER_HEIGHT over the ground beneath it and look down.
     // Yaw is kept so opening the mode does not spin the map under the cursor.
@@ -443,10 +447,10 @@ export function installEditorMode(opts: EditorOptions): EditorMode {
     mouseX = r.left + r.width * 0.5;
     mouseY = r.top + r.height * 0.5;
     panel.setStatus(editBoot
-      ? '编辑已固化布局：改动后点「固化」才写盘'
+      ? '编辑已固化布局：改动后点「固化」才写盘 · 敌人已冻结'
       : (bakedCount > 0
-        ? `上帝模式：还有 ${bakedCount} 个已固化物体，要改请点「编辑固化布局」（需重载一次）`
-        : '上帝模式：12:00 · 时间已暂停（退出恢复）'));
+        ? `上帝模式：还有 ${bakedCount} 个已固化物体，要改请点「编辑固化布局」（需重载一次） · 敌人已冻结`
+        : '上帝模式：12:00 · 时间已暂停 · 敌人已冻结（退出恢复）'));
     if (editBoot && baseline === null) baseline = signature();
   }
 
@@ -461,6 +465,7 @@ export function installEditorMode(opts: EditorOptions): EditorMode {
     panel.setVisible(false);
     game.setEditFrozen(false);
     net?.sendGm(false);
+    net?.sendEditorFreeze(false);
     // Hand the clock back exactly as it was found (midday/frozen is only ours
     // while the editor is open).
     if (clockWas) {

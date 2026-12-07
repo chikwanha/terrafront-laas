@@ -941,6 +941,19 @@ function simulate(dt) {
 }
 
 /**
+ * P365: is the map editor currently holding the world?
+ *
+ * The flag lives on the player, not on a module-level counter: a player object
+ * dies with its socket (`ws.on('close')`), so a browser that is closed while
+ * still in the editor cannot leave the room frozen forever. That is the same
+ * reason `gm` is stored per player.
+ */
+function isEditorFrozen() {
+  for (const { player } of players.values()) if (player.editor) return true;
+  return false;
+}
+
+/**
  * P360: a standing population over the whole play disc, simulated in three
  * distance tiers. Every decision is authority-side; clients interpolate the
  * snapshot. Corpses linger for the death pose until the ragdoll pass replaces
@@ -953,6 +966,19 @@ function simulate(dt) {
  * bodies just walk towards the nearest player and are re-synced at 4 Hz.
  */
 function simulateEnemies(dt) {
+  // P365: while anybody is in the map editor the whole population is held.
+  // Freezing is room-wide because a per-client freeze cannot exist: mobs are
+  // authority-owned, so "frozen for me" would just be an interpolator that
+  // snaps back the moment the editor closes. Holding them is also the only way
+  // the map stands still long enough to place something against it.
+  if (isEditorFrozen()) {
+    // A swing already in the air is DROPPED, not deferred: `pendingMobHits` is
+    // drained by tick, so a hit scheduled before the freeze would otherwise
+    // land on whoever is standing there after it ends.
+    if (pendingMobHits.length) pendingMobHits.length = 0;
+    return;
+  }
+
   const livingPlayers = [];
   for (const { player } of players.values()) if (!player.dead) livingPlayers.push(player);
 
@@ -1460,6 +1486,13 @@ function handlePacket(entry, id, raw) {
       p.gm = !!msg.on;
       if (p.gm) p.hp = MAX_HP;
     }
+  } else if (msg.t === 'editorFreeze') {
+    // P365: the editor holds the mob simulation for the whole room while it is
+    // open (see `isEditorFrozen`). No `dt` trick: `simulateEnemies` returns
+    // before the corpse ageing, the refill and the tier split, so nothing moves,
+    // nothing spawns and no claw lands while the map is being laid out.
+    const p = players.get(id)?.player;
+    if (p) p.editor = !!msg.on;
   } else if (msg.t === 'zero') {
     // P324: per-weapon zero range from the F1 panel. The barrel elevation is
     // solved on this side too, so the slider must land here or the tracers the

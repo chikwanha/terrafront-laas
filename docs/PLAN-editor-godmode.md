@@ -265,3 +265,24 @@ three 的 InstancedMesh 会在节点材质里自动乘 `instanceMatrix` → 得�
 `probe-baked-door.mjs`（普通启动 veg.fixed=2 + 按钮计数）、
 `probe-bake-merge.mjs`（普通启动固化 2→3 不删旧）、
 `probe-bake-roundtrip.mjs`（编辑启动删 1 → 固化 → 自动回普通启动，file=2 / batch=1 / 建筑=1）。
+
+## 13. 编辑时冻结敌人（2026-12-07，P365）
+
+**为什么必须服务器做**：敌人（僵尸）是权威侧模拟的（`src/shared/enemies.js` 的
+`stepEnemy` 在 `src/server/index.mjs` 的 `simulateEnemies` 里跑，分近/中/远三档步进），
+客户端只是按快照插值。纯客户端"冻住"只能是让插值停在原地，一退出就跳回去，
+而且冻结期间服务器照样算爪击 —— 那不叫冻结，叫看不到。
+
+**实现**：`{t:'editorFreeze', on}` → 挂在 `player.editor` 上（跟 `gm` 同一个位置）。
+`simulateEnemies` 开头 `isEditorFrozen()` 直接 return：尸体老化、补员、分档、转向、
+爪击全部不跑；已经在挥、尚未落地的爪（`pendingMobHits`）**丢弃而不是延后**，
+否则冻结几秒后解除，人会凭空挨一下。
+
+**为什么按玩家存标志而不是模块计数**：玩家对象随 socket 死亡（`ws.on('close')`），
+所以浏览器在编辑模式里被直接关掉也会自动解冻，不需要"再见"包 ——
+这一点顺手补上了 §12 留下的时钟残留问题的同类风险（时钟是全局值，做不到）。
+
+**影响面**：房间级。同一时刻只要有一个人开着编辑器，整个房间的敌人都停。
+理由和借用时钟一致：只有一个世界。实测 `probe-freeze.mjs`
+（459 只在线时进入，冻结期间 872 只位置最大位移 0.00 m / 1.5 s、新生成 0 只；
+退出后 2.08 m / 1.5 s 恢复行走）。
