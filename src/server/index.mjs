@@ -35,6 +35,7 @@ import {
   SLOPE_SLIDE_MIN_DEG,
 } from '../shared/movement.js';
 import { PLAYER_RADIUS, resolveObstacles, installObstacles, obstaclesInfo } from '../shared/obstacles.js';
+import { clawConnects } from '../shared/playerHitbox.js';
 import {
   ADS_BOOM,
   BULLET_FLIGHT,
@@ -62,6 +63,7 @@ import {
   ENEMY_ATTACK_HEIGHT,
   ENEMY_ATTACK_RANGE,
   ENEMY_ATTACK_HIT_RANGE,
+  ENEMY_CLAW_REACH,
   nextRunGait,
   ENEMY_CORPSE_SECONDS,
   ENEMY_FAR_STRIDE,
@@ -233,6 +235,26 @@ const enemiesNear = [];
 const enemiesMid = [];
 const enemiesFar = [];
 const enemyGrid = new Map();
+
+/**
+ * P391: the mobs a player's body can actually touch. Only the near tier is
+ * scanned (150 m, refreshed last tick — that is the position the player will be
+ * standing against) and only within 4 m of it, so a full population costs a few
+ * hundred squared distances per player rather than a thousand.
+ */
+const playerBlockers = [];
+function blockersNear(x, z, out) {
+  out.length = 0;
+  for (let i = 0; i < enemiesNear.length; i++) {
+    const e = enemiesNear[i];
+    if (e.dead) continue;
+    const dx = e.x - x;
+    const dz = e.z - z;
+    if (dx * dx + dz * dz > 16) continue;
+    out.push(e);
+  }
+  return out;
+}
 const enemyNeighbors = [];
 const enemyAttackTally = new Map();
 /**
@@ -999,7 +1021,10 @@ function simulate(dt) {
     // the body's CURRENT position, so a lagged packet cannot teleport a round.
     player.muzzleWorld = input.muzzle;
     const fireInput = passInput(player, input);
-    stepPlayer(player, fireInput, dt);
+    // P391: zombies are solid. The list is the previous tick's near tier, i.e.
+    // exactly the bodies the player is about to walk into.
+    stepPlayer(player, fireInput, dt,
+      blockersNear(player.x, player.z, playerBlockers));
 
     // Reload bookkeeping runs before the trigger (P141): a manual R must
     // interrupt fire on the same tick instead of spending one more round. The
@@ -1270,13 +1295,14 @@ function simulateEnemies(dt) {
     // wind-up does not.
     const victim = mob.target;
     if (!victim || victim.dead) continue;
-    // P275 height gate: the range tests are planar and mobs are pinned to the
-    // terrain, so the vertical test still decides reach.
-    // P390: the CONTACT test is looser than the wind-up gate (owner: "命中的距离
-    // 可以比判断出抓的距离稍远一点") — the mob keeps stepping in during the
-    // wind-up, and a player who backs off half a step still ate the swing.
-    if (Math.hypot(victim.x - mob.x, victim.z - mob.z) > ENEMY_ATTACK_HIT_RANGE
-      || Math.abs(victim.y - mob.y) > ENEMY_ATTACK_HEIGHT) continue;
+    // P391: the contact test now runs against the PLAYER'S HIT CAPSULE instead
+    // of a point. Two things change and both are the point of the change:
+    //   - horizontal: a surface distance (the body has a radius), so the authored
+    //     centre range still means what it did at P390;
+    //   - vertical: the claw's actual contact height must fall inside the body,
+    //     which stops a mob under a 1.5 m ledge from clawing someone standing on
+    //     top of it — the old `|dy| < ENEMY_ATTACK_HEIGHT` allowed exactly that.
+    if (!clawConnects(mob, victim, ENEMY_CLAW_REACH)) continue;
     if (tick - (victim.lastMobHit ?? -999) < hitGate) continue;
     const n = enemyAttackTally.get(victim.id) || 0;
     if (n >= ENEMY_ATTACK_CONCURRENT) continue;

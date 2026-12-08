@@ -5,6 +5,7 @@
  */
 import { clampToWorld, terrainHeight, waterLevel } from './terrain.js';
 import { PLAYER_RADIUS, resolveObstacles } from './obstacles.js';
+import { blockOutOfMobs } from './playerHitbox.js';
 
 /**
  * Top ground speed with the move stick fully pushed, m/s. Went 2 -> 3 for the
@@ -417,7 +418,21 @@ export function slopeDegAt(x, z) {
   return Math.atan(Math.hypot(gx, gz)) * 180 / Math.PI;
 }
 
-export function stepPlayer(p, input, dt) {
+/**
+ * One movement step. Called by BOTH the client's prediction and the server's
+ * authority, with the same numbers — that is the whole contract.
+ *
+ * `blockers` (P391) is the set of live mobs the body must not walk through.
+ * The caller supplies only what is near; `null` means "no bodies here" and
+ * costs nothing. It is resolved AFTER the obstacle pass and BEFORE the water
+ * gate, so a push-out that lands in deep water still cancels the move.
+ *
+ * @param {any} p player record (mutated in place)
+ * @param {any} input
+ * @param {number} dt seconds
+ * @param {ReadonlyArray<{ x: number, z: number, y: number, dead?: boolean }> | null} [blockers]
+ */
+export function stepPlayer(p, input, dt, blockers = null) {
   // P352: how much of the legs is under water HERE, before the move. Both the
   // drag and the loss of sprint come off the top speed, so the AIM_SPEED and
   // RIFLE_UP_SPEED caps below still apply on top of it.
@@ -566,11 +581,22 @@ export function stepPlayer(p, input, dt) {
   // makes the body SLIDE along the trunk instead of sticking to it. Both the
   // server's authority and the client's prediction run this identical code.
   const [ox, oz] = resolveObstacles(step.x, step.z, PLAYER_RADIUS);
+  // P391: living mobs are solid too. Same position-only push-out as the trunks
+  // above, so the body slides along a zombie instead of sticking to it, and the
+  // same code runs on the server and in the client's prediction — otherwise the
+  // player is pushed back a tick later and the block feels like rubber-banding.
+  let bx = ox;
+  let bz = oz;
+  if (blockers && blockers.length) {
+    const [mxo, mzo] = blockOutOfMobs(ox, oz, terrainHeight(ox, oz), blockers);
+    bx = mxo;
+    bz = mzo;
+  }
   // P353: a push-out may itself land in too-deep water, so the gate runs again
   // on the FINAL position. There is no axis fallback here — (startX, startZ)
   // was a valid post-obstacle position on the previous tick, so falling back to
   // it can never put the body inside a trunk.
-  const out = wadeBlocked(d0, wadeDepthAt(ox, oz)) ? STAY : { x: ox, z: oz, vx: step.vx, vz: step.vz };
+  const out = wadeBlocked(d0, wadeDepthAt(bx, bz)) ? STAY : { x: bx, z: bz, vx: step.vx, vz: step.vz };
   p.x = out.x;
   p.z = out.z;
   p.vx = out.vx;

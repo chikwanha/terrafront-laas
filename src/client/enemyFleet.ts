@@ -658,6 +658,13 @@ interface Slot {
 /** One interpolated slot as the QA overlay sees it. `bodyScale` is the P386
  *  per-body height roll, so the wireframe capsules are drawn on the same body
  *  the GPU is drawing. */
+/** P391: a solid body for `blockOutOfMobs` — position and ground height only. */
+export interface Blocker {
+  x: number;
+  y: number;
+  z: number;
+}
+
 export interface DebugSlot {
   id: number; x: number; y: number; z: number; yaw: number; kind: number;
   deadMix: number; clip: number; clipT: number; bodyScale: number;
@@ -1166,6 +1173,28 @@ export class EnemyFleet {
         deadMix: s.deadMix, clip: s.clip, clipT: s.clipT, bodyScale: s.scale });
     }
     return out.values();
+  }
+
+  /**
+   * P391: live bodies near a point, for the player's walking block.
+   *
+   * Reuses `out` and only scans slots (the interpolation state), because this
+   * runs every frame for the local player and a fresh array per frame is the
+   * kind of churn that shows up as a GC sawtooth in frame time. `deadMix >= 0.5`
+   * matches `values()`: a body that is already falling is walked over, not
+   * blocked on.
+   */
+  blockersNear(x: number, z: number, out: Blocker[], radius = 4): Blocker[] {
+    out.length = 0;
+    const r2 = radius * radius;
+    for (const s of this.slots) {
+      if (!s.active || s.deadMix >= 0.5) continue;
+      const dx = s.x - x;
+      const dz = s.z - z;
+      if (dx * dx + dz * dz > r2) continue;
+      out.push({ x: s.x, y: s.y, z: s.z });
+    }
+    return out;
   }
 
   /** QA parity with the pre-instanced per-enemy Map. */

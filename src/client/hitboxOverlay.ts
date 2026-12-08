@@ -16,7 +16,8 @@ import {
 } from 'three/webgpu';
 import { LineSegments2 } from 'three/addons/lines/webgpu/LineSegments2.js';
 import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js';
-import { enemyBodyIndex } from '../shared/enemies.js';
+import { ENEMY_BODIES, enemyBodyIndex } from '../shared/enemies.js';
+import { PLAYER_BODY_RADIUS, PLAYER_STAND_HEIGHT } from '../shared/playerHitbox.js';
 import { parseHitCaps, sampleHitCaps, hitCapsFor } from '../shared/hitCaps.js';
 
 export interface DebugMob {
@@ -85,12 +86,15 @@ export class HitboxOverlay {
   private readonly head = new Layer(0xff4444, 4);
   private readonly torso = new Layer(0x22ddff, 3.5);
   private readonly limb = new Layer(0xffcc22, 3);
+  /** P391: the PLAYER'S own capsule, so the body the claws test is visible next
+   *  to the mobs' capsules. Separate colour: it is not a mob hitbox. */
+  private readonly body = new Layer(0x7cf5a0, 5);
   private readonly flash = new Layer(0xffffff, 6);
   private readonly flashes = new Map<number, { zone: number; until: number }>();
   private readonly near: { m: DebugMob; d2: number }[] = [];
   private table: ReturnType<typeof parseHitCaps> | null = null;
   /** Capsules (radius + gameplay) per variant, merged once on load. */
-  private caps: [Cap[], Cap[]] | null = null;
+  private caps: Cap[][] | null = null;
   private off = new Float32Array(0);
   private enabled = false;
   private readonly tmp = new Vector3();
@@ -102,16 +106,17 @@ export class HitboxOverlay {
       .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((buf) => {
         this.table = parseHitCaps(buf);
-        this.caps = [
-          hitCapsFor(this.table, 0) as Cap[],
-          hitCapsFor(this.table, 1) as Cap[],
-        ];
+        // P390 shipped a THIRD body (woman_b). This array used to be a
+        // two-element tuple, so `caps[enemyBodyIndex(3)]` was `undefined` and
+        // the overlay threw on the first tall woman it drew — only with
+        // ?hitbox=1 on, which is why it survived a release.
+        this.caps = ENEMY_BODIES.map((_, i) => (hitCapsFor(this.table!, i) ?? []) as Cap[]);
         this.off = new Float32Array(this.table.caps * 6);
       })
       .catch((err) => console.warn('[hitbox] no capsule table:', err));
     this.group.name = 'qa-hitboxes';
     this.group.visible = false;
-    this.group.add(this.head.object, this.torso.object, this.limb.object, this.flash.object);
+    this.group.add(this.head.object, this.torso.object, this.limb.object, this.flash.object, this.body.object);
   }
 
   get on(): boolean { return this.enabled; }
@@ -120,7 +125,7 @@ export class HitboxOverlay {
     this.enabled = on;
     this.group.visible = on;
     if (!on) {
-      for (const l of [this.head, this.torso, this.limb, this.flash]) {
+      for (const l of [this.head, this.torso, this.limb, this.flash, this.body]) {
         l.segments = 0;
         l.flush();
       }
@@ -132,9 +137,40 @@ export class HitboxOverlay {
     this.flashes.set(id, { zone, until: now + FLASH_SECONDS });
   }
 
-  update(mobs: Iterable<DebugMob>, now: number, eyeX = 0, eyeZ = 0): void {
+  /**
+   * P391: the player's capsule — a vertical cylinder from the feet to
+   * `PLAYER_STAND_HEIGHT`, radius `PLAYER_BODY_RADIUS`. Drawn at yaw 0 because a
+   * cylinder is rotationally symmetric: there is nothing to orient, and the
+   * claws test it the same way.
+   */
+  private drawPlayerBody(p: { x: number; y: number; z: number }): void {
+    const L = this.body;
+    const r = PLAYER_BODY_RADIUS;
+    const y0 = p.y;
+    const y1 = p.y + PLAYER_STAND_HEIGHT;
+    const SEG = 12;
+    for (let i = 0; i < SEG; i++) {
+      const a0 = (i / SEG) * Math.PI * 2;
+      const a1 = ((i + 1) / SEG) * Math.PI * 2;
+      const x0 = p.x + Math.cos(a0) * r;
+      const z0 = p.z + Math.sin(a0) * r;
+      const x1 = p.x + Math.cos(a1) * r;
+      const z1 = p.z + Math.sin(a1) * r;
+      L.line(x0, y0, z0, x1, y0, z1);
+      L.line(x0, y1, z0, x1, y1, z1);
+    }
+    for (let i = 0; i < 4; i++) {
+      const a = (i / 4) * Math.PI * 2;
+      const cx = p.x + Math.cos(a) * r;
+      const cz = p.z + Math.sin(a) * r;
+      L.line(cx, y0, cz, cx, y1, cz);
+    }
+  }
+
+  update(mobs: Iterable<DebugMob>, now: number, eyeX = 0, eyeZ = 0,
+    player: { x: number; y: number; z: number } | null = null): void {
     if (!this.enabled || !this.table || !this.caps) return;
-    const layers = [this.head, this.torso, this.limb, this.flash];
+    const layers = [this.head, this.torso, this.limb, this.flash, this.body];
     for (const l of layers) l.segments = 0;
 
     // Nearest first: the old code took the first 160 slots, which are spread
@@ -163,6 +199,7 @@ export class HitboxOverlay {
         drawCapsule(layer, m, anim, ci, c.r, c.zone === flashZone);
       }
     }
+    if (player) this.drawPlayerBody(player);
     for (const l of layers) l.flush();
   }
 }

@@ -4192,3 +4192,76 @@ frame0 脚底/头/骨盆，回答「uOffset 按池首 idle 算，个体换 idle 
 
 **新增红线**：改 `src/server/index.mjs` 之后，`tsc --noEmit` 通过**不能**作为「能跑」的证据；
 必须以「重启后启动段 grep `tick failed` / `ReferenceError` 为 0」为准。
+
+---
+
+## P391 — 玩家命中盒 · 玩家与丧尸体碰
+
+owner 要求：①「为玩家角色也加入命中盒」；②「玩家与丧尸会碰撞并阻碍」。
+
+此前玩家对世界是**一个点**：丧尸爪击判定是 `hypot(dx,dz) > 1.45` 对原点，玩家也能直接穿过丧尸。
+这两件事是同一个缺失——玩家没有体积。
+
+### 1. 新模块 `src/shared/playerHitbox.js`（零依赖）
+
+| 常量 | 值 | 作用 |
+|---|---|---|
+| `PLAYER_BODY_RADIUS` | 0.35 | 命中/推挤半径（与 `obstacles.PLAYER_RADIUS` 同值，故意分开：将来蹲下应缩小命中而非行走垫） |
+| `PLAYER_STAND_HEIGHT` | 1.78 | 脚到头顶（`EYE_HEIGHT` 1.6 + 一头） |
+| `PLAYER_TORSO_HEIGHT` | 0.9 | 垂直门用的躯干探针（与障碍物 pass 同值） |
+| `MOB_BODY_RADIUS` | 0.4 | 丧尸作为物理障碍的半径（与 `stepEnemy` 传给 `resolveObstacles` 的 0.4 一致） |
+| `CLAW_CONTACT_HEIGHT` | 1.12 | 爪击接触高度（1.7–1.8 m 身体的胸口） |
+| `CLAW_VERTICAL_SLACK` | 0.45 | 垂直容差；0.45 是「齐腰矮墙够不到」的临界 |
+
+导出：`playerCapsuleOf`、`clawConnects`、`blockOutOfMobs`。
+
+### 2. 爪击判定改为胶囊（保持手感）
+
+`enemies.js` 新增 `ENEMY_CLAW_REACH = ENEMY_ATTACK_HIT_RANGE - PLAYER_BODY_RADIUS`（= 1.10）。
+**这是关键**：`clawConnects` 内部减的是表面距，若直接传 1.45 会变成有效中心距 **1.80**，
+白送 0.35 m 的幻影判定，等于把 P390 的「近身」改回去。
+
+- 水平：`planar − bodyRadius ≤ clawReach` ⟺ 有效中心距 **1.45（不变）**。
+- 垂直：**新判据**——爪高必须落在玩家胶囊内（含 0.45 容差）。旧规则 `|dy| < ENEMY_ATTACK_HEIGHT(1.8)`
+  允许丧尸在 1.7 m 坎下抓站在坎上的玩家，这正是 P275 想拦的情况。
+  现在：同地命中；玩家 +1.5 m 仍中（膝盖在爪高）；+1.7 m 不中；玩家 −1.0 m 仍中；−1.3 m 不中。
+
+### 3. 体碰：双端同一函数
+
+`stepPlayer(p, input, dt, blockers)` 新增第 4 参（可选，`null` 零成本）。顺序：
+`resolveObstacles` → `blockOutOfMobs` → 涉水闸门 → 落地。位置-only 推出（保留速度指向），
+与 P142 树干推出同构，因此玩家会**沿着丧尸滑**而不是粘住。
+
+- 服务端：新增 `blockersNear(x,z,out)`，扫 `enemiesNear`（上一 tick 的 150 m 近区）、4 m 内、跳过尸体。
+- 客户端：`EnemyFleet.blockersNear(x,z,out,radius=4)`，复用数组，`deadMix >= 0.5` 跳过。
+  双端都用「一 tick 旧的演员位置」，误差只有几厘米，不会橡皮筋。
+
+### 4. 一个真实退化：夹在两具尸体之间
+
+两轮推出在两只相距 0.9 m 的丧尸中间会互相顶，实测把玩家从「两边各嵌 0.30 m」
+推到「一边嵌 0.60 m、另一边刚好擦出」（gap 0.45 → 0.15）。**总穿透量相等**，
+所以「总深度」判据抓不到。改用**最深单体穿透**：解算后若任一身体嵌得更深，就返回原位置。
+
+物理上正确：0.9 m 的缝塞不进 0.75 m 半径之和，玩家就是被卡住了；抖动比卡住糟得多，
+玩家自己退一步即可脱离。
+
+### 5. 顺带修掉 P390 遗留 bug
+
+`hitboxOverlay.ts` 的 `caps` 是 `[Cap[], Cap[]]`（两变体），P390 加了第三具身体后
+`caps[enemyBodyIndex(3)]` 是 `undefined` → 开 `?hitbox=1` 时遇高个女尸即抛 `TypeError`。
+改为由 `ENEMY_BODIES.map(...)` 生成。
+
+同时叠加层新增**玩家胶囊**（绿色，`0x7cf5a0`）：脚到头顶的圆柱 + 上下 12 边形环，
+`update(..., player)` 在 `meAlive` 时绘制。开 `?hitbox=1` 即可同时看到丧尸胶囊与自己的体积。
+
+### 6. 验收（离线，实机截图由 owner 做）
+
+- `tools/probe-player-hitbox.mjs` **24/24 PASS**：有效中心距、上下高差、胶囊几何、
+  推出距离、尸体不挡、高台不挡、夹击不抖、空列表零成本。
+- `tools/probe-player-block.mjs` **7/7 PASS**：真实 `stepPlayer` 走 4 s 撞丧尸停在
+  **z = −2.250（距离 0.750 m）**；同一次行走无丧尸则穿到 −6.873；尸体可走过；斜走能挤过去。
+- `npx tsc --noEmit` **0 error** · `node --check` 服务端 OK · bundle `index-DkTJoiUM.js`
+- 8791 重启 PID 1624，启动段 `tick failed / ReferenceError / TypeError = 0`
+
+**待 owner 实机定**：`MOB_BODY_RADIUS=0.4` 让玩家停在离丧尸 0.75 m 处；若觉得「够不到」的
+距离感偏大，改这一个数即可（爪击距离不受影响，因为它按中心距 1.45 判）。

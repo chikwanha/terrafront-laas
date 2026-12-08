@@ -24,6 +24,7 @@
  */
 
 import { clampToWorld, ISLAND_RADIUS, terrainHeight, waterLevel } from './terrain.js';
+import { PLAYER_BODY_RADIUS } from './playerHitbox.js';
 import { slopeDegAt, SLOPE_SLIDE_MIN_DEG } from './movement.js';
 import { resolveObstacles } from './obstacles.js';
 
@@ -383,6 +384,16 @@ export const ENEMY_ATTACK_RANGE = 1.15;
  * for.
  */
 export const ENEMY_ATTACK_HIT_RANGE = 1.45;
+/**
+ * P391: the same contact range, but expressed the way the test now runs —
+ * from the MOB'S CENTRE to the PLAYER'S SURFACE. `clawConnects` subtracts the
+ * body radius, so passing 1.45 there would reach 1.80 m centre-to-centre and
+ * quietly undo P390's "closer" call (a 0.35 m wider phantom ring for free).
+ * Subtracting here keeps the effective centre range exactly 1.45 while letting a
+ * future change of `PLAYER_BODY_RADIUS` (a crouch, a bigger player model) move
+ * the surface test without touching the authored number.
+ */
+export const ENEMY_CLAW_REACH = ENEMY_ATTACK_HIT_RANGE - PLAYER_BODY_RADIUS;
 /**
  * P275: vertical tolerance for the claw. `ENEMY_ATTACK_RANGE` is a PLANAR test
  * (x/z only) and enemies are pinned to `terrainHeight`, so a mob in the riverbed

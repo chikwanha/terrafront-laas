@@ -706,6 +706,35 @@ P390.1 就是这么栽的：区间替换重写 `stepEnemyAnim` 时，把夹在�
 
 ---
 
+#### 6.15 玩家体积：命中盒 + 体碰（P391 起）
+
+玩家以前对世界是**一个点**：爪击判 `hypot(dx,dz)` 对原点，身体能穿过丧尸。现在有体积了，
+统一定义在 `src/shared/playerHitbox.js`（**零依赖**，movement / enemies / client / server 共用）。
+
+- **常量**：`PLAYER_BODY_RADIUS=0.35`（与障碍物半径同值、故意分开）、`PLAYER_STAND_HEIGHT=1.78`、
+  `MOB_BODY_RADIUS=0.4`（= `stepEnemy` 传给 `resolveObstacles` 的 0.4）、`CLAW_CONTACT_HEIGHT=1.12`、
+  `CLAW_VERTICAL_SLACK=0.45`。
+- **爪击按表面距判，但中心距不变**。`clawConnects(mob, victim, clawReach)` 内部减 `bodyRadius`，
+  所以传进去的必须是 `ENEMY_CLAW_REACH = ENEMY_ATTACK_HIT_RANGE - PLAYER_BODY_RADIUS`（1.10）。
+  **直接传 `ENEMY_ATTACK_HIT_RANGE`(1.45) 会让有效中心距变成 1.80**，白送 0.35 m 幻影判定，
+  等于把 P390「近身」改回去。改这个数先跑 `probe-player-hitbox` 第一组断言（它算有效值，不抄常量）。
+- **垂直判据换成胶囊**：爪高 `mob.y + 1.12` 必须落在玩家 `[y, y+1.78] ± 0.45`。
+  旧的 `|dy| < ENEMY_ATTACK_HEIGHT(1.8)` 允许丧尸在 1.7 m 坎下抓站在坎上的玩家——P275 要拦的正是这个。
+- **体碰走 `stepPlayer` 第 4 参**：`stepPlayer(p, input, dt, blockers)`，`null` 零成本。
+  顺序 `resolveObstacles -> blockOutOfMobs -> 涉水闸门`，位置-only 推出（速度仍指向障碍），
+  因此玩家**沿着丧尸滑**而不是粘住（复用 P142）。双端必须都传：服务端 `blockersNear(...)` 扫
+  `enemiesNear`（上一 tick 近区），客户端 `EnemyFleet.blockersNear()`。只改一侧 = 本地预测走过去、
+  下一 tick 被拉回，表现为橡皮筋。
+- **夹击守卫别删**：两尸间距 < 2x0.75 m 时两轮推出互相顶，会把玩家从「两边各嵌 0.30」推到
+  「一边嵌 0.60」。判据必须用**最深单体穿透**（总穿透在对称夹击时守恒，抓不到），解算后更深就返回原位——
+  卡住是物理正确，抖动不是。
+- **验证**：`probe-player-hitbox.mjs`（24 项纯数学）+ `probe-player-block.mjs`（7 项端到端，真的跑
+  `stepPlayer` 走 4 s 撞丧尸，停在 0.750 m）。后者存在的理由：函数写对但没接上时前者照样全绿——P390.1 的教训。
+- **`?hitbox=1` 现在也画玩家胶囊**（绿色圆柱）。`hitboxOverlay` 的 `caps` 已由 `ENEMY_BODIES.map()` 生成；
+  P390 遗留的二元组写法会在第三具身体上取到 `undefined` 并抛 `TypeError`（只在开 overlay 时炸）。
+
+---
+
 ## 7. 补丁史与状态快照（P285–P340）
 
 > 这里是**按时间倒序**的详细条目，每条都带当次的教训。要查"某个系统为什么是现在这样"，

@@ -85,7 +85,7 @@ import { initGameRecorder } from '../client/recorder.js';
 import { Controls } from '../client/input.js';
 import { Tracers, type FlightTarget } from '../client/tracers.js';
 import { BulletHoles } from '../client/bulletHoles.js';
-import { EnemyFleet } from '../client/enemyFleet.js';
+import { EnemyFleet, type Blocker } from '../client/enemyFleet.js';
 import { audio } from '../client/audio.js';
 import { registerLight } from '../client/lightRegistry.js';
 
@@ -368,6 +368,9 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   // P360: the mob population is instanced, so the game loop no longer owns a
   // per-enemy avatar record. `EnemyFleet` keeps interpolation and slot reuse.
   const mobs = new EnemyFleet();
+  // P391: reusable set of nearby live bodies handed to `stepPlayer` so the local
+  // player cannot walk through a zombie. Reused every frame, never reallocated.
+  const mobBlockers: Blocker[] = [];
   scene.add(mobs.group);
   // P379: authority-tier wireframes, off unless ?hitbox=1 or toggled in F1.
   const hitOverlay = new HitboxOverlay();
@@ -1143,7 +1146,13 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
         fire: controls.fire && meAlive && !switching && !wallHolstered,
         aiming: aimHeld && meAlive && !switching,
       });
-    if (meAlive && moveInput) stepPlayer(me, moveInput, dt);
+    // P391: pass the nearby living bodies so the prediction blocks the same way
+    // the authority does. Slot positions are last frame's interpolation — the
+    // server also resolves against the previous tick's near tier, so both sides
+    // work from a one-tick-old actor position and stay within a few centimetres.
+    if (meAlive && moveInput) {
+      stepPlayer(me, moveInput, dt, mobs.blockersNear(me.x, me.z, mobBlockers));
+    }
 
     if (controls.torchToggle) {
       controls.torchToggle = false;
@@ -1608,7 +1617,8 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     mobs.sync(net.mobs, dt);
     if (hitOverlay.on) {
       const eye = engine.camera.position;
-      hitOverlay.update(mobs.debugSlots(), performance.now() / 1000, eye.x, eye.z);
+      hitOverlay.update(mobs.debugSlots(), performance.now() / 1000, eye.x, eye.z,
+        meAlive ? me : null);
     }
     for (const id of [...remotes.keys()]) {
       if (!net.players.has(id)) {
