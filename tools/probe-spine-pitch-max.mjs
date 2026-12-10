@@ -47,8 +47,20 @@ try {
     const canvas = document.querySelector('canvas');
     Object.defineProperty(document, 'pointerLockElement', { configurable: true, get: () => canvas });
     document.dispatchEvent(new Event('pointerlockchange'));
+    // Leave the cursor mode: `firePitchReady = tdView || ...` short-circuits the
+    // elevation gate in top-down (the cursor IS the aim there), so the
+    // "5° tolerance blocks the shot" check would always see a green gate.
+    window.terrafront.topDown.enabled = false;
   });
   await page.waitForTimeout(1200);
+
+  // P403: the torso pitch layer is now gated to "weapon up" — aiming or firing.
+  // A lowered carry leaves the spine square to the ground, so a probe that only
+  // sets `controls.pitch` would measure a layer that is switched off. Hold ADS
+  // for the whole run: every assertion below is about the layer's RANGE, not
+  // about the gate.
+  await page.mouse.down({ button: 'right' });
+  await page.waitForTimeout(400);
 
   // 读一次「骨骼实际施加了多少度」+「门控看到的超差」。
   const sample = () => page.evaluate(() => {
@@ -110,6 +122,27 @@ try {
 
   // 行程收窄本身就应该让「脊柱跟不上」变成真的，而不是靠门控假装。
   const holdShots = async () => {
+    // P403: this probe holds ADS for the whole run, and ADS is rig-driven — the
+    // rig rewrites `controls.pitch` to the mouse's angle (0 here), so the 30°
+    // overhang this check needs never materialises and the shots went through.
+    // Leave ADS for the shot window and re-assert the pitch the probe wanted.
+    await page.mouse.up({ button: 'right' }).catch(() => {});
+    await page.waitForTimeout(500);            // let the ADS exit finish morphing
+    const pose = await page.evaluate(() => window.__laas.getPose());
+    await page.evaluate(({ q, pitch }) => window.__laas.setPose({ p: q, pitch }), {
+      q: pose.p, pitch: -50 * DEG,
+    });
+    await page.waitForTimeout(300);
+    const diag = await page.evaluate(() => ({
+      pitchDeg: +(window.terrafront.controls.pitch * 180 / Math.PI).toFixed(1),
+      gateDeg: window.__tf.xhair.pitchDeg,
+      gateOk: window.__tf.xhair.pitchOk,
+      gateLimit: window.terrafront.pitchGateDeg(),
+      topDown: !!window.terrafront.controls.topDown,
+      spineMax: window.terrafront.spinePitchMaxDeg(),
+    }));
+    console.log(`    [diag] pitch ${diag.pitchDeg}° · err ${diag.gateDeg}° · limit ${diag.gateLimit}°`
+      + ` · spineMax ${diag.spineMax}° · td ${diag.topDown} · ok=${diag.gateOk}`);
     const before = await page.evaluate(() => {
       const l = window.__tf.xhair.fireLog;
       return l.length ? l[l.length - 1].at : 0;
@@ -118,10 +151,13 @@ try {
     await page.waitForTimeout(420);
     await page.mouse.up({ button: 'left' });
     await page.waitForTimeout(160);
-    return page.evaluate((b) => {
+    await page.mouse.down({ button: 'right' }).catch(() => {});
+    const n = await page.evaluate((b) => {
       const l = window.__tf.xhair.fireLog;
       return l.filter((f) => f.at > b).length;
     }, before);
+    await page.waitForTimeout(200);
+    return n;
   };
   await page.evaluate(() => window.terrafront.setPitchGateDeg(5));
   const blocked = await holdShots();

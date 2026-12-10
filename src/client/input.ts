@@ -64,6 +64,33 @@ export class Controls {
    */
   orbitYaw = 0;
   orbitPitch = 0;
+  /**
+   * P392: top-down shooting view. While set, the mouse no longer rotates the
+   * aim — it drives a virtual SCREEN cursor (`cursor`), and this class stops
+   * writing `yaw`/`pitch` entirely: the game solves them from the cursor (see
+   * `client/topDown.ts`). Pointer lock is kept, so F1 / ESC / the overlay keep
+   * behaving exactly as before; the cursor simply cannot leave the frame.
+   */
+  topDown = false;
+  /**
+   * P393h: the top-down MODE master bit, ADS sub-state included. `topDown`
+   * above goes false the moment ADS morphs the camera to third person, so it
+   * cannot answer "is the owner in the overhead mode?" — this one can. ADS is
+   * a CLICK-TOGGLE there (owner: "点一次切到 ads，再点一次切回俯视"), and the
+   * toggle needs to know the mode from inside ADS.
+   */
+  tdMode = false;
+  /** previous-frame topDown, for the overlay's mode-flip edge */
+  private tdWas = false;
+  /** Cursor in WINDOW pixels. Only meaningful once `cursorActive` is true. */
+  readonly cursor = { x: 0, y: 0 };
+  /**
+   * False until the player actually moves the mouse in top-down mode, and
+   * cleared again whenever something writes the aim directly (`game.setPose`,
+   * the F1 sliders). Probes and scripted camera work keep full control of
+   * `yaw`/`pitch` while it is false; one mouse movement takes over.
+   */
+  cursorActive = false;
   /** True while Alt is held: main.ts keeps the body on the crosshair. */
   orbiting = false;
   /**
@@ -101,6 +128,9 @@ export class Controls {
   private pads = new Map<number, { sx: number; sy: number; left: boolean }>();
   private mouseFire = false;
   private mouseAim = false;
+  /** P393h: true while `mouseAim` was set by a top-down ADS CLICK rather than
+   *  by holding the button — so the mouseup must not clear it. */
+  private adsClickLatch = false;
   private padFire = false;
   private padSprint = false;
   /** L3 is a TOGGLE (P129): one press latches sprint, another releases it.
@@ -181,20 +211,42 @@ export class Controls {
       // ADS and fire are holds: a lost focus must not leave the camera stuck
       // zoomed in or the trigger stuck down when the mouseup never arrives.
       this.mouseAim = false;
+      this.adsClickLatch = false;
       this.mouseFire = false;
     });
 
     canvas.addEventListener('click', () => {
-      if (!this.touchMode && !this.panelMode) this.requestLock();
+      // P393: top-down never takes the pointer lock — the crosshair is welded
+      // to the real OS pointer, so the lock (which hides it and freezes
+      // clientX) is exactly what this mode must not do.
+      if (!this.touchMode && !this.panelMode && !this.topDown) this.requestLock();
     });
     document.addEventListener('pointerlockchange', () => {
       this.locked = document.pointerLockElement === canvas;
       // The overlay used to follow the lock unconditionally, so opening the F1
       // panel (which releases the lock) threw the "click to play" card over it.
-      if (!this.panelMode) this.overlay.classList.toggle('hidden', this.locked);
+      // Top-down suppresses it too: the mode plays unlocked by design, and a
+      // lock change there (the update tick's exit) must not resurrect the card.
+      if (!this.panelMode && !this.topDown) this.overlay.classList.toggle('hidden', this.locked);
     });
     document.addEventListener('mousemove', (e) => {
-      if (!this.locked) return;
+      // P393: top-down tracks the pointer ABSOLUTELY. Accumulated deltas drift
+      // (clamping, re-entry position) so the virtual cursor stops sitting under
+      // the mouse the owner actually sees — the owner's call ("准星跟随屏幕中
+      // 鼠标的位置") means the real pointer, pixel for pixel.
+      if (this.topDown && !this.panelMode) {
+        this.cursorActive = true;
+        this.cursor.x = Math.max(0, Math.min(innerWidth, e.clientX));
+        this.cursor.y = Math.max(0, Math.min(innerHeight, e.clientY));
+        return;
+      }
+      // P432: top-down ADS asks for pointer lock on the right mousedown, but
+      // Chrome can refuse it (cooldown after the overhead tick's
+      // exitPointerLock, iframe, etc.). The mode is a click-toggle, so the
+      // player is still holding a live ADS when that happens — and an unlocked
+      // mousemove still carries valid movementX/Y. Without this fallback every
+      // look delta is dropped and yaw/pitch feel dead for the whole ADS.
+      if (!this.locked && !(this.tdMode && this.aiming && !this.panelMode)) return;
       this.lookX += e.movementX;
       this.lookY += e.movementY;
     });
@@ -204,11 +256,30 @@ export class Controls {
       if (this.panelMode) return;
       if (e.button === 0) this.mouseFire = true;
       // Right mouse = ADS. Context menu is suppressed on the canvas in main.ts.
-      if (e.button === 2) this.mouseAim = true;
+      if (e.button === 2) {
+        // P393h: in the overhead mode the right button is a CLICK-TOGGLE —
+        // click once into the third-person ADS, click again back to top-down
+        // (owner: "默认点击鼠标右键是切换到 ads（不是按住）"). Outside the
+        // mode nothing changes: the button is still a hold.
+        if (this.tdMode) {
+          this.mouseAim = !this.mouseAim;
+          this.adsClickLatch = this.mouseAim;
+          if (this.mouseAim) this.requestLock();
+          return;
+        }
+        this.mouseAim = true;
+        // P393e: ADS from the top-down view morphs into the third-person boom,
+        // which plays pointer-locked — and this mousedown IS the user gesture
+        // the lock needs. The game flips `controls.topDown` false next frame;
+        // until the lock lands, the look deltas are simply dropped.
+        if (this.topDown && !this.panelMode) this.requestLock();
+      }
     });
     addEventListener('mouseup', (e) => {
       if (e.button === 0) this.mouseFire = false;
-      if (e.button === 2) this.mouseAim = false;
+      // A click-latched ADS survives its own mouseup; the hold path still
+      // releases here, so third person is bit-for-bit the old behaviour.
+      if (e.button === 2 && !this.adsClickLatch) this.mouseAim = false;
     });
 
     // Fallback for devices where the visible sticks are not shown: a finger on
@@ -292,6 +363,7 @@ export class Controls {
     this.panelMode = on;
     if (on) {
       this.mouseAim = false;
+      this.adsClickLatch = false;
       this.mouseFire = false;
       this.panelHadLock = this.locked;
       if (this.locked) {
@@ -300,7 +372,8 @@ export class Controls {
         this.overlay.classList.add('hidden');
         document.exitPointerLock();
       }
-    } else if (this.panelHadLock) {
+    } else if (this.panelHadLock && !this.topDown) {
+      // P393: never re-lock into top-down — it plays unlocked by design.
       this.panelHadLock = false;
       this.requestLock();
     }
@@ -364,6 +437,14 @@ export class Controls {
   update(dt: number) {
     this.pollPad();
 
+    // P393h: a click-latched ADS lives only inside the overhead mode. Leaving
+    // it (mode switched off, free cam, death resetting the view) drops the
+    // latch, so third person never inherits a stuck aim.
+    if (!this.tdMode && this.adsClickLatch) {
+      this.adsClickLatch = false;
+      this.mouseAim = false;
+    }
+
     const kx = (this.keys.has('KeyD') ? 1 : 0) - (this.keys.has('KeyA') ? 1 : 0);
     const ky = (this.keys.has('KeyW') ? 1 : 0) - (this.keys.has('KeyS') ? 1 : 0);
     const kSprint = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
@@ -414,6 +495,16 @@ export class Controls {
     if (rawSprint && !this.rawSprintPrev && (rawAim || rawFire)) {
       this.intentWinner = 'sprint';
       this.sprintNeedsFresh = false;
+      // P393i (owner: "ADS 后冲刺切回俯视，准星不跟鼠标了"): in the overhead
+      // mode the ADS is a CLICK TOGGLE, i.e. a mode, so it survived the sprint
+      // and morphed the camera straight back into the ADS the frame the stick
+      // was released — the player never got the top-down view back. A sprint is
+      // an explicit "stow it and run", so it drops the toggle exactly like
+      // leaving the mode does.
+      if (this.tdMode && this.adsClickLatch) {
+        this.adsClickLatch = false;
+        this.mouseAim = false;
+      }
     }
     if (this.intentWinner === 'combat' && !rawAim && !rawFire) this.intentWinner = 'none';
     if (this.intentWinner === 'sprint' && !rawSprint) this.intentWinner = 'none';
@@ -445,30 +536,85 @@ export class Controls {
     // means (P131: the screen centre IS the aim; main.ts adds the orbit offset
     // wherever it faces or shoots the crosshair). Releasing collapses the boom.
     const altHeld = this.keys.has('AltLeft') || this.keys.has('AltRight');
-    this.orbiting = (altHeld || this.orbitLatched) && !this.panelMode && !this.touchMode;
-    if (this.orbiting) {
-      this.orbitYaw -= this.lookX * ORBIT_SENS;
-      this.orbitPitch = Math.max(
-        -ORBIT_PITCH_MAX,
-        Math.min(ORBIT_PITCH_MAX, this.orbitPitch + this.lookY * ORBIT_SENS),
-      );
-    } else {
-      // Look: mouse deltas plus sticks (stick rate is per second).
-      // Clamp the combined stick so canvas fallback + visible stick can't double-spin.
-      const lookX = Math.max(-1, Math.min(1, this.padLook.x + this.right.x + dead(vl.x)));
-      const lookY = Math.max(-1, Math.min(1, this.padLook.y + this.right.y + dead(vl.y)));
-      this.yaw -= (this.lookX * 0.0022 + lookX * 2.8 * dt) * lookScale;
-      this.pitch += (this.lookY * 0.0022 - lookY * 2.0 * dt) * lookScale;
-      // Release: collapse the orbit so the camera lands back on the aim ray.
-      // ~70 ms to 63 %, which reads as a settle rather than a snap.
-      const back = 1 - Math.exp(-dt * 14);
-      this.orbitYaw -= this.orbitYaw * back;
-      this.orbitPitch -= this.orbitPitch * back;
-      if (Math.abs(this.orbitYaw) < 1e-4) this.orbitYaw = 0;
-      if (Math.abs(this.orbitPitch) < 1e-4) this.orbitPitch = 0;
+    // P392: top-down mode owns the mouse. The deltas move a screen cursor and
+    // the aim is solved downstream from it, so nothing here may touch
+    // yaw/pitch — not the look branch, not the orbit, not the gyro. Alt
+    // free-look is meaningless against a fixed overhead rig, so it is dropped
+    // rather than left running against a camera that ignores it.
+    // P393: mode-flip edge — top-down plays unlocked, so the "click to play"
+    // card must never pop over it; leaving the mode restores the lock-driven
+    // overlay state.
+    // P393c: the Play button lives INSIDE the overlay, and #hud stays hidden
+    // until that click. Default-on top-down used to hide the overlay on the
+    // very first update tick — pre-entry — which stranded the owner on a
+    // HUD-less first load (no button to press); the only escape was toggling
+    // the checkbox, which restored the card. So the flip may suppress the card
+    // ONLY once the game is actually running (#hud revealed).
+    if (this.topDown !== this.tdWas) {
+      this.tdWas = this.topDown;
+      const running = !document.getElementById('hud')?.classList.contains('hidden');
+      if (this.topDown) {
+        if (running) this.overlay.classList.add('hidden');
+      } else {
+        // P393e: the ADS morph's lock is still pending for a frame or two —
+        // `locked` alone would flash the "click to play" card over the morph.
+        // While the aim button is held the game is running, so keep it hidden.
+        this.overlay.classList.toggle('hidden', this.locked || this.aiming);
+      }
     }
-    this.lookX = 0;
-    this.lookY = 0;
+    if (this.topDown && !this.panelMode) {
+      // A lock left over from third-person (panel close re-lock) would freeze
+      // clientX and hide the pointer — drop it; the guarded pointerlockchange
+      // handler will not resurrect the overlay for this exit.
+      // P432: `topDown` is still TRUE on the frame the ADS request lands —
+      // game.update flips it false only AFTER controls.update. An unconditional
+      // exit here races the async pointerlock and killed the lock ~half the
+      // time, leaving ADS running with every look delta dropped. ADS is a
+      // legitimately locked sub-state of the overhead mode; only drop the lock
+      // when no aim is pending (overhead proper, or a mode switch off).
+      if (this.locked && !this.aiming) document.exitPointerLock();
+      if (this.lookX !== 0 || this.lookY !== 0) {
+        if (!this.cursorActive) {
+          // Entering the mode must not jump the crosshair from the top-left
+          // corner: the first movement starts from the middle of the frame.
+          this.cursorActive = true;
+          this.cursor.x = innerWidth * 0.5;
+          this.cursor.y = innerHeight * 0.5;
+        }
+        this.cursor.x = Math.max(0, Math.min(innerWidth, this.cursor.x + this.lookX));
+        this.cursor.y = Math.max(0, Math.min(innerHeight, this.cursor.y + this.lookY));
+      }
+      this.orbiting = false;
+      this.orbitYaw = 0;
+      this.orbitPitch = 0;
+      this.lookX = 0;
+      this.lookY = 0;
+    } else {
+      this.orbiting = (altHeld || this.orbitLatched) && !this.panelMode && !this.touchMode;
+      if (this.orbiting) {
+        this.orbitYaw -= this.lookX * ORBIT_SENS;
+        this.orbitPitch = Math.max(
+          -ORBIT_PITCH_MAX,
+          Math.min(ORBIT_PITCH_MAX, this.orbitPitch + this.lookY * ORBIT_SENS),
+        );
+      } else {
+        // Look: mouse deltas plus sticks (stick rate is per second).
+        // Clamp the combined stick so canvas fallback + visible stick can't double-spin.
+        const lookX = Math.max(-1, Math.min(1, this.padLook.x + this.right.x + dead(vl.x)));
+        const lookY = Math.max(-1, Math.min(1, this.padLook.y + this.right.y + dead(vl.y)));
+        this.yaw -= (this.lookX * 0.0022 + lookX * 2.8 * dt) * lookScale;
+        this.pitch += (this.lookY * 0.0022 - lookY * 2.0 * dt) * lookScale;
+        // Release: collapse the orbit so the camera lands back on the aim ray.
+        // ~70 ms to 63 %, which reads as a settle rather than a snap.
+        const back = 1 - Math.exp(-dt * 14);
+        this.orbitYaw -= this.orbitYaw * back;
+        this.orbitPitch -= this.orbitPitch * back;
+        if (Math.abs(this.orbitYaw) < 1e-4) this.orbitYaw = 0;
+        if (Math.abs(this.orbitPitch) < 1e-4) this.orbitPitch = 0;
+      }
+      this.lookX = 0;
+      this.lookY = 0;
+    }
 
     // Gyroscope: the accumulated world-space rotation for this frame. Yaw is its
     // world-Y component; pitch is its component along the camera's right axis,
@@ -484,7 +630,8 @@ export class Controls {
       const dPitch = -(g.rotX * rx + g.rotZ * rz) * g.gainY * lookScale;
       // The orbit freezes the aim, so a phone held still in Alt mode must not
       // bank the shot either; the accumulated rotation is dropped, not banked.
-      if (!this.orbiting) {
+      // P392: same for the top-down view — its aim is solved from the cursor.
+      if (!this.orbiting && !this.topDown) {
         this.yaw += dYaw;
         this.pitch += dPitch;
         // Purely for the panel readout: how many degrees the gyro has actually

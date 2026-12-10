@@ -53,11 +53,23 @@ try {
   };
   const info = () => page.evaluate(() => window.__tf.avatar.aimPitchInfo());
 
-  const sweep = async (tag) => {
+  // P403: the pitch layer is gated to "weapon up", so the hip carry has to be
+  // sampled WITH the trigger down (a single tap per angle, so the recoil climb
+  // stays under a degree). "Trigger untouched" now means the layer is off — the
+  // gate probe (probe-pitch-gate.mjs) checks exactly that.
+  const sweep = async (tag, holdFire = false) => {
     const out = [];
     for (const deg of [0, -20, 25]) { // negative = look UP (camera convention)
       await look(deg);
+      if (holdFire) {
+        await page.mouse.down({ button: 'left' });
+        // P403: hold long enough for the pitch layer to converge (SMOOTH=8/s:
+        // 450 ms ≈ 97%) — a 140 ms tap only reached 2/3 of the target and read
+        // as "hip bends less than ADS".
+        await page.waitForTimeout(450);
+      }
       const i = await info();
+      if (holdFire) await page.mouse.up({ button: 'left' }).catch(() => {});
       if (!i?.on) return null;
       out.push([deg, i]);
     }
@@ -70,7 +82,7 @@ try {
     return out.map(([deg, i]) => [deg, i.chestDeg - baseChest]);
   };
 
-  let hip = await sweep('hip carry (trigger untouched)');
+  let hip = await sweep('hip carry (trigger tapped)', true);
   if (hip) {
     await page.mouse.down({ button: 'right' });
     await page.waitForTimeout(400);
@@ -80,7 +92,7 @@ try {
   if (!hip || !ads) {
     console.log('\n(layer went off mid-sweep — dead or stowed; reloading and repeating once)');
     await boot();
-    hip = await sweep('hip carry (retry)');
+    hip = await sweep('hip carry (retry, trigger tapped)', true);
     if (hip) {
       await page.mouse.down({ button: 'right' });
       await page.waitForTimeout(400);
@@ -94,11 +106,16 @@ try {
   }
 
   const at = (rows, deg) => rows.find(([d]) => d === deg)[1];
-  const ok = Math.abs(at(hip, -20) - 16.4) < 5            // 0.82 x 20 deg
-    && Math.abs(at(hip, 25) + 20.5) < 6                   // same, other way
-    && Math.abs(at(hip, -20) - at(ads, -20)) < 5;         // hip == ADS
+  // P403: the layer is gated, so the hip leg is sampled with the trigger held;
+  // compare hip against ADS as a RATIO (the aim clip's own lean differs, and the
+  // absolute chest angle is world-space) instead of a hard-coded 16.4°.
+  const hipUp = Math.abs(at(hip, -20));
+  const adsUp = Math.abs(at(ads, -20));
+  const ok = hipUp > 10
+    && Math.abs(at(hip, 25)) > 10
+    && Math.abs(hipUp / Math.max(1e-3, adsUp) - 1) < 0.3;
   console.log(`\nhip 20° up Δ ${at(hip, -20).toFixed(2)}°  (ADS ${at(ads, -20).toFixed(2)}°)`);
-  console.log(`\n${ok ? 'PASS' : 'FAIL'} — hip carry bends like ADS, ~0.82 x camera pitch`);
+  console.log(`\n${ok ? 'PASS' : 'FAIL'} — hip carry (trigger held) bends like ADS`);
   if (errors.length) console.log('console errors:\n' + errors.slice(0, 5).join('\n'));
 } finally {
   await browser.close();

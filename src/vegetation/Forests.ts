@@ -85,7 +85,6 @@ import { canopyAt, type ScatterLayer, type ScatterResult } from '../gpu/passes/S
 import { impostorQuad, impostorRuntimeMaterial } from '../render/ImpostorRuntime';
 import {
   instanceVeg,
-  setVegLodScale,
   updateVegViewPos,
   vegLodExR1,
   vegLodR1,
@@ -146,6 +145,13 @@ const CAP_EX_R2 = 2048;
 const MOTION_FLICK_DEG = 1.2;
 const MOTION_HOLD_FRAMES = 32;
 const HIDE_STREAK = 3;
+
+/**
+ * P398: upper bound (exclusive) of the tree classes — VegClass.Spruce(0) …
+ * Snag(5). Kept local instead of importing the enum so a renumber of the
+ * understory block can never silently drag shrubs into the crown clear-out.
+ */
+const TREE_CLASS_MAX = 6;
 
 const MAIN_GROUPS = 170;
 /**
@@ -551,6 +557,31 @@ export class Forests {
       return g;
     };
 
+    /**
+     * P395: crown extents per part geometry, read by the top-down clear-out in
+     * the vertex stage. Per-GEOMETRY (not per-material) on purpose — one shared
+     * species material still fits a 3 m sapling and a 30 m spruce. Cached: a
+     * pool's parts are rebuilt per LOD ring, not per draw.
+     */
+    const crownCache = new Map<BufferGeometry, Record<string, number[]>>();
+    const crownConsts = (geo: BufferGeometry): Record<string, number[]> => {
+      let c = crownCache.get(geo);
+      if (!c) {
+        geo.computeBoundingBox();
+        const bb = geo.boundingBox;
+        const cy = bb ? (bb.max.y + bb.min.y) * 0.5 : 6;
+        const rxz = bb
+          ? Math.max(bb.max.x - bb.min.x, bb.max.z - bb.min.z) * 0.5
+          : 3;
+        c = {
+          canopyY: [Math.max(cy, 0.4)],
+          canopyR: [Math.max(rxz, 0.35)],
+        };
+        crownCache.set(geo, c);
+      }
+      return c;
+    };
+
     const layerOf = (cls: number): ScatterLayer =>
       cls < 6
         ? this.scatter.trees
@@ -693,6 +724,15 @@ export class Forests {
           const matKey = !shareMats || part.key === undefined
             ? null
             : `${part.key}|c${pool.cls}|r${ring}`;
+          // P395/P398: trees take the full camera → player clear-out; the
+          // understory (shrubs, ferns, flowers — cls 8–14) only clears the
+          // crowns that wrap the player himself, so a bush keeps its solid
+          // silhouette except the one you are standing inside. Rocks,
+          // deadwood and stones (cls ≥ 16) never clear: the body culler owns
+          // those as cover.
+          const canopyOn: boolean | 'self' | false = pool.cls < TREE_CLASS_MAX
+            ? true
+            : (pool.cls >= 8 && pool.cls < 15 ? 'self' : false);
           let mat = matKey === null ? undefined : this.matCache.get(matKey);
           if (mat === undefined) {
             mat = part.make();
@@ -702,6 +742,7 @@ export class Forests {
               compact: this.compact,
               fade,
               wind: windBind,
+              canopy: canopyOn,
             });
             this.patchGI(mat);
             // ?clsdbg=1 — flat-color every draw by VegClass (artifact triage:
@@ -716,7 +757,11 @@ export class Forests {
             if (matKey !== null) this.matCache.set(matKey, mat);
           }
           addDraw(
-            geoWithBase(part.geo, offsets[g] ?? 0, part.consts),
+            geoWithBase(
+              part.geo,
+              offsets[g] ?? 0,
+              canopyOn ? { ...part.consts, ...crownConsts(part.geo) } : part.consts,
+            ),
             mat,
             g,
             part.tris,

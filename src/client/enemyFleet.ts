@@ -19,16 +19,19 @@
  */
 import {
   ClampToEdgeWrapping,
+  BackSide,
   Color,
   DataTexture,
   DoubleSide,
   DynamicDrawUsage,
   FloatType,
+  FrontSide,
   Group,
   InstancedBufferAttribute,
   InstancedBufferGeometry,
   Matrix4,
   Mesh,
+  MeshBasicNodeMaterial,
   MeshStandardNodeMaterial,
   NearestFilter,
   Quaternion,
@@ -57,9 +60,12 @@ import {
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { BufferAttribute } from 'three/webgpu';
+import { xraySettings } from './occlusion.js';
 import {
   ENEMY_ATTACK_ANIM_SECONDS, ENEMY_BODIES, ENEMY_CLIP,
-  ENEMY_TURN_RATE, enemyBodyIndex, enemyBodyScale, nextRunGait, wrapAngle,
+  ENEMY_FALL_SECONDS, ENEMY_FALL_YAW_SPREAD,
+  ENEMY_MOVE_EPSILON, ENEMY_SPRINT_MIN, ENEMY_TURN_RATE, enemyBodyIndex,
+  enemyBodyScale, idNoise, wrapAngle,
 } from '../shared/enemies.js';
 import {
   MOTIONS, MOTION_KEYS, SLOT_CLIPS, enemyMotion,
@@ -94,9 +100,6 @@ const BAKING_FPS = 15;
  * walk clip" goes through those fields, never through `ROLE`.
  */
 const ROLE = ENEMY_CLIP;
-/** P367: only a fallback for a table that lost a clip length. The real numbers
- *  come from `clip.duration` at load time, per pool clip. */
-const CLIP_SECONDS_FALLBACK = 1;
 /** P389: crossfade length, seconds. Every clip change (idle->walk, walk->attack,
  *  anything->death) is a fade between two baked poses instead of a hard cut — the
  *  "各动画衔接会跳" the owner reported. 0.22 s is long enough to hide a pose
@@ -117,6 +120,29 @@ const HIT_FLASH_STRENGTH = 0.55;
 
 /** Pool size. ENEMY_MAX_TOTAL is 1024; headroom covers late corpse despawns. */
 export const ENEMY_POOL_CAPACITY = 1400;
+
+/**
+ * P410 — x-ray silhouettes. A body whose overhead view is under canopy (and
+ * which the PLAYER can still see) is drawn twice more with the depth test off:
+ * a slightly inflated back-face shell (the ring) plus a translucent front-face
+ * fill (the ghost), both in one flat colour. Same skinned position node, same
+ * instance buffers — the per-instance strength rides `zColor.w`, so a slot
+ * write is all it takes and unflagged bodies cost only discarded fragments.
+ */
+const ENEMY_XRAY_COLOR = '#ff5a48';
+const XRAY_SHELL_ALPHA = 0.9;
+const xrayShellAlpha = uniform(XRAY_SHELL_ALPHA);
+const xrayFillAlpha = uniform(0.3);
+/** Radial inflate factor about the body's mid-height axis (1 = as authored). */
+const xrayInflate = uniform(1.06);
+
+/** Push the F1 knobs into the shaders. Called by the panel and at boot. */
+export function syncEnemyXrayUniforms(): void {
+  const s = xraySettings;
+  (xrayShellAlpha as unknown as { value: number }).value = XRAY_SHELL_ALPHA;
+  (xrayFillAlpha as unknown as { value: number }).value = s.fill;
+  (xrayInflate as unknown as { value: number }).value = 1 + s.width;
+}
 
 /** P387: one drawable slice of a variant — all meshes that shared a source
  *  material, merged. A body ships 1..n of these; each gets its own draw call
@@ -144,6 +170,10 @@ interface Assets {
   motionNames: string[];
   /** P390: one-shot (clamps on its last frame) per pool index. */
   motionOneShot: boolean[];
+  /** P431: one-shot clamp time per pool index, seconds. 0 = use the clip's
+   *  authored length. Death clips hold at their lowest baked frame because the
+   *  GLB's last frame is the standing bind pose. */
+  motionHold: number[];
   /** P389: measured ground speed of each pool clip, in BIND units per second —
    *  following the feet (`measureGroundSpeed`). Non-locomotion clips are 0. The
    *  playback rate is `moveSpeed / (ground * drawnScale)`, which is the whole
@@ -162,6 +192,25 @@ interface Assets {
    *  the number a modelling tool reports. P386: the drawn idle is shorter than
    *  this because the idle clip is a crouch — that is not a scale error. */
   standingHeight: number;
+  /** P420: the still-loaded GLTF scene + its skeleton, so `ragdoll.ts` can build
+   *  independent SkinnedMeshes that share this body's geometry and bone order.
+   *  Nothing else reads it — the instanced fleet draws from `parts`. */
+  scene: any;
+  skeleton: any;
+  /** P420: first bone-texture row and frame count of each POOL clip, so a
+   *  corpse can be frozen on `clip` at `time` without re-baking anything. */
+  motionRowBase: number[];
+  motionRowCount: number[];
+  /** P422: BIND-space bone world matrices (`rootInv * bone.matrixWorld`), in
+   *  skeleton order. `skin = boneWorld * bindWorld` is what turns a solver pose
+   *  back into the skin matrices the vertex shader multiplies, and skin * bindWorld
+   *  -1 recovers the bone world of a baked frame. */
+  bindWorld: Matrix4[];
+  /** P422: bone parent index in skeleton order, -1 for roots. The ragdoll's joint
+   *  chain is this array, filtered to the capsule bones. */
+  boneParent: Int32Array;
+  /** P422: which name map `ENEMY_HIT_CAPSULE_SPEC` resolves against. */
+  rig: 'man' | 'woman';
 }
 
 let shared: Promise<Assets[]> | null = null;
@@ -306,7 +355,10 @@ function loadAssets(kind: number, motions: Map<string, any>): Promise<Assets> {
     const motionSeconds: number[] = [];
     const motionNames: string[] = [];
     const motionOneShot: boolean[] = [];
+    const motionHold: number[] = [];
     const motionGround: number[] = [];
+    const motionRowBase: number[] = [];
+    const motionRowCount: number[] = [];
     let rows = 0;
     // P390: bake the WHOLE pool, in pool order, for every body. Two reasons:
     // the clip index lives in a per-instance attribute, so a mob can only be
@@ -322,7 +374,10 @@ function loadAssets(kind: number, motions: Map<string, any>): Promise<Assets> {
       motionNames.push(key);
       motionSeconds.push(src.duration);
       motionOneShot.push(!def.loop);
-      motionGround.push(def.slot === 'walk'
+      motionHold.push(typeof (def as any).hold === 'number' && (def as any).hold > 0
+        ? Math.min((def as any).hold, src.duration) : 0);
+      // P405: sprint clips carry a ground speed too (per-clip stride).
+      motionGround.push(def.slot === 'walk' || def.slot === 'stride' || def.slot === 'sprint'
         ? measureGroundSpeed(src, target, links, sampler).speed
         : 0);
       const count = Math.ceil(src.duration * BAKING_FPS) + 1;
@@ -336,6 +391,8 @@ function loadAssets(kind: number, motions: Map<string, any>): Promise<Assets> {
       }
       frames.push(arr);
       metadata.push(rows, src.loop ? count - 1 : count, BAKING_FPS, src.loop ? 0 : 1);
+      motionRowBase.push(rows);
+      motionRowCount.push(count);
       rows += count;
     }
     const boneData = new Float32Array(rows * boneCount * 4 * 4);
@@ -409,7 +466,11 @@ function loadAssets(kind: number, motions: Map<string, any>): Promise<Assets> {
     const standingHeight = body.bindHeight;
     const posedHeight = tallestRaw * scaleValue;
     return { boneCount, geometry, parts, boneTex, clipTex,
-      motionSeconds, motionNames, motionOneShot, motionGround,
+      motionSeconds, motionNames, motionOneShot, motionHold, motionGround,
+      motionRowBase, motionRowCount,
+      scene: model.scene, skeleton: meshes[0].skeleton,
+      bindWorld: target.bindWorld, boneParent: target.parent,
+      rig: BODY_RIGS[enemyBodyIndex(kind)],
       uScale, uOffset,
       posedHeight, standingHeight,
       maxDrawnHeight: posedHeight };
@@ -626,13 +687,9 @@ interface Slot {
    *  (`enemyMotion`), never from the body — two men can idle differently. */
   cIdle: number;
   cWalk: number;
-  cRun: number;
+  cSprint: number;
   cAttack: number;
   cDeath: number;
-  /** P390: gait hysteresis state — see `nextRunGait`. Slow and fast are two
-   *  different clips, so the switch has to be latched, not derived from one
-   *  threshold (a body shoved sideways by neighbours sits on it). */
-  runGait: boolean;
   /** P390: this mob's own attack clip length, seconds. The authority's lock
    *  window is mapped onto it, so a 1.8 s swing and a 3.4 s swing both read as
    *  one committed swing while the drawn playback differs. */
@@ -652,6 +709,24 @@ interface Slot {
   /** P386: per-body drawn-size multiplier (1 = the variant's bind size). Same
    *  number the authority stamps on the mob — derived from the id, not sent. */
   scale: number;
+  /** P394: top-down occlusion factor, 0..1. Multiplied into the drawn scale so
+   *  a body the player cannot see collapses (and its shadow with it) without
+   *  touching `scale` — the hit-box overlay keeps the real capsules. */
+  hide: number;
+  /** P410: x-ray silhouette strength, 0..1, written into `zColor.w`. */
+  xray: number;
+  /** P420: this death's roll-away. `fallYaw` is the heading the corpse settles
+   *  on (absolute, captured at the tick the dead flag arrives), `fallT` the 0..1
+   *  progress of the roll, `deadSeen` the latch that makes the roll happen once
+   *  per death instead of every frame. Cleared when the slot is reused. */
+  fallYaw: number;
+  fallT: number;
+  deadSeen: boolean;
+  /** P420: 1 = this instance is drawn, 0 = a ragdoll body has taken the corpse
+   *  over. Multiplied into the drawn scale next to `hide`, so it collapses the
+   *  instance without touching the slot's position — a top-down occlusion pass
+   *  writing `hide` cannot resurrect it. */
+  ghost: number;
   active: boolean;
 }
 
@@ -668,18 +743,27 @@ export interface Blocker {
 export interface DebugSlot {
   id: number; x: number; y: number; z: number; yaw: number; kind: number;
   deadMix: number; clip: number; clipT: number; bodyScale: number;
+  /** P394: occlusion factor written into the drawn scale this frame (1 = full). */
+  hide: number;
 }
 
 export class EnemyFleet {
   readonly group = new Group();
   private variants: Variant[] = [];
   private slots: Slot[] = [];
+  /** P412: per-variant "an instance attribute was written this frame" flags.
+   *  Re-uploading a whole buffer because SOME slot moved was the old behaviour;
+   *  a variant nobody wrote to now uploads nothing. */
+  private readonly dirty = new Uint8Array(32);
   private slotOf = new Map<number, number>();
   private free: number[] = [];
   private color = new Color();
   private baseColor = new Color();
   private ready = false;
   private failed = false;
+  /** P410: the shell/fill meshes, gated as a group by `xrayOn`. */
+  private xrayMeshes: Mesh[] = [];
+  private xrayOn = false;
   /** P387: monotonic clock (seconds) for packet-to-packet speed measurement. */
   private elapsed = 0;
   private assetInfo: {
@@ -698,12 +782,12 @@ export class EnemyFleet {
         id: -1, variant: 0, local: -1, kind: 1,
         x: 0, y: 0, z: 0, yaw: 0, speed: 0, rate: 1, fadeOld: 0, fadeT: 0, fadePhase: 0,
         cIdle: SLOT_CLIPS.idle[0] ?? 0, cWalk: SLOT_CLIPS.walk[0] ?? 0,
-        cRun: SLOT_CLIPS.run[0] ?? 0,
+        cSprint: SLOT_CLIPS.sprint[0] ?? 0,
         cAttack: SLOT_CLIPS.attack[0] ?? 0, cDeath: SLOT_CLIPS.death[0] ?? 0,
-        runGait: false,
         attackDur: ENEMY_ATTACK_ANIM_SECONDS,
         clip: SLOT_CLIPS.idle[0] ?? 0, clipT: 0, attackT: 0, attackSeq: 0,
-        flash: 0, hue: 0, deadMix: 1, scale: 1, active: false,
+        flash: 0, hue: 0, deadMix: 1, scale: 1, hide: 1, xray: 0, active: false,
+        fallYaw: 0, fallT: 1, deadSeen: false, ghost: 1,
         netX: 0, netZ: 0, netT: 0,
       });
       this.free.push(capacity - 1 - i);
@@ -733,7 +817,10 @@ export class EnemyFleet {
       // 0. A slot that has not been written yet (the pipeline-warmup body) would
       // otherwise collapse to a point.
       for (let i = 3; i < anim.array.length; i += 4) (anim.array as Float32Array)[i] = 1;
-      const tint = new InstancedBufferAttribute(new Float32Array(this.capacity * 3).fill(1), 3);
+      // P410: tint grew a 4th lane — w is the x-ray silhouette strength. Still
+      // one instance buffer (the 8-buffer vertex limit is untouched).
+      const tint = new InstancedBufferAttribute(new Float32Array(this.capacity * 4).fill(1), 4);
+      for (let i = 3; i < tint.array.length; i += 4) (tint.array as Float32Array)[i] = 0;
       for (const a of [xform, anim, tint]) a.setUsage(DynamicDrawUsage);
 
       const pos = skinnedPosition(assets, true);
@@ -758,9 +845,10 @@ export class EnemyFleet {
         (mat as any).castShadowPositionNode = shadowPos;
         // A part with an albedo multiplies it by the per-body tint (so hit
         // flashes and the hue roll still read); a part without one is pure tint.
+        // P410: tint is vec4 now — w is the x-ray flag, rgb stays the tint.
         mat.colorNode = mat.map
-          ? (texture(mat.map, uv() as any).rgb.mul(attribute('zColor', 'vec3') as any) as any)
-          : (attribute('zColor', 'vec3') as any);
+          ? (texture(mat.map, uv() as any).rgb.mul((attribute('zColor', 'vec4') as any).xyz as any) as any)
+          : ((attribute('zColor', 'vec4') as any).xyz as any);
 
         const mesh = new Mesh(geo, mat);
         mesh.frustumCulled = false;
@@ -768,6 +856,54 @@ export class EnemyFleet {
         mesh.receiveShadow = true;
         this.group.add(mesh);
         geos.push(geo);
+
+        // P410: the two x-ray twins. Same geometry and instance buffers, flat
+        // colour, depth test off so they paint over the canopy hiding the body.
+        // The shell inflates radially about the body's mid-height axis; the fill
+        // draws as authored. Alpha scales with `zColor.w`, so an unflagged slot
+        // blends nothing.
+        const zW = (attribute('zColor', 'vec4') as any).w;
+        const aXform = attribute('zXform', 'vec4') as any;
+        const aAnim = attribute('zAnim', 'vec4') as any;
+        const centre = vec3(
+          aXform.x,
+          aXform.y.add(aAnim.w.mul(0.85)),
+          aXform.z,
+        ) as any;
+        const shellMat = new MeshBasicNodeMaterial();
+        shellMat.color.set(ENEMY_XRAY_COLOR);
+        shellMat.transparent = true;
+        shellMat.depthTest = false;
+        shellMat.depthWrite = false;
+        shellMat.side = BackSide;
+        shellMat.fog = false;
+        shellMat.opacityNode = zW.mul(xrayShellAlpha) as any;
+        shellMat.positionNode = Fn(() => {
+          const p = vec3(pos.x, pos.y, pos.z) as any;
+          return p.sub(centre).mul(xrayInflate).add(centre);
+        })() as any;
+        const shell = new Mesh(geo, shellMat);
+        shell.frustumCulled = false;
+        shell.castShadow = false;
+        shell.receiveShadow = false;
+        shell.renderOrder = 30;
+        this.group.add(shell);
+
+        const fillMat = new MeshBasicNodeMaterial();
+        fillMat.color.set(ENEMY_XRAY_COLOR);
+        fillMat.transparent = true;
+        fillMat.depthTest = false;
+        fillMat.depthWrite = false;
+        fillMat.side = FrontSide;
+        fillMat.fog = false;
+        fillMat.opacityNode = zW.mul(xrayFillAlpha) as any;
+        const fill = new Mesh(geo, fillMat);
+        fill.frustumCulled = false;
+        fill.castShadow = false;
+        fill.receiveShadow = false;
+        fill.renderOrder = 31;
+        this.group.add(fill);
+        this.xrayMeshes.push(shell, fill);
       }
 
       for (let i = 0; i < this.capacity; i++) xform.setXYZW(i, 0, -1000, 0, 0);
@@ -862,8 +998,12 @@ export class EnemyFleet {
     if (!v) return;
     const m = enemyMotion(s.id);
     s.cIdle = m.idle >= 0 ? m.idle : SLOT_CLIPS.idle[0] ?? 0;
+    // P404: `m.walk` is already tier-resolved (slow pool or stride pool) by
+    // `enemyMotion`, so there is no second gait choice on this side.
+    // P405: `m.sprint` is -1-safe via the same fallback; a shambler stores its
+    // walk clip there and can never reach the sprint branch anyway.
     s.cWalk = m.walk >= 0 ? m.walk : SLOT_CLIPS.walk[0] ?? 0;
-    s.cRun = m.run >= 0 ? m.run : SLOT_CLIPS.run[0] ?? 0;
+    s.cSprint = m.sprint >= 0 ? m.sprint : SLOT_CLIPS.sprint[0] ?? 0;
     s.cAttack = m.attack >= 0 ? m.attack : SLOT_CLIPS.attack[0] ?? 0;
     s.cDeath = m.death >= 0 ? m.death : SLOT_CLIPS.death[0] ?? 0;
     s.attackDur = v.assets.motionSeconds[s.cAttack] || ENEMY_ATTACK_ANIM_SECONDS;
@@ -971,7 +1111,6 @@ export class EnemyFleet {
         s.fadeOld = 0;
         s.fadeT = 0;
         s.fadePhase = 0;
-        s.runGait = false;
         s.netX = m.x; s.netZ = m.z; s.netT = this.elapsed;
         // `setVariant` already ran `assignMotion`, so `s.cIdle` is this mob's.
         s.clip = s.cIdle;
@@ -980,9 +1119,22 @@ export class EnemyFleet {
         s.attackSeq = 0;
         s.flash = 0;
         s.deadMix = m.alive ? 0 : 1;
+        // P420: a reused slot starts with no roll pending; if the mob is already
+        // a corpse when it first appears (a late snapshot row), the latch below
+        // still fires on this same frame.
+        s.fallT = 1;
+        s.fallYaw = m.yaw;
+        s.deadSeen = false;
         s.hue = ((m.id * 37) % 13) / 13 * 0.09 - 0.045;
         // P386: same roll the authority used, derived from the id alone.
         s.scale = enemyBodyScale(m.id);
+        // A reused slot must not inherit the previous occupant's occlusion.
+        s.hide = 1;
+        // P421: nor its ghost flag. A corpse that aged out of the ragdoll pass
+        // keeps `ghost = 0` (so it cannot pop back for its last frames), and a
+        // new body landing in that slot would otherwise be drawn at scale 0 —
+        // an invisible zombie.
+        s.ghost = 1;
         s.active = true;
         this.slotOf.set(m.id, slot);
       }
@@ -1047,14 +1199,40 @@ export class EnemyFleet {
         const step = Math.min(Math.abs(dy) * k, ENEMY_TURN_RATE * 1.6 * dt, 0.16);
         s.yaw += Math.sign(dy) * step;
       }
+      // P420: the moment this body dies, roll it off its charge vector so a pile
+      // of corpses does not read as a row of clones falling the same way. The
+      // roll is derived from the id (not the clock), so it cannot re-roll on a
+      // reconnect, and it only ever fires once per death.
+      if (m.alive) {
+        s.deadSeen = false;
+      } else if (!s.deadSeen) {
+        s.deadSeen = true;
+        s.fallT = 0;
+        s.fallYaw = s.yaw + (idNoise(m.id, 11) * 2 - 1) * ENEMY_FALL_YAW_SPREAD;
+        this.onCorpse?.(m.id, s.kind, s.x, s.y, s.z, s.yaw, s.scale, s.cDeath);
+      }
       s.deadMix += ((m.alive ? 0 : 1) - s.deadMix) * (1 - Math.exp(-dt * 9));
       this.writeSlot(slot, dt);
     }
 
-    for (const v of this.variants) {
+    for (let i = 0; i < this.variants.length; i++) {
+      if (!this.dirty[i]) continue;
+      this.dirty[i] = 0;
+      const v = this.variants[i];
       v.xform.needsUpdate = true;
       v.anim.needsUpdate = true;
       v.tint.needsUpdate = true;
+    }
+    // P410: the twins cost a whole second skinned vertex pass over the pool, so
+    // they only exist in the frame that actually outlines someone. Unflagged
+    // frames keep them invisible — zero draw calls, zero vertex work.
+    let anyX = false;
+    for (const s of this.slots) {
+      if (s.active && s.xray > 0) { anyX = true; break; }
+    }
+    if (anyX !== this.xrayOn) {
+      this.xrayOn = anyX;
+      for (const m of this.xrayMeshes) m.visible = anyX;
     }
   }
 
@@ -1075,16 +1253,18 @@ export class EnemyFleet {
       role = ROLE.death; clip = s.cDeath;
     } else if (s.attackT > 0) {
       role = ROLE.attack; clip = s.cAttack;
-    } else if (s.speed > 0.28) {
-      // P390: two different clips, latched. The authority already decided
-      // whether this mob may sprint at all (`canSprint`); all the client sees is
-      // the measured speed, so the hysteresis is the only way the two agree
-      // without shipping a gait flag on the wire.
-      s.runGait = nextRunGait(s.runGait, s.speed);
-      role = s.runGait ? ROLE.run : ROLE.walk;
-      clip = s.runGait ? s.cRun : s.cWalk;
-    } else {
-      s.runGait = nextRunGait(s.runGait, s.speed);
+    } else if (s.speed > ENEMY_SPRINT_MIN) {
+      // P405: the sprint tier, keyed off the wire speed alone (the authority
+      // steps at the drawn clip's own stride, so the clock below stays at 1).
+      // Which running cycle this mob owns was settled in `assignMotion`.
+      role = ROLE.sprint;
+      clip = s.cSprint;
+    } else if (s.speed > ENEMY_MOVE_EPSILON) {
+      // P404: one locomotion role. Which of the two tiers this body walks in was
+      // settled once, in `assignMotion`, from the id — the wire only carries the
+      // speed, which the rate below converts into a clock.
+      role = ROLE.walk;
+      clip = s.cWalk;
     }
 
     // P389: foot planting. The clip advances `groundSpeed` bind-metres per second
@@ -1092,14 +1272,21 @@ export class EnemyFleet {
     // drawn ground speed is `groundSpeed * scale`; dividing the authority's move
     // speed by it makes the feet land where the body travels. This replaces the
     // old hand-tuned `speed / 1.15` clamp, which was a guess and slid at both
-    // gaits. P390: the ground speed is read at THIS mob's own index for the
-    // gait it is in — the pools hold three walk cycles and they do not travel
-    // the same distance, so a shared number would slide every other body.
-    if (role === ROLE.walk || role === ROLE.run) {
+    // gaits. The ground speed is read at THIS mob's own index — the two tiers
+    // hold three cycles and they do not travel the same distance, so a shared
+    // number would slide every other body.
+    //
+    // P404: the tier speed IS the clip's own stride (`ENEMY_SPEED` /
+    // `ENEMY_STRIDE_SPEED`), so this rate lands at 0.59–1.40 / 0.91–1.08 — a
+    // trim, not a wind-up. `motionGround` used to be measured for the `walk`
+    // slot only, which left the (then) sprint pool at ground 0 and pinned its
+    // clock on the fallback 1: feet planted in bind space while the body moved
+    // 2.4 m/s, i.e. pure skating. Both tiers are measured now.
+    if (role === ROLE.walk || role === ROLE.sprint) {
       const gs = v.assets.motionGround[clip] || 0;
       const goal0 = gs > 1e-4 ? s.speed / (gs * s.scale) : 1;
-      // Eased, so the 12 m gait change is an acceleration rather than a cadence
-      // pop; clamped only as a sanity guard, not to hide sliding.
+      // Eased, so a body starting or stopping reads as an acceleration rather
+      // than a cadence pop; clamped only as a sanity guard, not to hide sliding.
       const goal = Math.min(3.2, Math.max(0.35, goal0));
       s.rate += (goal - s.rate) * (1 - Math.exp(-dt * 8));
     } else {
@@ -1132,26 +1319,145 @@ export class EnemyFleet {
       s.clipT = played * (v.assets.motionSeconds[s.cAttack] || s.attackDur);
     } else {
       s.clipT += dt * s.rate;
-      if (s.clipT > 60) s.clipT = 0;
+      // P412: wrap by THIS clip's length, not a fixed 60 s. 60 is not a multiple
+      // of any pool clip length, so the old wrap dropped the phase and snapped
+      // the stride once a minute. Wrapping by `len` is a no-op modulo `len`, so
+      // the walk → idle → walk clock handoff stays continuous.
+      //
+      // P421: but only LOOPS may wrap. `P412` wrote this for locomotion and left
+      // it applying to every clip, including one-shots: a 1.8–3.4 s death clip
+      // that aged past `4 x length` snapped back to time 0, which for a death
+      // clip is the STANDING first frame. With corpses living 15 s (P420) every
+      // corpse replayed its death — reported as "倒地的尸体突然又站起来了". A
+      // one-shot now holds its last frame, which is the prone pose everything
+      // downstream (ragdoll contacts, corpse roll) already assumes.
+      const wrapLen = v.assets.motionSeconds[s.clip] || 0;
+      if (wrapLen > 0) {
+        if (v.assets.motionOneShot[s.clip] === true) {
+          // P431: death GLBs end on the standing bind frame, so their authored
+          // length would resurrect the corpse. `hold` (when present) freezes the
+          // one-shot at the lowest baked frame instead.
+          const holdLen = v.assets.motionHold[s.clip] || 0;
+          if (s.clipT > (holdLen || wrapLen)) s.clipT = holdLen || wrapLen;
+        } else if (s.clipT > wrapLen * 4) {
+          s.clipT -= wrapLen * Math.floor(s.clipT / wrapLen);
+        }
+      }
     }
 
-    v.xform.setXYZW(s.local, s.x, s.y, s.z, s.yaw);
+    // P420: the drawn heading of a corpse is its charge yaw plus the roll,
+    // eased in. `s.yaw` itself is left alone — it is the wire's value and the
+    // noisy horde's own facing still has to agree with it while alive.
+    if (s.deadSeen && s.fallT < 1) s.fallT = Math.min(1, s.fallT + dt / ENEMY_FALL_SECONDS);
+    const drawYaw = s.deadSeen && s.fallT > 0
+      ? s.yaw + wrapAngle(s.fallYaw - s.yaw) * (1 - (1 - s.fallT) ** 3)
+      : s.yaw;
+    v.xform.setXYZW(s.local, s.x, s.y, s.z, drawYaw);
     // P389: lane z packs the crossfade source and weight, lane x's fraction the
     // faded-out phase (see skinnedPosition). The weight is capped short of 1 so
     // `floor(z)` can never spill onto the next clip on the first frame.
     const fadeRatio = s.fadeT > 0 ? Math.min(s.fadeT / FADE_SECONDS, 0.999) : 0;
     const fade = fadeRatio > 0 ? s.fadeOld + fadeRatio : 0;
-    v.anim.setXYZW(s.local, s.clip + fadeRatio * s.fadePhase * 0.25, s.clipT, fade, s.scale);
+    v.anim.setXYZW(s.local, s.clip + fadeRatio * s.fadePhase * 0.25, s.clipT, fade, s.scale * s.hide * s.ghost);
 
     this.baseColor.copy(s.deadMix > 0.5 ? DEAD_COLOR : ALIVE_COLOR);
     this.baseColor.offsetHSL(s.hue, 0, 0);
     const flashMix = s.flash > 0 ? Math.min(1, s.flash / HIT_FLASH_SECONDS) * HIT_FLASH_STRENGTH : 0;
     this.color.copy(this.baseColor).lerp(HIT_COLOR, flashMix);
-    v.tint.setXYZ(s.local, this.color.r, this.color.g, this.color.b);
+    v.tint.setXYZW(s.local, this.color.r, this.color.g, this.color.b, s.xray);
+    this.dirty[s.variant] = 1;
   }
 
   get count(): number { return this.slotOf.size; }
   get size(): number { return this.slotOf.size; }
+
+  /** P420: called ONCE per death, right after the fleet latches the roll. The
+   *  ragdoll field listens here to promote a near corpse to its own mesh; the
+   *  fleet keeps the slot (it is still the far-tier body and the fallback). */
+  onCorpse: ((
+    id: number, kind: number, x: number, y: number, z: number,
+    yaw: number, scale: number, clip: number,
+  ) => void) | null = null;
+
+  /** P420: the body assets a corpse of `kind` is built from. Null before load. */
+  ragdollSource(kind: number): Assets | null {
+    const v = this.variants[enemyBodyIndex(kind)];
+    return v ? v.assets : null;
+  }
+
+  /** P425: how long pool clip `clip` lasts for `kind`, seconds, or 0 if unknown.
+   *  The near tier hands the body from the death animation to physics at a
+   *  FRACTION of this, so a 1.8 s and a 3.4 s collapse hand over at the same
+   *  point of the fall instead of at the same wall-clock age. */
+  poseSeconds(kind: number, clip: number): number {
+    const assets = this.ragdollSource(kind);
+    if (!assets) return 0;
+    const count = assets.motionRowCount[clip];
+    if (!count || count < 2) return 0;
+    return (count - 1) / BAKING_FPS;
+  }
+
+  /** P420: skin matrices of POOL clip `clip` at `time` seconds, copied into
+   *  `out` in `boneCount * 16` Matrix4.elements order — exactly what a
+   *  `Skeleton.boneMatrices` expects, because the bake already writes them that
+   *  way (see `loadAssets`: one row is `boneCount * 16` contiguous floats). */
+  poseMatrices(kind: number, clip: number, time: number, out: Float32Array): boolean {
+    const assets = this.ragdollSource(kind);
+    if (!assets) return false;
+    const base = assets.motionRowBase[clip];
+    const count = assets.motionRowCount[clip];
+    if (base === undefined || !count) return false;
+    const row = base + Math.min(count - 1, Math.max(0, Math.floor(time * BAKING_FPS)));
+    const data = (assets.boneTex.image as any).data as Float32Array;
+    const from = row * assets.boneCount * 16;
+    out.set(data.subarray(from, from + assets.boneCount * 16));
+    return true;
+  }
+
+  /**
+   * P420: hand a corpse over to the ragdoll pass (0) or take it back (1).
+   * Unlike `hide` this is not a view-mode factor — nothing else writes it, so a
+   * body cannot flicker between the two pipelines.
+   */
+  setGhost(id: number, on: boolean): void {
+    const slot = this.slotOf.get(id);
+    if (slot === undefined) return;
+    const v = on ? 0 : 1;
+    const s = this.slots[slot];
+    if (s.ghost !== v) s.ghost = v;
+  }
+
+  /**
+   * P394: top-down occlusion factor for one mob, 1 = drawn as authored, 0 =
+   * collapsed. Applied inside the next `sync`, so the collapse rides the shared
+   * skinned vertex path (body and shadow together) instead of a second material
+   * or a per-frame draw-call bookkeeping change.
+   */
+  setOcclusion(id: number, f: number): void {
+    const slot = this.slotOf.get(id);
+    if (slot === undefined) return;
+    const s = this.slots[slot];
+    const v = f <= 0 ? 0 : f >= 1 ? 1 : f;
+    if (s.hide !== v) s.hide = v;
+  }
+
+  /** P394: left the top-down view — draw every body at full size again. */
+  resetOcclusion(): void {
+    for (const s of this.slots) {
+      if (s.hide !== 1) s.hide = 1;
+      if (s.xray !== 0) s.xray = 0;
+    }
+  }
+
+  /** P410: x-ray silhouette strength for one mob, 0..1. Rides `zColor.w`, so
+   *  the next `sync` ships it with the tint the same frame. */
+  setXray(id: number, f: number): void {
+    const slot = this.slotOf.get(id);
+    if (slot === undefined) return;
+    const s = this.slots[slot];
+    const v = f <= 0 ? 0 : f >= 1 ? 1 : f;
+    if (s.xray !== v) s.xray = v;
+  }
   /** QA: baked height/clip inventory, so probes do not have to guess. */
   get info(): {
     height: number; maxHeight: number; clipNames: string[]; boneRows: number;
@@ -1170,7 +1476,8 @@ export class EnemyFleet {
       // hit-capsule table the authority uses, so the drawn box tracks the
       // animated body instead of a frozen idle-pose silhouette.
       out.push({ id: s.id, x: s.x, y: s.y, z: s.z, yaw: s.yaw, kind: s.kind,
-        deadMix: s.deadMix, clip: s.clip, clipT: s.clipT, bodyScale: s.scale });
+        deadMix: s.deadMix, clip: s.clip, clipT: s.clipT, bodyScale: s.scale,
+        hide: s.hide });
     }
     return out.values();
   }

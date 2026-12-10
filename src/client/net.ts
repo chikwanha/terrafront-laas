@@ -25,6 +25,9 @@ export interface NetPlayer {
   /** P325: the upper-body pitch layer is allowed (alive, on foot, gun out).
    *  Broader than `aiming` — the hip carry bends too. */
   pitchFollow: boolean;
+  /** P406: the rifle is shouldered because the crosshair rests on a body (the
+   *  shooter's own "aim pose" bit). Cosmetic only — it never means ADS. */
+  aimPose: boolean;
 }
 
 /**
@@ -56,6 +59,9 @@ type Input = {
   fire: boolean;
   reload: boolean;
   aiming: boolean;
+  /** P406: the rifle is shouldered because the crosshair is on a body (see
+   *  `NetPlayer.aimPose`). A visual bit only; combat stays the hip carry. */
+  aimPose?: boolean;
   /** P146: flashlight level, toggled on F. */
   torch: boolean;
   /**
@@ -73,6 +79,14 @@ type Input = {
    * level; `shot` is what actually spends rounds.
    */
   shot?: number;
+  /**
+   * P401: the aim is being solved from a CURSOR (top-down rig), not from a
+   * boom behind the body. The authority needs it to start the sight line at the
+   * shoulder (see CURSOR_SIGHT_BOOM) — without it, a steep cursor aim puts the
+   * fictional boom camera inside the hill behind the player and the convergence
+   * point collapses to nearby terrain.
+   */
+  td?: boolean;
 };
 
 export class Net {
@@ -80,6 +94,11 @@ export class Net {
   players = new Map<number, NetPlayer>();
   /** P223: authority-owned mobs, never merged into `players`. */
   mobs = new Map<number, NetEnemy>();
+  /** P412: scratch id set for the per-snapshot mob pass. Allocated once — the
+   *  old code minted a fresh 1024-entry Set 30×/s (and `[...keys]` beside it). */
+  private readonly mobSeen = new Set<number>();
+  /** P412: same trick for the player rows of a `state` packet. */
+  private readonly playerSeen = new Set<number>();
   connected = false;
   onWelcome?: (id: number, spawn?: number[]) => void;
   onHit?: (msg: { id: number; by: number; hp: number }) => void;
@@ -133,6 +152,10 @@ export class Net {
   private moaPayloads = new Map<string, string>();
   /** P336: aim window (degrees up/down), replayed after every reconnect. */
   private elevPayload: string | null = null;
+  /** P418: mob collision radius from the F1 panel, replayed after reconnect. */
+  private mobRadiusPayload: string | null = null;
+  /** P409: gunshot hearing radii + chase hold, replayed after reconnect. */
+  private hearingPayload: string | null = null;
 
   connect() {
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -151,6 +174,8 @@ export class Net {
       for (const p of this.zeroPayloads.values()) ws.send(p);
       for (const p of this.moaPayloads.values()) ws.send(p);
       if (this.elevPayload) ws.send(this.elevPayload);
+      if (this.mobRadiusPayload) ws.send(this.mobRadiusPayload);
+      if (this.hearingPayload) ws.send(this.hearingPayload);
       // P300: a reconnect means the server dropped our body → claim a new seat.
       if (this.entered) ws.send(JSON.stringify({ t: 'enter' }));
     };
@@ -176,9 +201,10 @@ export class Net {
           this.onWelcome?.(msg.id, Array.isArray(msg.spawn) ? (msg.spawn as number[]) : undefined);
           break;
         case 'state': {
-          const seen = new Set<number>();
+          const seen = this.playerSeen;
+          seen.clear();
           for (const p of msg.players as (number | string)[][]) {
-            const [id, x, y, z, yaw, pitch, hp, alive, fire, weapon, aiming, torchRaw, pfRaw] = p;
+            const [id, x, y, z, yaw, pitch, hp, alive, fire, weapon, aiming, torchRaw, pfRaw, apRaw] = p;
             seen.add(Number(id));
             const w = String(weapon ?? 'carbine');
             const ads = aiming === 1;
@@ -186,6 +212,9 @@ export class Net {
             // P325: 13th column; absent from an older authority → fall back to
             // the ADS flag, which is what the layer used before.
             const pf = pfRaw === undefined ? ads : pfRaw === 1;
+            // P406: 14th column — "shouldered because the crosshair is on a
+            // body". Absent from an older authority → never on.
+            const ap = apRaw === 1;
             const cur = this.players.get(Number(id));
             if (cur) {
               cur.x = Number(x);
@@ -200,11 +229,14 @@ export class Net {
               cur.aiming = ads;
               cur.torch = torch;
               cur.pitchFollow = pf;
+              cur.aimPose = ap;
             } else {
-              this.players.set(Number(id), { id: Number(id), x: Number(x), y: Number(y), z: Number(z), yaw: Number(yaw), pitch: Number(pitch), hp: Number(hp), alive: alive === 1, fire: fire === 1, weapon: w, aiming: ads, torch, pitchFollow: pf });
+              this.players.set(Number(id), { id: Number(id), x: Number(x), y: Number(y), z: Number(z), yaw: Number(yaw), pitch: Number(pitch), hp: Number(hp), alive: alive === 1, fire: fire === 1, weapon: w, aiming: ads, torch, pitchFollow: pf, aimPose: ap });
             }
           }
-          for (const id of [...this.players.keys()]) if (!seen.has(id)) this.players.delete(id);
+          // Deleting from a Map while iterating its own keys is defined: the
+          // walk never visits a removed entry, so no `[...keys]` copy is needed.
+          for (const id of this.players.keys()) if (!seen.has(id)) this.players.delete(id);
           // Mobs arrive in their own array; an old server that omits it simply
           // clears the local list (no enemies exist there anyway).
           //
@@ -217,7 +249,8 @@ export class Net {
           // gated on `mf`, otherwise the seven frames between far updates would
           // erase every distant body and rebuild it on the eighth.
           const mobileFull = msg.mf === 1;
-          const mobSeen = new Set<number>();
+          const mobSeen = this.mobSeen;
+          mobSeen.clear();
           for (const m of (Array.isArray(msg.mobs) ? msg.mobs : []) as (number | string)[][]) {
             const id = Number(m[0]);
             mobSeen.add(id);
@@ -260,7 +293,7 @@ export class Net {
             }
           }
           if (mobileFull) {
-            for (const id of [...this.mobs.keys()]) if (!mobSeen.has(id)) this.mobs.delete(id);
+            for (const id of this.mobs.keys()) if (!mobSeen.has(id)) this.mobs.delete(id);
           }
           break;
         }
@@ -434,6 +467,26 @@ export class Net {
       : JSON.stringify({ t: 'moa', w: weapon, reset: true });
     this.moaPayloads.set(weapon, payload);
     if (this.ws?.readyState === 1) this.ws.send(payload);
+  }
+
+  /**
+   * P418: the F1 mob collision radius. `blockOutOfMobs` runs on BOTH ends, so a
+   * client-only slider would be pulled straight back by the authority. Replay
+   * on reconnect like the other panel knobs; the setter clamps server-side.
+   */
+  sendMobRadius(v: number) {
+    this.mobRadiusPayload = JSON.stringify({ t: 'mobradius', v });
+    if (this.ws?.readyState === 1) this.ws.send(this.mobRadiusPayload);
+  }
+
+  /**
+   * P409: the F1 gunshot-hearing radii. The authority owns the AI, so a
+   * client-only slider would show a number the zombies never obey. Replayed on
+   * reconnect like every other panel knob; the setters clamp server-side.
+   */
+  sendHearing(v: { shotgun: number; smg: number; carbine: number; rifle: number; hold: number }) {
+    this.hearingPayload = JSON.stringify({ t: 'hearing', ...v });
+    if (this.ws?.readyState === 1) this.ws.send(this.hearingPayload);
   }
 
   /**

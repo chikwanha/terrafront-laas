@@ -124,6 +124,15 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P412 — 审计清理：时钟回绕 bug、受击屏闪、死码、七项热路径** DONE（2026-12-09，owner: "按你建议"）
+- 真 bug 修：动画时钟按 clip 长度回绕（客户端 `enemyFleet` / 服务端 `stepEnemyAnim`），不再是 `>60 → 0 / -60`。
+- `damageFlash` 接上（`#dmg` 边缘红晕，0.35 s 衰减）；`xrayF`/`switchActive`/`reloadSeenServer` 三个只写不读清掉（`switchActive` 改为 twist 门控的真读者）。
+- 删 `src/client/enemyAvatar.ts`（零引用）；`shared/rockCollider.js` **保留**——`tools/bake-obstacles.mjs` 在用。
+- 七项热路径：net Set 复用、Engine p95 环形缓冲、fleet 每 variant 脏标记、俯视吸附距离预筛、地形双线合一采样、服务端 `sqrt` 替 `hypot`、HUD 脏检查。详见文末 P412 节。
+
+**P411 — 透视轮廓弃置，改遮挡物半透明** DONE（2026-12-09，owner: "最近做的透视轮廓的效果暂时弃置吧，改成（俯视角下，相机与玩家之间的遮挡物"树冠、树干"变半透明）"）
+- 轮廓默认关（判定线短路、twin 不建）；P395 的顶点冠球判定复活，但保留比例改成下限 `canopyAlpha`（默认 0.35）→ 树冠/树干变纱、人透得出来。F1 新增「遮挡物保留不透明度」。详见文末 P411 节。
+
 **P365 — 编辑器冻结敌人** DONE（2026-12-07，owner: "进入编辑模式的时候，地图上的敌人变成冻结状态"）
 - 敌人是权威侧模拟（`simulateEnemies` 近/中/远三档），客户端只插值快照 —— 纯客户端冻结会在退出时跳回去，所以标志放服务器：`{t:'editorFreeze',on}` → `player.editor`。
 - `simulateEnemies` 开头 `isEditorFrozen()` 直接 return：尸体老化、补员、分档、转向、爪击全停；已在挥未落地的爪（`pendingMobHits`）丢弃而非延后，避免解除时凭空挨一下。
@@ -854,6 +863,13 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 - **Probe trap — `stats.gpuPasses` is not usable for attribution**: the whole frame sums to ~1.1 ms (render 0.59 + compute 0.50) while the frame really takes 30 ms. Use it for relative pass ranking only, never as an absolute budget.
 - Film grain is now `post.grainAmount` (was the literal `0.012` inside `graded()`), exposed as **「胶片噪点」0 → 0.06** in the LAAS render group. Default 0.012, so the shipped look is unchanged. Verified live: grain 0 vs 0.05 moves **65 % of pixels** (control: 0.3 %).
 - Grain probe caveats, both cost a full run: `createImageBitmap()` on the WebGPU canvas returns a **blank plane** (in-page readback is impossible), and comparing PNG **bytes** is meaningless because the encoder changes length — shots must be decoded (`sharp().raw()`) and differenced pixel-wise. And TAA convergence alone moves ~0.2 mean-abs-luma, so a single pair is not a measurement.
+
+**P432 — weapon-swap resource release, from the external "Three.js agent constraints" doc (user brought `deepseek_txt_20261210`, asked what is worth adopting; verdict delivered, then "动手").** DONE.
+- **Doc verdict (context for why only parts were adopted):** it is a generic starter template; this project's AGENT.md/STATUS discipline already exceeds it. Adopted as red lines (AGENT.md §4 item 11–12): **dispose zero-tolerance** and **single-clock + loop-order contract**. Rejected: the ≤300-line file cap (player.ts is 3000+; a refactor with no measurable payoff, against the minimal-diff philosophy) and `threejs-devtools-mcp` (WebGL-oriented; this project's own CDP/`__laasDbg` probes are strictly deeper). `Math.random` is already covered by the seed system.
+- **First measurement overturned the assumed bug.** `probe-weapon-leak.mjs` (7 swaps, /health-verified, mats/geos counted from the scene graph): scene-reachable materials do NOT accumulate — every weapon type owns a constant set (258 / 260 / 266 cycling). The old gun leaves the scene graph and is JS-reachable-no-more. The WebGPU renderer keys GPU state in WeakMaps, so GC *eventually* frees it — the claimed unbounded VRAM leak was NOT confirmed as stated.
+- **The real, verified leak was a reference pin:** `SelfShadowNode.skip` (the torch-shadow exclusion set) had `own()` and no remove path — every rebuild added the new gun's meshes and the set kept every dead gun mesh alive forever, which in turn pinned its per-avatar material clones, so even the "eventually GC frees it" path never ran. Over a long match with frequent swaps that is an unbounded Set (also one extra `Set.has` per shadow-rendered object forever), and it is exactly the failure class the external doc's §3 targets.
+- **Fix (two files, quality-neutral):** `SelfShadowNode.disown()` (plus a `__tf.selfShadowLive` counter that must return to baseline); `buildWeapon()` now traverses the removed anchor, disowns + splices its meshes and disposes their materials. Geometries deliberately NOT disposed — `Mesh.clone` shares the template's buffers, and `material.dispose()` never frees textures, so the shared template assets stay intact.
+- **Verified:** after the fix, 7 swaps read `shadowLive` 3 → 5 → 11 → **3** → 5 → 11 → 3 (back to boot baseline each cycle, never above the per-weapon constants); mats/geos unchanged; zero page errors while rendering throughout. The probe stays as the standing acceptance gate (`probe-weapon-leak.mjs`).
 
 **P280 — the frame-rate numbers were measuring the TITLE SCREEN; draw merging is the wrong lever (user: "好，试试做吧" on merging the 590 tree batches).** DONE (negative result + one real knob).
 - **Every perf probe in P278/P279 stopped at `__laas.ready`, which is the main menu.** The 22–42 fps in those reports is the title-card backdrop, not gameplay: the menu card covers most of the screen but the full scene still renders behind it, at a camera pose nobody plays from. Clicking `#play` first changes the picture completely — in game the same view is **56–60 fps, 16.9–17.6 ms/frame**. This single mistake also explains why "the same configuration" read 27 fps one day and 45 the next: cross-load numbers were never comparable, and the menu made it worse.
@@ -4265,3 +4281,1853 @@ owner 要求：①「为玩家角色也加入命中盒」；②「玩家与丧�
 
 **待 owner 实机定**：`MOB_BODY_RADIUS=0.4` 让玩家停在离丧尸 0.75 m 处；若觉得「够不到」的
 距离感偏大，改这一个数即可（爪击距离不受影响，因为它按中心距 1.45 判）。
+
+## P392 — 后退速度减半
+
+owner 要求：「修改 laas 的玩家移动速度，玩家后退速度减慢一半」。
+
+- `shared/movement.js` 新增 `BACKPEDAL_FACTOR = 0.5` + `backpedalFactor(mx, mz, yaw)`。
+  `stepPlayer` 里 `walkSpeed = speed * slopeMul * backMul` —— 只改速度上限，`AIM_SPEED` /
+  `RIFLE_UP_SPEED` / 涉水 / 坡度的既有逻辑一行没动。
+- **连续斜坡，不是开关**：系数按「移动方向与朝向的点积」线性插值。
+  `fdot = dot(dir, forwardOf(yaw))`，`back = max(0, -fdot)`，`mul = 1 + (0.5-1)*back`。
+  纯后退 0.5、纯侧移 1.0、S+A 斜退 0.646（否则任何朝向切换都会有一次速度台阶）。
+- 输入用 `input.mx/mz/yaw`（同一包内），客户端预测与服务端权威必然一致，不需要新字段。
+- 动画侧零改动：客户端本来就按实测速度喂 `BACK_STRIDE` 的 `strideRate`。
+  1.8 → 0.9 m/s ⇒ 后走 clip 播 0.81x，仍在其 0.8 下限之上，脚不打滑。
+
+### 验收
+
+- `npx tsc --noEmit` 0 error · `npm run build` OK · 8240 `build_restart` 重启 8791（PID 20972）
+- `node tools/test-wade-limit.mjs` 仍 PASS（`[4] dry run 1.773 m/s`，干地直线未受影响）
+- 新增 `tools/probe-backpedal.mjs`（**真客户端 + 真键盘**）：`forward 1.794 / fwd-rev 1.767 /
+  back 0.900 / side 1.851 m/s`，**后退税率 0.510**（目标 0.5）PASS。
+  该探针的坑：坡道税率（上坡 0.45x / 下坡 1.4x）会把读数带偏——第一版在斜坡上量到
+  「前进 2.148 / 后退 0.580」，完全是坡度不是改动。解决：同一条 6 m 跑道正反各走一次，
+  用 `back / fwd-rev` 把坡度除掉；不要再试图找「平地」（±5 m 内 0.15 m 落差在 240 m 内没有）。
+
+## P393 — 俯视角射击模式（默认开启）
+
+owner 要求：「为 laas 增加俯视角射击模式，视角固定空中俯视，相机距离和角度参数加入
+F1 面板；准星动态位移，以玩家为圆心指向鼠标方向、跟随鼠标位移，指向敌人时吸附敌人
+躯干；散布沿用第三人称逻辑；此模式默认开启方便调试」。
+
+- **新文件 `src/client/topDown.ts`**（唯一下游模块）：
+  - `topDownSettings`：`dist 16 / pitchDeg 62 / fov 52 / aimMin 1.2`，localStorage 持久化；
+  - `topDownRig(from, out)`：相机挂在**胸口 +1.0 m**（不是脚——否则高度断言差 1 m），
+    沿朝向后下方 `cos(pitch)` 偏移、抬 `sin(pitch)×dist`；
+  - `topDownCursor`：光标屏幕坐标 → 世界射线（Unproject near/far 两点）；
+  - `topDownHover`：射线 vs 每具怪竖轴的**3D 胶囊**（`rayBody` 三次不动点收敛 + 
+    `TD_HOVER_RADIUS` 半径），命中则 aim 点吸附 `y+1.02`（胸口）与怪的 xz；
+  - `topDownAim`：从**肩点**解 yaw/pitch（体心解会固定偏 `shoulderOffset.right` 半米）。
+- **散布零改动**：aimPoint 走同一条射线起点，`spreadMoa`/`solveLaunchDir` 原样复用。
+- 接线：
+  - `input.ts`：顶视时关 look / gyro / orbit（Alt 拖拽不再转视角），`cursorActive`
+    跟 mousemove（面板打开时暂停）；
+  - `TerrafrontGame.ts`：`tdOn` 时跳过 boom 相机整段（只写 rig 相机），每 tick 跑
+    hover/aim，准星位移写 `#crosshair` 的 `--xoff/--yoff`（跟随鼠标；命中怪时钉在
+    胸口投影）；`window.terrafront.topDown` 暴露设置。`setPose` 之后顶视重新夺回瞄准。
+  - `debugPanel.ts`：新增「俯视角」组——开关 checkbox（`#qa-topdown`，public switch）、
+    dist / pitch / fov / aimMin 四滑条、复位按钮。
+- **默认开启**：`topDownSettings.enabled` 初始 `true`，面板随时关回第三人称。
+
+### 验收
+
+- `npx tsc --noEmit` 0 error · `npm run build` OK → bundle `index-D6GrhgwD.js`
+- 新增 `tools/probe-topdown.mjs`（**15/15 PASS**）：
+  - rig 精确：camY−meY=17.96（=1.0+sin62°×16）、水平偏移 10.60（=cos62°×16）；
+  - 光标居中瞄到玩家自己脚（aimMin 环内收口），准星画在环上而非正中（诚实）；
+  - 准星跟手：+200/+120 px → --xoff 199.8 / --yoff 119.9，yaw/pitch 随之摆动；
+  - **躯干吸附 24/24**：hover 点 = 怪 xz + 胸口 y+1.02（±2 cm）。
+  - 探针坑：怪以 2.4 m/s 移动，**固定格扫必 flaky**（一次 0 hover）——改为每采样把
+    最近怪胸口实时投影到屏幕再钉光标，之后 24/24 稳定；
+  - 开关 OFF：还原第三人称 boom + 位移清零 + tdOn=false；再 ON：rig 原样回来。
+
+## P418 — 丧尸碰撞半径做成 F1 可调（默认 0.4 m）
+
+owner：「帮我改 0.4，可调参数加入到 f1 面板里」。指的是 P391 留下的那个旋钮：
+`MOB_BODY_RADIUS` 源码里**本来就是 0.4**，所以数值没动；做的是把它从编译期常量改成运行期活值，
+默认/复位点仍是 0.4，并在 F1 面板加了滑条。
+
+- `src/shared/playerHitbox.js`：
+  - `export const MOB_BODY_RADIUS_DEFAULT = 0.4`（复位点）；
+  - `export let MOB_BODY_RADIUS = MOB_BODY_RADIUS_DEFAULT` —— **ESM 活绑定**，
+    `blockOutOfMobs()` 每次调用读当前值；只经 `setMobBodyRadius(v)` 写入，
+    夹取 **0.05–1.2 m**，非有限数回落默认；`resetMobBodyRadius()` 回到 0.4。
+- F1 面板（「玩家 / 丧尸碰撞」组，key `mob.radius`）：
+  - 滑条 0.05–1.2 m，步长 0.01，默认 **0.4**；
+  - 提示写明「停下距离 = 玩家半径 0.35 + 此值 = 0.75 m，爪击仍按中心距 1.45 m」；
+  - 「复位半径 0.4」按钮：本地 + 服务端 + `debug-settings.json` 一起复位（避免 P196 重载复活）；
+  - 普通滑条改动 1 s 后自动存进 `debug-settings.json`，重连后由 boot restore 重新下发。
+- **双端同步**：`debugPanel.ts` → `setMobBodyRadius()` + `net.sendMobRadius()` →
+  `{t:'mobradius',v}` → `server/index.mjs` → 同一个 setter。
+  `net.ts` 缓存 payload 并在每次 ws 重连时重放；服务端 setter 自带夹取，恶意包不能把半径变成 0 或满地图。
+  只改客户端会被权威端每 tick 拉回，等于没改（P391 体碰的红线）。
+- **爪击刻意不受影响**：`clawConnects` 的水平判据只用 `PLAYER_BODY_RADIUS` 与传入的
+  `ENEMY_CLAW_REACH`，和丧尸体半径无关。调体碰不会偷偷加强爪击距离。
+
+### 验收
+
+- `npx tsc --noEmit` **0 error**；`node --check src/server/index.mjs` OK；
+  `npm run build` OK → bundle `index-UKHAeAOi.js`。
+- `tools/probe-player-hitbox.mjs` **24/24 PASS**（爪击/胶囊/夹击逻辑未被滑块改动破坏）。
+- `tools/probe-player-block.mjs` **13/13 PASS**：默认仍停 **0.750 m**；
+  设 0.2 后 ESM 活绑定读到 0.2 且真跑 `stepPlayer` 停在 **0.550 m**；
+  99 / −3 分别夹到 1.2 / 0.05；复位回到 0.4。
+- 8240 `build_restart` 重启 8791（PID 9560），启动段 `tick failed / ReferenceError / TypeError = 0`，
+  `[hitcaps] loaded 3 variants x 12 clips` 正常。
+
+**待 owner 实机定**：F1 打开后拖「丧尸碰撞半径」，往下拖就贴得更近；爪击距离不变。
+
+### P393b — 准星焊死真实鼠标（owner: "准星位移不对"）
+
+- **根因**：顶视沿用指针锁定 + `movementX` 增量累积出一个**虚拟光标**，clamp 和
+  重进位置漂移后，准星不再坐在屏幕上真实的鼠标指针下面。
+- **改法**（`src/client/input.ts`）：顶视模式**不取指针锁定**，`mousemove` 直接吃
+  `clientX/clientY` 绝对坐标写入 `controls.cursor`；canvas click 不再 `requestLock`，
+  `setPanelMode(false)` 也不回锁进顶视；残留锁在 update 分支 `exitPointerLock`。
+  `controls.topDown` 由游戏每帧同步（`controls.topDown = tdView`），输入层只认这一个位。
+- overlay：顶视常隐「点击开始」卡（模式翻转沿 + pointerlockchange 双守卫），关回
+  第三人称按锁定状态还原。第三人称路径（锁定增量、overlay 随锁）一行没动。
+- `TerrafrontGame.ts` hudTick：准星位移 = 光标窗口坐标 − 画面中心（过 letterbox bar
+  修正，clamp 到画面内），不再投影弹着点。散布圈大小逻辑不变。
+- 探针同步改真：`setCursor` 用 `page.mouse.move` 驱动真实事件（直接写
+  `controls.cursor` 会被下一个物理 mousemove 覆盖）；hover 容差放宽到 5/8 cm
+  （怪 2.4 m/s，game tick 与读取间隔 ~0.1 m 位移）。
+- 验收：`tsc` 0 error · bundle `index-rGB42OoN.js` · 8791 PID 7916 ·
+  `probe-topdown` **15/15**（居中 0/0，+200/+120 px 精确 200/120，胸口吸附 18/18）。
+
+### 附注：首次进入顶视「全黑无敌人无树」= 夜晚误报（owner 确认）
+
+复现取证：renderer 实际在画（6934 calls / 47M tris）、1024 只丧尸存活、HUD/minimap
+齐全，只是游戏内夜晚太阳在山脊下——黑屏即夜景。owner 确认非 bug，无代码改动。
+取证产物：`.shots/bisect-*.png`（白天对照）/ `.shots/bc-*.png`（夜晚黑屏）。
+排查顺带确认：F1 俯视滑条与面板开合都经服务端 debug-settings.json 持久化，
+新 profile 也会带出 fov 40 / pitch 37 / dist 21.5 与开机自动展开的面板，属预期。
+
+### P393c — 首次进入无 HUD（真 bug，与 P393 附注的夜晚误报是两回事）
+
+- **根因**：play 按钮在 `#overlay` 里，`#hud` 初始 `hidden`，只有点 play 才显示。
+  俯视默认开 → 启动后第一次 update 的「模式翻转边沿」（input.ts）把 `#overlay`
+  连同进入按钮一起藏了 → 玩家没有任何入口进游戏 → `entered` 永远 false →
+  `#hud` 永不显示。取消勾选 → 翻转边沿反向 `toggle('hidden', locked=false)` 把
+  overlay 放回来 → 能点 play → HUD 出现——正是 owner「取消勾选再重新选上才正常」
+  的 workaround。P393b 的探针是程序化 `play.click()`，绕过了「按钮看不见」这一步，
+  所以没炸出来。
+- **改法**（`src/client/input.ts` 翻转边沿）：藏 overlay 前先查 `#hud` 是否已显示
+  （= 已进入游戏）；未进入时顶视翻转**不许碰**引导菜单。关闭顶视的恢复分支不变。
+- 顺手：play 点击 handler 的 `requestPointerLock` 加 `!controls.topDown` 守卫
+  （顶视下一帧就会被 update 退掉，白锁一趟还会冻结 clientX 几帧）。
+- 验收：`tsc` 0 error · bundle `index-B7KU2xo8.js` · 8791 PID 10152 ·
+  复现探针（全新 profile）：BEFORE PLAY overlay 可见 → 点 play → HUD 显示 +
+  overlay 收起 → 鼠标跟手 200/120。`probe-topdown` **15/15**（胸口吸附 24/24）。
+
+### P393d — 顶视准星圈：MOA 换算成距离（owner: "俯视角下武器 moa 就不准确了"）
+
+- **问题**：圈的半径 = 角量散布 × 屏心 px/rad（第三人称的正确投影），但顶视相机
+  斜俯地面，屏心 px/rad 对地面弹着圈没有意义——同一种 MOA 在画面近缘和远缘画得
+  一样大，而真实弹着群随距离线性放大。
+- **改法**（`TerrafrontGame.ts` hudTick + `topDownRingPx`）：顶视下把**同一个总散布**
+  （呼吸/移动/连射 bloom 全在里面，一律不动）按 authority 落点的同一套几何换算：
+  线性半径 = tan(spread) × 肩点→瞄准点距离，再按瞄准点**沿相机前向的深度**投影
+  （焦距 px ÷ 深度 = 该点每米像素）。圈因此随瞄准距离增长、呼吸 ±22% 照常脉动。
+  第三人称路径原样保留（那里屏心就是瞄准方向，角量投影仍正确）。
+- 探针 4b 段（真实鼠标驱动）：近点 --gap 0.73 px @ 6.6 m → 远点 1.13 px @ 28.9 m，
+  随距离增长成立；`probe-topdown` **17/17**。bundle `index-v1W-3Sjz.js`，8791 PID 4228。
+
+### P393e — 俯视角右键 ADS ⇒ 第三人称视角/操作，松手回俯视（owner 需求）
+
+- **行为**：俯视下按住右键，相机 morph 到第三人称 ADS boom（指针锁定、准星回屏心、
+  角量圈、散布走 ADS 减益、机体朝向/开火门控全套第三人称逻辑）；松手 morph 回
+  俯视 rig。过渡 ~0.23 s 到 90 %（exp ×10 + smoothstep）。
+- **实现**（`TerrafrontGame.ts`）：
+  - `tdAdsBlend ∈ [0,1]`（0=俯视 rig，1=第三人称 boom）。相机块改为三段：先写
+    俯视 rig 并捕获位姿（tdPosePos/Quat），`blend>0` 时跑 boom 块，再用
+    smoothstep(blend) 对 position lerp、quaternion slerp。**fov 不进混合**——两个
+    分支本来就以同速率（exp×12）缓动 fov，链式衔接自然；俯视分支的 fov 从「瞬切」
+    改为同速缓动，回程落地无跳切。shake/bob/camDistSmooth 只在 blend==0 时驻零，
+    morph 期间归 boom 块所有。
+  - `controls.topDown = tdView && !tdAdsActive`：输入层只认这一个位，模式翻转边沿
+    自动接管指针锁定/鼠标路径/overlay，无需新 flag。顶视瞄准求解（光标→yaw/pitch）
+    在 ADS 期间停用，松手即恢复。
+- **实现**（`input.ts`）：右键 mousedown 在俯视下直接 `requestLock()`（该次按下即
+  user gesture）；翻转边沿进入第三人称时 overlay 判据加 `|| this.aiming`，避免锁
+  未落地的 1-2 帧里「点击开始」卡在 morph 上闪现。松手解锁走原有 td 分支
+  exitPointerLock。
+- 探针 4c 段（真实鼠标右键）：morph 终点 cam 1.70 m/2.65 m up、fov 36、锁定、
+  overlay 隐藏、td 求解关、准星回心；松手回 rig 13.94 m、解锁、topDown true。
+  4b 距离圈段顺手去 flaky：多点扫描 + 每点 3 取最大（呼吸 ±22%、俯角钳位随出生
+  地形变化都会干扰单点断言）。`probe-topdown` **21/21**。bundle `index-DOvPS8j3.js`，
+  8791 PID 18416。
+
+### P393f — 修：俯视右键 ADS 的过肩视角朝向错（owner: "过肩视角显示不正确"）
+
+- **症状**：俯视按住右键，相机**位置**确实收回到肩后 1.9 m，但**朝向**一直是俯视
+  rig 的那条 37° 俯角轴——画面变成「贴着地面看草」，角色完全出框（截图
+  `shots/tdads-03-ads-*.png` 修复前）。松手回俯视反而正常。
+- **根因**（`TerrafrontGame.ts` P393e 混合段的自别名）：
+  `camera.quaternion.slerpQuaternions(tdPoseQuat, camera.quaternion, k)` ——
+  three 的实现是 `this.copy(qa).slerp(qb, t)`，第一步 `copy(tdPoseQuat)` 就把
+  **第二个参数（同一个 camera.quaternion）**覆盖了，于是每帧都在「rig 四元数 →
+  rig 四元数」之间插值，结果恒等于 rig。位置之所以没事，是因为
+  `lerpVectors` 逐分量「先读后写」，z 分量读到的是未污染的值。
+- **改法**：boom 块写完先把位姿抓进 `tdAdsPos/tdAdsQuat`，再
+  `camera.position.lerpVectors(tdPosePos, tdAdsPos, k)` +
+  `camera.quaternion.copy(tdPoseQuat).slerp(tdAdsQuat, k)`。混合比、缓动全部不变。
+- **顺手**：进入 morph 的首帧把 `camDistSmooth` 播到 `cameraSettings.adsBoom`。
+  原来它停在 rig 的 20 m，boom 块第一帧 `distScale≈10`，前 90 ms 要往回收 17 m，
+  morph 读起来像甩镜；现在整段过渡只由 smoothstep 混合驱动。
+- **回归**（`probe-topdown.mjs` 4c 段新增 3 条断言，原先只断言位置/锁定，所以没抓到）：
+  - `ADS view axis IS the aim axis`：相机前向 · `aimOf(yaw,pitch)` dot > 0.999（实测 1.0000）
+  - `ADS body sits in front of the camera`：胸口投影 z<1 且 |x|<1（实测 −0.40/−0.78/0.87）
+  - 松手段新增 `release restores the overhead view axis`：相机前向 · 指向胸口 dot > 0.99
+  - `probe-topdown` **24/24**。逐帧记录确认朝向从 (0,−0.60,−0.80) 平滑转到
+    (−0.15,−0.38,−0.91)。`npx tsc --noEmit` 干净。bundle `index-DA9nEVKq.js`。
+
+### P393g — 视角模式体检：修两处 ADS 内的模式位错误（owner: "检查一下视角模式有没有 bug"）
+
+- **① ADS 里 W 走的是俯视那条固定轴**（真 bug）。`moveYaw = tdView ? topDownMoveYaw() : …`
+  用 `tdView`（俯视开启）而不是「实际由谁在控相机」。俯视下按右键后相机已经跟着鼠标转，
+  W 却仍沿 `yawDeg` 固定朝上 → 一转身就变成横移。改为 `controls.topDown`
+  （= `tdView && !tdAdsActive`）：只有顶视 rig 占着相机时才走固定轴，ADS 段与第三人称
+  一致走 `yaw`（`controls.orbiting` 分支保留）。实测 dot(aim)=1.00 / dot(overhead)=0.10。
+- **② 中途关掉俯视会留下 morph 残值**。`tdAdsBlend` 只在 `tdView` 时缓动，从 ADS 里
+  用面板关掉 / 进上帝模式 / 进编辑器后它停在 0.8 之类，重新开启时第一帧 k≈0.97 →
+  相机停在 boom 附近再慢慢爬回去。改为 `if (!tdView) tdAdsBlend = 0`。
+- **检查过但确认「不是 bug」**（别乱改）：ADS 期间**保留**指针锁（第三人称本来全程锁）；
+  关掉俯视时若仍按着右键，正确行为是接着当普通第三人称 ADS（锁不放）而不是解锁；
+  ADS 段继续跳过贴墙收枪与朝向门控（俯视模式的设计取舍，符合"顶视永远能开火"）。
+- 新增 `probe-td-mode-edges.mjs`（5 项）：顶视 W 走固定轴 / ADS W 跟 yaw / ADS 中关开关
+  → 正常第三人称 ADS / 松手回 hip boom 3.33 m / 再开回顶视 13.94 m。
+  `probe-td-mode-edges` **5/5** + `probe-topdown` **24/24**。bundle `index-ChRcob1E.js`。
+
+### P394 — 俯视遮挡剔除：被地形/树/石/建筑挡住的身体不渲染（owner 需求）
+
+- **规则**（owner 定稿）：仅在**顶视 rig** 生效（按右键进 ADS 后恢复全渲染，避免开镜瞬间
+  一排人凭空出现）。视线从**玩家胸口**（y+1.02）射向目标**胸口 + 头**（1.02 / 1.55）两条线，
+  **两条都被挡才隐藏**——从树干后露出半个身子仍然照常画。
+- **遮挡源**：① 烘焙高度场 `terrainHeight()` 沿线 1.5 m 步进，要求高于视线 0.15 m 才算山脊；
+  ② `rayObstacles()`，和子弹穿透/贴墙收枪同一张烘焙圆柱表（树干、岩石、编辑器建筑）。
+  **不测俯视相机自己的视线**——相机在 20 m 高空，什么都看得见，那正是要拿掉的"透视"。
+- **隐藏方式**：敌群每槽 `anim.w = scale * hide`（`hide` 走 `EnemyFleet.setOcclusion`），
+  身体和影子一起塌缩，不加 draw call；远端玩家 `Avatar.setOcclusion()` 缩放 `body` 组
+  （不动 `group.visible`，免得和死亡/出生可见性打架，火把手电位置也不跳）。
+  `hide` 与 `scale` 分开存：命中盒 overlay 仍按真实胶囊画。
+- **防抖与预算**：每帧只做视锥球测试（便宜），在框内才花视线；`budget=192` 条/帧，
+  结论 `hold=0.10 s` 保持、缩放 `fade=0.12 s` 过渡（面板 `td.occFade/td.occHold` 可调）。
+  视锥外用上一帧结论（差 130 ms，看不出来）。离视 3 s 的 id 自动剪枝，槽复用强制 `hide=1`。
+- **探针**（`probe-td-occlusion.mjs`，5 项）：把玩家停到"周围 12 个方位有 10 个被挡"的森林
+  尸体旁，然后对**画面上每一个身体**对比"原始判定 vs 实际绘制系数"：
+  `clear bodies are drawn at full scale`（61 个在框内）、`covered bodies are collapsed`
+  （3 个被挡的全部 hide=0 / show=false）、退出顶视 1024 槽全部回 1、重进再判一次。
+  **5/5**；`probe-topdown` **24/24**、`probe-td-mode-edges` **5/5** 无回归。
+  bundle `index-C0wJ305L.js`。
+- **已知未做**（体检发现，等 owner 决定）：森林里**树冠**仍会糊满整个俯视画面（相机 20 m 高，
+  冠层在它和地面之间）。要处理的话是同一套判定换到 instanced 植被上（按相机视线剔除冠层），
+  和本条的"身体可见性"是两件事。
+
+### P395 — 俯视冠层淡出（owner: "挡住相机的冠层淡出变高透明效果"）
+
+- **做法**：顶点阶段判"实例冠球 vs 相机→玩家胸口这条视线"，穿过就按 IGN 屏幕噪声
+  discard 成点阵 → 视觉上就是半透明，能看穿到地面/角色。这就是 P394 那句"已知未做"
+  的正解，判定复用 `vegViewPos`（主相机，绝不能用 `cameraPosition`——阴影 pass 会把它
+  绑到级联相机）与本帧玩家坐标。
+- **落点**（全在 `VegInstance.instanceVeg`，一次改动覆盖所有树/灌木材质）：
+  - 新增 uniform `canopyEye / canopyGain / canopyInner / canopyOuter`，
+    `setCanopyFocus/setCanopyGain/setCanopyKnobs` 由主循环与 F1 面板驱动。
+  - 冠层中心/半径走 **每几何顶点常量** `canopyY / canopyR`（`Forests` 用 part 的
+    bbox 算，按 `A.w` 缩放）——材质是按 (物种,LOD环) 共享的，用 uniform 就会让
+    30 m 云杉和 3 m 幼苗共用同一个半径。
+  - 覆盖 `cls < 15`（乔木 + 林下灌木/蕨）。灌木只有 2 m 高，但俯视时正好压在玩家
+    那个点上，不带上它画面中心还是个绿球（实测：只做乔木时角色仍不可见）。
+  - `keep` **不是**独立 mask，而是乘进 LOD 环 fade 的既有 varying
+    （`applyDitherFade(..., extraKeep)`）。独立 mask 会多一个 varying → 卡片材质
+    17 个 > WebGPU 16 上限 → **整条 pipeline 静默失效**（现象：console 刷
+    `Invalid RenderPipeline`，画面照旧，探针只看到"没变化"）。
+- **模式跟随**：`gain` 跟 `controls.topDown` 走（ADS morph 期间是第三人称 → 冠层回来，
+  不会一开镜树冠瞬间消失），0↔1 用 `1-exp(-dt*9)` 缓动 ≈ 0.2 s。阴影不受影响：
+  mask 只进主 pass，`maskShadowNode` 仍然满密度，树影照旧。
+- **性能**：同一视角交替 2 轮，开/关 55.2 / 55.0 fps（delta −0.2，实质为 0；
+  透明化减少的 overdraw 抵掉顶点运算）。
+- **回归**：新 `probe-td-canopy` **5/5** — gain 跟随模式、p99 亮度 112→183、
+  亮像素 0.4%→8.0%、放大净空 16/18 m 再涨 1.5 pt、退出/重进正确。
+  `probe-topdown` **24/24**、`probe-td-mode-edges` **5/5**、`probe-td-occlusion` **5/5**。
+  截图 `shots/td-canopy-{on,off,wide}-*.png`（off 满屏树冠看不到人 → on 露出角色与地面）。
+- **F1**：`td.canopyIn`（净空，m）/ `td.canopyOut`（恢复距离，m），默认 1.2 / 9。
+
+### P396 — 俯视吸附加强（owner: "鼠标吸附的效果再改明显一点"）
+
+- **原来**：只有一圈硬判定 `TD_HOVER_RADIUS = 0.55 m`（射线离身体轴 0.55 m 内才算命中，
+  命中就跳到躯干）。俯视 20 m 高、58° 俯角下这圈只有 **~25 px 半径**，鼠标稍微偏一点
+  就整个失效，所以"吸附"基本感觉不到；且判定是开关式的，没有任何渐变。
+- **现在**两段式（`src/client/topDown.ts`）：
+  - **硬吸附** 0.55 → **0.9 m**（~40 px）：圈内瞄准点就是躯干，最近者胜。
+  - **软吸附带** 0.9 → **3.0 m**（~135 px）：瞄准点从地形命中点向躯干**按权重混合**，
+    权重 `1 − u²`（u 为带内归一化距离）。中点给 0.75 而不是 smoothstep 的 0.5 —— 
+    这是"明显"的关键，smoothstep 在带中间仍然像没反应。带外沿 w→0，连续无跳变。
+  - 软吸附**方向**取所有带内目标的加权质心（多只邻近丧尸时不来回跳），**强度**取其中
+    **最大的单个权重**（不是求和 —— 求和会让两只半遮挡的丧尸把准星锁到它们**中间的空地**上）。
+  - 只有**在地形命中之前**的身体参与（隔着山丘的丧尸不会被吸穿地形）。
+  - `TdHover.snap`（0..1）经 `__tf.xhair.td.snap` 暴露，`hit` 语义 = 硬命中或 snap≥0.35。
+- **F1**：`td.hoverRad`（躯干吸附半径，默认 0.9）/ `td.snapRad`（吸附外沿，默认 3.0）。
+  把 `snapRad` 调到等于 `hoverRad` 就回到纯硬吸附。
+- **实测**（`probe-td-snap`，8/8，46 px/m 尺度）：
+  | 光标偏离躯干 | 结果 |
+  |---|---|
+  | 0 m | 硬锁，aim gap 0.03 m |
+  | 0.7 m（旧半径外） | **仍硬锁**，aim gap 0.02 m（这就是"更明显"） |
+  | 1.6 m | snap 0.93，aim gap **0.12 m**；关掉软带后同一光标是 **1.66 m** |
+  | 4.5 m | snap 0，不动 |
+- **回归**：`probe-topdown` **24/24**。其中三条几何断言必须先**关掉吸附**采样
+  （`hoverRad=snapRad=0.05`）—— 它们测的是光标→世界映射，不是吸附，开着会被附近的
+  丧尸拽歪（实测就是这么失败的）。另外「中心光标瞄脚下」的判据从 `aimMin+0.45 m`
+  改成 **≤max(4, aimMin+2.5) m 且方位角差 <20°**：中心射线从胸口继续下探，落到地面的
+  水平距离随出生地形在 1.2–2.7 m 之间浮动，旧的固定窗口在斜坡上是假阳性。
+  `probe-td-mode-edges` 5/5、`probe-td-occlusion` 4/4、`probe-td-canopy` 5/5。
+  `tsc` 干净，bundle `index-B9gpYs73.js`。
+
+### P397 — 俯视 ADS 交接（owner: "松开后镜头距离拉远一下再拉回" + "进 ADS 要自动拉平俯仰"）
+
+**根因（拉远再拉回 = fov 不是位置）**：逐帧记录相机（`d` = 相机→胸口距离，`fov`）：
+
+```
+held  d 2.37  fov 30      ← ADS
++17ms d 4.95  fov 36.7
++600ms d 21.50 fov 56.0   ← 位置已经回到 rig，fov 却冲到 cam.fov=56
++700ms d 21.50 fov 51.9   ← rig 分支才开始把 fov 拉回 td.fov=40
++1100ms d 21.50 fov 40.0
+```
+
+位置**一直单调、零过冲**；问题在 fov —— 俯视 rig 的 fov 缓动被 `tdAdsBlend <= 0` 门控，
+morph 期间交给第三人称 boom 块，于是 fov 被推向 `cam.fov`（56），morph 结束后才被
+rig 拉回 `td.fov`（40）。56 比 40 广得多，读作"镜头先退远再拉回"。当前存档值正是
+`td.fov=40 / cam.fov=56 / cam.adsFov=30`，所以特别明显。
+
+- **改法 1（fov 归属）**：`if (tdView)` 分支里 fov 无条件按
+  `aimHeld ? cam.adsFov : td.fov` 缓动（速率不变 dt·12），boom 块的 fov 段加 `if (!tdView)`。
+  俯视期间 fov 只有两个目标值，morph/release 全程单调。
+- **改法 2（进 ADS 拉平俯仰）**：俯视 aim 解出来的是几十度的**俯角**，带进过肩视角就是
+  盯着地面。进入沿（`tdAdsRaw` 上升沿）记下 `adsPitchDrop = controls.pitch`，之后每帧
+  `controls.pitch -= drop·(1−e^{−dt·12})`（≈0.2 s 到 90%），**是减法不是赋值**——玩家在
+  过渡中推鼠标仍然生效；一旦 `controls.pitch` 越过 0（或反号）立即停止，退出 ADS 清零。
+- **回归**：新 `probe-td-ads-release` **9/9**：pitch 13.7°→0.1°（420 ms）、fov 到 adsFov、
+  ADS 相机 2.07 m 在肩后、拉平后鼠标仍能改 pitch、松手 d 2.16→21.50 **单调零过冲**、
+  fov 峰值 40.0 不越 56、落回 td.fov、回俯视后光标重新接管 pitch。
+  `probe-topdown` 24/24、`probe-td-mode-edges` 5/5、`probe-td-snap` 8/8。
+  `probe-td-snap` 顺带修了取样：「光标压在胸口的 body」改成优先挑**周围 8 m 无邻居**的孤立目标
+  ——硬半径扩到 0.9 m 后，邻近一只更靠近相机的丧尸会赢下锁，断言 `target === 光标那只` 会假失败；
+  真正的不变量是「aim 点落在被锁定的那只身上」（`targetGap < 0.06 m`）。
+  `tsc` 干净，bundle `index-C8_qUhb9.js`。
+- `window.terrafront.camSettings` 新暴露（fov/boom 键），探针据此断言 fov 交接。
+
+### P398 — 冠层淡出不再整片吃掉灌木（owner: "遮挡剔除的植物，不用包括灌木"）
+
+- **改法**：`instanceVeg` 的 `canopy` 由 `boolean` 变 `boolean | 'self'`。
+  - `true`（乔木 cls 0–5）：仍是「冠球 vs 相机→玩家胸口视线」全清除。
+  - `'self'`（林下 cls 8–14：灌木/蕨/花）：只判**冠球 vs 玩家胸口**的距离，`canopySelf`
+    （默认 1.8 m）外一律实心。也就是说灌木只为"你正站在它里面"让开，不再沿视线整片点阵化。
+  - `false`（cls ≥ 16 岩石朽木）：不参与，交给身体剔除当掩体。
+- **为什么不能直接砍掉灌木**：只做乔木时角色会被脚下那丛灌木整个盖死——实测林区中心
+  **0 个士兵像素**（截图里只剩准星下一点皮肤）。反过来，沿用全视线判定又会把林下灌木整片
+  打成点阵，地面像被戳了一堆洞。两难的折中是"自身气泡"。
+- **knob 语义**：`canopySelf = 0` 是**真关闭**（`gate = smoothstep(0, 0.06, canopySelf)`），
+  不是"只清已经包住胸口的那丛"——后者在 0 处仍会清，探针第一次就是这么假通过的。
+  顺带避开 `smoothstep(0.35, 0, ·)`：WGSL 里边缘反序是未定义行为，band 改成手算
+  `clamp((gap-0.35)/(self-0.35))`。
+- **回归**：`probe-td-canopy` 由 5 条扩到 **7/7**：新增「灌木不再沿视线清除——它在没有自身气泡时
+  仍然盖住角色（0 像素）」+「自身气泡把角色露出来（0 → 372 像素）」；找"被灌木盖住的落点"是
+  在停车点周围 ±3 m 扫 9 个偏移，遇不到就 NOTE 不误判。
+  `probe-topdown` 24/24、`probe-td-occlusion` 4/4（本次无被遮挡样本，NOTE 跳过塌缩断言）。
+  `tsc` 干净，bundle `index-D_MF10a2.js`。
+- **F1**：新增 `td.canopySelf`（灌木自身净空 m，默认 1.8，0 = 灌木永不淡出）。
+
+### P399 — 丧尸"抱团跑光"：加钩绳（owner: "开始游戏没怎么遇到丧尸 / 是不是刷新位置太集中"）
+
+- **结论：不是刷怪数量或位置的 bug，是 AI 没有感知半径。** 服务端每个 tick 把
+  **最近玩家**当成目标，不看距离（`e.target = target` 无条件），于是 1024 只全部朝
+  "当时在线的那个人"走，几分钟后整岛丧尸塌成一坨停在那个点。下一个玩家在新位置出生，
+  离那坨 90–300 m，0.75 m/s 要走好几分钟 → 感觉岛上空的。
+- **现场数据**（同一服务端，修前）：session A 静立 10 s → 50 m 内 **904** 只、最近 13 m；
+  紧接着 session B 开新局 → 60 m 内 **0** 只、最近 **89.7 m** 且以 0.75 m/s 缓慢逼近。
+  1024 只都在（`net.mobs.size = 1024`，alive 1024），没有生成/渲染缺失。
+- **改法（钩绳）**：`shared/enemies.js` 新增 `ENEMY_AGGRO_RADIUS = 55`、
+  `ENEMY_AGGRO_SECONDS = 8`、`ENEMY_HOME_RADIUS = 15`、`ENEMY_HOME_SPEED = 0.55`。
+  - `makeEnemy` 记住出生点 `hx/hz`（它的"地片"）。
+  - tick 里目标只在 `best < AGGRO_RADIUS || tick < aggroUntil` 时赋值，否则 `null`；
+    档位（near/mid/far 的 stride）仍按真实距离算。
+  - `stepEnemy` 加 `else if (e.hx !== undefined)` 分支：没目标且离家 > 15 m 就以
+    0.55× 速度踱回去（0.41 m/s），并转向行走方向。
+  - `damageEnemy` 写 `aggroUntil = tick + 8 s`：被子弹打中即使超出半径也会追过来
+    （否则远距离击杀看起来"子弹没用"）。
+- **效果**：种群重新摊开——新开局 50 m 内约 7 只、150 m 内约 99 只、最近 36–45 m 且
+  直接冲过来；离开半径后不再被整岛丧尸跟着走。
+- **回归**：新 `probe-enemy-leash` **4/4**：100–300 m 的 366 只 20 s 平均 Δ距离
+  **−0.0 m**（旧行为约 −15 m）、30–50 m 的 9 只 **−15.0 m**、随后走到 **0.75 m** 并
+  把玩家打到 88 hp；候选点取最近 3 只依次试（最近那只可能卡在石头后面，那是寻路不是钩绳）。
+  `probe-enemy-zones` **25/25**；`probe-enemy-turn` / `probe-enemy-gait` errors=0。
+- 服务端已通过 8240 面板重启（PID 19988），日志自 `22:40:44 start` 起 `tick failed` 为 0。
+
+### P400 — 俯视准星"吸附"没有视觉：准星跟的是鼠标，不是吸附后的 aim 点（owner: "没看出有准星吸附锁定的效果"）
+
+- **根因**：吸附一直是真的——`topDownHover` 把 aim 点拉到躯干，子弹、角色朝向、服务端
+  `viewPoint` 全用这个点。但 `hudTick` 里 `--xoff/--yoff` 是直接从 **`controls.cursor`**
+  算的，准星钉死在鼠标上。于是"磁力"只作用在看不见的 aim 点和弹道上，屏幕上一个像素都不动。
+  （`topDown.ts` 的注释写着 "TerrafrontGame projects the live aim point"，实现没做。）
+- **改法**：`tdView` 分支改成投影 **解决后的 aim 点** `xhairDbg.td.tx/ty/tz`
+  （`Vector3.project(camera)`，`xoff = ndc.x·halfW`、`yoff = −ndc.y·halfH`，夹到画面内）。
+  没有吸附时 aim 就是光标射线的地面交点，投回来自动重合原像素 → **扫空地时准星纹丝不动**，
+  只有软带/硬半径咬住时才滑向身体。`td.on === false`（光标出画面、ADS 混合）时回退到光标。
+- **锁定提示**：`body.td-lock` 类 → 四根 tick 与中心点转暖红，`#crosshair b`（新增空元素）
+  从 0.55 缩放绽开成 28 px 红环 + 外发光；带滞回（进 0.35 / 出 0.22，`tdLockHeld` 锁存），
+  沿软带边缘扫动不会闪。离开俯视（`else` 分支）一并清类。
+- **实测**：硬锁时光标离胸口 36.6 px，准星移动 36.5 px 并落在胸口 **0.0 px** 上；空地时为
+  0.0 px 误差。新 `probe-td-reticle` **5/5**。回归：`probe-topdown` **24/24**（其中
+  "crosshair follows the cursor" 200 vs 200 正好证明无吸附时投影 = 光标）、
+  `probe-td-snap` **8/8**、`probe-td-mode-edges` **5/5**。`tsc` 干净。
+
+### P401 — 贴身开火必 miss（owner: "丧尸贴身时准星吸上了但开火总是 miss / 是不是越过枪口"）
+
+- **复现**：站着不动等钩绳把丧尸带到 0.75–1.0 m（体碰的接触距离），准星压胸口开火。
+  修前 **0/8**，且不是"打偏一点"而是子弹飞向别处 —— 弹着点距身体 1.6–2.5 m。
+- **owner 猜的"越过枪口"确实是其中一层**：举枪姿态的骨骼枪口在身前 **0.75–1.3 m**
+  （实测 `getMuzzleWorld` 距身体 1.17–1.35 m），而体碰把丧尸挡在 0.75 m → 枪口进了
+  躯干甚至越过它，`muzzle → aim` 的有向距离变负（`chestAlong = −1.28 ~ −1.34 m`），
+  这一层的 2 发全 miss。**修法**：`CLOSE_LAUNCH_DIST = 1.6 m` 内改用肩部作为发射起点。
+- **但只修这一层仍然是 0/8**，诊断（临时 `[P401]` 日志）打出第二层、也是主因：
+  服务端 `viewPoint` 用的是**第三人称 boom 相机**（肩后 6.4 m）。俯视的俯角是
+  30–45°，那个虚构相机直接落在**玩家身后的坡体里**，射线起步就撞地形 →
+  `viewTarget = 0`、收敛点变成"目标旁边的地面"（实测 aim 距身体 3.7 m）。服务端照着
+  那个地面点打，当然必 miss。owner 的观察（准星锁上了）是对的 —— 客户端的吸附用的是
+  自己的 hover，和发射端的收敛点根本不是同一个点。
+- **根因合起来是一句话**：`aimAt` 从**肩部**解 yaw/pitch，而发射端要么从**枪口**（低
+  0.8 m、侧偏 0.5 m）、要么从**boom 虚构相机**出发，三个起点互不相等。
+- **修法**（两端必须同判据）：
+  - `CURSOR_SIGHT_BOOM = 0.02`：俯视（非 ADS）时视线从肩部起算。ADS 仍是真第三人称
+    boom（`ADS_BOOM`），第三人称不受影响。
+  - 上行加 `td` 标志（`Input.td` → `player.topDown`），服务端据此选同一个 boom。
+  - 俯视时发射起点**一律用肩部**（`shoulderPoint`），不再用骨骼枪口 —— 因为解算起点
+    就是肩部；第三人称只在 1.6 m 内切肩部。客户端与服务端完全同式。
+- **验证**：新 `tools/probe-td-close-range.mjs`（站桩等钩绳带人过来，逐发记录枪口/胸口
+  沿轴距离、弹着点、hp）。修后 **3/3、5/5、7/8**（唯一 miss 是密集站位时准星被另一只
+  抢锁，下一发即命中）；修前 0/8。回归：`probe-topdown` **24/24**、`probe-td-reticle`
+  **5/5**、`probe-td-snap` **8/8**、`probe-td-mode-edges` **5/5**、`probe-enemy-zones`
+  **25/25**。`tsc` 干净，服务端启动后 `tick failed` = 0。
+- **遗留**：服务端那条视线（`viewPoint`）在贴身时仍常报 `viewTarget = 0` —— 不影响命中
+  （弹道走 `stepRound` 的胶囊扫掠，方向与准星一致），只让服务端自己的"吸附点"退化。
+  彻底对齐要把客户端解出的 aim 点随上行发过去并由服务端校验，暂未做。
+- **探针坑**：`terrafront.setPose` 只改本地身体，服务端仍在原处模拟 → 传送式"近距测试"
+  必然全 miss（与 bug 无关）；`freezeTruth` 同理。只能站桩等丧尸自己走过来。
+
+## P402 击杀时命中指示器变红（owner: "击杀丧尸时命中指示器的效果变成红色"）
+- **改法**：`index.html` 加 `#hitmark.kill` —— 四段 tick 变 `#ff3b30` + 7px 红色外发光，
+  整体 `scale(1.3)`（transform 过渡 120ms）。`TerrafrontGame.ts` 的 `onMobDown`
+  给 `hitmark` 加 `.kill` 并把 `hitTimer` 从 0.12 s 拉到 **0.45 s**（击杀反馈更易读到）；
+  `onMobHit` / `onHit` 一律先 `classList.remove('kill')`，所以下一次普通命中必定回到白色。
+- **为什么不在淡出时清类**：清理放在"下一次命中"而不是"定时器到点"，否则淡出的最后
+  90 ms 里颜色会从红跳回白，看得见一次闪。淡出只动 `opacity`。
+- **验证**：新 `tools/probe-hitmark-kill.mjs`（站桩等钩绳带人，**单发点射**到 mobDown）。
+  **11/11**：基线白色、击杀时 `.kill` + `rgb(255,59,48)` + `matrix a=0.9192`（=cos45×1.3）
+  + 发光 + inline opacity=1、0.65 s 后不可见、随后一次普通命中回白。回归 `probe-topdown`
+  **24/24**。`tsc` 干净，服务已重启。
+- **探针坑 1**：按住连发会在击杀后继续把子弹打进旁边的身体，那发 `mobHit` 会清掉 `.kill`
+  → 读到 `kill=false` 而 hp 已经归零。必须单发点射逐发检查。
+- **探针坑 2**：`waitForFunction` 返回时 90ms/120ms 的过渡还没推进（computed opacity 仍 0、
+  transform 仍是未缩放矩阵），别拿它做样式断言；且截图开销能吃掉 0.45 s 窗口的大部分——
+  要在**检测到 `.kill` 的那次 evaluate 里顺带取 clip 矩形**，先截小图再截全图。
+
+## P403 上半身俯仰加门控：只有举枪瞄准/开火才跟随（owner: "门控…平时垂下枪时不会触发"）
+- **改动**：`TerrafrontGame.update()` 的 `meAvatar.setAimPitch(...)` 原来只挡 `dead/sprint/wallHolstered`，
+  现在要求 `(aimHeld || pitchGateHold > 0)`。`pitchGateHold` 在扳机按下或 ADS 时刷成
+  `PITCH_GATE_HOLD = 0.35 s`，松手后倒计时 —— 点射不会在两发之间把脊柱来回翻（枪口抬起是
+  连续的，躯干跳变会看得很明显）。用 `triggerHeld` 而不是本帧是否真出弹：冷却期扣着扳机
+  也该抬着上身。
+- **服务端同步**：`snapshot()` 的 `pitchFollow`（远端玩家读的那一位）改成
+  `!dead && !sprint && (player.aiming || tick <= player.pitchFollowUntil)`，
+  `input.fire` 时在 `applyInput` 里写 `player.pitchFollowUntil = tick + 0.35 s`
+  （`PITCH_FOLLOW_HOLD`，与客户端同一个数）。这样队友的远端身体和本人一致，
+  不会出现"我看他上身跟着准星、他本人却没跟"。
+- **验证**：新 `tools/probe-pitch-gate.mjs` **11/11** —— 垂枪 Δchest **0.26°**、开火 **14.69°**、
+  松开 3.4 s 后 Δ **−0.69°** 且 `appliedPitch = 0`、ADS 拖鼠标 **17.95°**（相机 −17.77°）。
+  回归：`probe-pitch-hip` **PASS**（hip 13.65° / ADS 17.19°）、`probe-spine-pitch-max`
+  **16/16**、`probe-topdown` **24/24**。`tsc` 干净，服务已重启。
+- **探针坑 1**：`probe-pitch-hip` / `probe-spine-pitch-max` 原来靠"静立即跟随"取样，门控后
+  量到的是关掉的层。前者改成按住扳机 450 ms（140 ms 只到 2/3，会误读成"腰射比 ADS 弯得少"），
+  后者全程按住 ADS。
+- **探针坑 2**：ADS 由 rig 驱动相机（P392/P397），`setPose` 每帧被覆盖 → ADS 段只能拖真鼠标，
+  而且要先伪造 `pointerLockElement`（`input.ts` 只在锁定时处理 movementX）。
+- **探针坑 3**：`firePitchReady = tdView || ...` —— 俯视模式下俯仰门控是**短路放行**的，所以
+  "5° 容差打不出子弹"那条必须先把 `terrafront.topDown.enabled = false`，否则永远读 true。
+  这个缺陷在 P403 之前就存在，只是以前没人注意。
+- **探针坑 4**：`chestDeg` 是世界轴角度，会随出生朝向翻号（同一次 20° 抬头两次跑出 +14° / −8.6°）；
+  判"跟随量"要用 `chestDeg` 的**绝对值**，判"局部前后仰"才用 `leanDeg`（hips→head 弦，但被
+  举枪 clip 的头前倾吃掉约一半）。
+
+## P404 删掉冲刺档，只留慢走 / 标准两档，速度=实测步幅（owner: "冲刺等我换一个动画再加入，现在改成只保留慢走和标准速度，移动速度要匹配动画步幅"）
+
+- **冲刺档被删，不只是"调低速度"**：`ENEMY_RUN_RANGE` / `ENEMY_RUN_SPEED` / `nextRunGait` /
+  `enemyCanSprint` / `canSprint` / `ROLE.run` / `s.cRun` / `runGait` / `e.animRun` 全部移除。
+  删的理由是它**没有自己的动画**：2.4 m/s 是拿 walkMid（自身实测 0.84–0.98 m/s）去凑的。
+- **顺带挖出真 bug（滑行的根因）**：`motionGround`（`enemyFleet.bake`）和 HBC6 的 per-clip
+  `f32 ground`（`bake-hit-capsules.mjs`）都只对 `slot === 'walk'` 测速，`run` 池的 ground **恒为 0**
+  → 两端 `rate = speed/(ground*scale)` 落到 `gs<1e-4 → 1`，于是 2.4 m/s 的冲刺尸**脚不动、整个人滑行**。
+  探针看不出来（没有探针断言"ground 非零"），只有 owner 眼睛能看出。现在 `walk` 与 `stride` 都测。
+- **两档 = 两个实测速度**（`tools/stride-table.mjs` 量的世界步幅，rate 1 时钟）：
+  | 池 | clip | 男 / 女A / 女B (m/s) | 档速 |
+  |---|---|---|---|
+  | `walk`（慢走） | walkSlow | 0.42 / 0.31 / 0.69 | `ENEMY_SPEED` **0.42**（中位） |
+  | `stride`（标准） | walkMid | 0.92 / 0.91 / 0.98 | `ENEMY_STRIDE_SPEED` **0.91**（六行中位） |
+  | | walkMid2 | 0.84 / 0.96 / 0.86 | 同上 |
+  两端 `rate` 实测分布：慢走 p05 0.59 / 中位 0.99 / p95 1.40；标准 p05 0.91 / 中位 0.99 / p95 1.08。
+  即"速度就是这段 clip 自己走出来的距离"，时钟只做 6–40 % 的微调，不再拿时钟去凑一个拍脑袋的速度。
+- **步态是身体的属性**：`enemyIsQuick(id)` = `idNoise(id,7) < 0.45` → `e.quickGait`（45 % 标准 / 55 % 慢走），
+  一只尸体一辈子一个档。因此没有滞回、没有 latch、没有上线 gait flag —— 客户端只从 id 推 clip，
+  从 wire 的 `spd` 推 rate。`ENEMY_MOVE_EPSILON`=0.18 是两端共用的"站着吗"阈值（回家踱步 0.55×0.42=0.23 在其上）。
+- **重烘**：`node tools/bake-hit-capsules.mjs` → `public/data/hitcaps.bin` 724986 B，HBC6 里
+  clip 4/5 的 ground 从 0 变成 1.135 / 0.999（女B）。池序未动，索引不用重指。
+- **验证**：`tools/_check-gait.mjs`（池名、档速、4000 个 id 的 rate 分位、`stepEnemy` 6 s 走 2.49 m ≈ 0.42 m/s、
+  回家踱步 0.231 m/s）；`tools/_check-gait-live.mjs` 以真客户端身份连 8791 读 JSON 快照，
+  6 s 后 115 个近区行里 **0.42×15 / 0.91×8**、其余站立或加速中，**全文没有 0.75 / 2.4** ——
+  冲刺档在活体权威里确实没了；`npx tsc --noEmit` 0 错；`npm run build` OK（index-D8Ii7-rT.js）；
+  8240 `build_restart` 重启 PID 26276，`/health` `ok:true` 且 tick 递增。owner 自测手感，未跑玩法探针。
+- **以后加冲刺的最小路径**：新 GLB → `MOTIONS` 加一行 `slot: 'sprint'` → `SLOT_CLIPS` 自动派生 →
+  量出该 clip 的世界步幅写进 `ENEMY_SPRINT_SPEED` → `enemyMotion` 加一档触发条件 → 重烘胶囊。
+
+## P404 俯视 ADS 进镜：锁定敌人时按敌人高低取俯仰（owner: "如果进入 ads 时准星锁定了敌人…"）
+- **为什么不能一味拉平**：P397 拉平是因为未锁定时光标瞄的是地面（`pitch` 几十度向下），带着它进
+  ADS 会盯草皮。锁定时这个角度不是地面俯角，而是 `aimAt` 从**肩部**解到该丧尸胸口的角；ADS 的 boom
+  又正好落在这条射线上（`shoulder − aim·d`），所以**保持原角**就能让屏幕中心的准星压在敌人身上，
+  不管它站在坡上还是坑里。以前无条件拉平 → 准星在俯视里锁着敌人、进 ADS 却看着它头顶或脚下。
+- **改法**：`tdAdsRaw` 的上升沿判断「本帧之前最后一次俯视解算有没有锁定」（`tdHover.target !== 0
+  || tdHover.snap >= 0.35`，与准星锁定环同一判据）。锁定 → 用 `aimAt(me.x, myRenderY, me.z, …)
+  重解一次（相机锚点用 `myRenderY`、俯视解算用 `me.y`，插值差几厘米在 3 m 处看得见），goal = 该角；
+  未锁定 → goal = 0（原行为）。`adsPitchDrop` 从"要减掉的量"变成"还欠的行程"，每帧把
+  `pitch` 按 `1-exp(-dt*12)` 拉向 `adsPitchGoal`；鼠标越过 goal 就停止接管（原来的"越过即交还"保留）。
+- **开关**：`topDownSettings.adsLockPitch`（默认开）+ F1「ADS 锁定进镜」复选框；关掉回到一律拉平。
+- **P404b 偏移参数**：`topDownSettings.adsPitchOffsetDeg`（默认 0，±25°，+ = 瞄更低）叠在 goal 上，
+  锁定与未锁定两条路都吃这个偏置；F1 面板「ADS 进镜俯仰偏移 (°)」，走 `td.*` 既有持久化。
+- **验证**：新 `tools/probe-td-ads-lock.mjs` **11/11** —— 锁定进镜 pitch `-11.38° → -11.38°`（零漂移）、
+  胸口投到屏幕中心 **0 px**、离线准星轴 **0.00 m**；空光标进镜 `23.7° → 0.0°`（P397 未破）；
+  关掉开关 `-11.4° → -0.1°`；偏置 6° → `Δ 5.95°`。回归 `probe-td-ads-release` **9/9**、
+  `probe-topdown` **24/24**、`probe-td-reticle` **5/5**、`probe-td-snap` **8/8**，tsc 干净，服务重启，
+  日志 `tick failed` = 0。
+- **探针坑（本轮新踩）**：
+  1. `camera.project()` 与光标射线**不是一回事**：俯视相机有 `camY = max(tdRig.cy, ground+0.8)` 的
+     地形抬升，而射线从理想 rig 点出发。把 `td.pitch` 调平（本机存档是 **25° / 21.5 m**）时相机容易
+     钻进坡体，两者能差几百像素。所以探针改为**闭环牛顿法**：读 `xhair.td.tx/tz`，用有限差分求
+     「像素→地面点」的雅可比，把吸附点推到丧尸脚下 —— 与渲染投影无关。
+  2. `probe-td-reticle` 原来假设 `td.pitch` 是默认 58°、且 `(220,560)` 是空地。这两个假设都被现实
+     打掉（owner 存档 25°；P399 之后尸群在身边更密）。现在探针自己钉住 58°/20 m 取景、结束时还回，
+     并且**扫描**出一个 `target===0 && snap===0` 的像素，不再假设固定点。
+  3. `aimHeld` 是 `update()` 里的局部量，`terrafront.adsView()` 只能暴露 `controls.aiming` 与 blend。
+
+## P405 新动画入库 ×5 + 冲刺档回归（owner: 「E:/Downloads/export/motions 里今天新下载了 5 个丧尸用的动作，帮我加入到动画池里，对应实现各功能」）
+
+- **入库（append 到 MOTIONS 表尾，池序 12→17，索引不重指）**：
+  | key | file | slot | 实测世界步幅（男/女A/女B） |
+  |---|---|---|---|
+  | idle4 | zombie_idle_4 (Drunk Idle 7.4 s) | idle（池 3→4 段） | — |
+  | walkSlow2 | zombie_walk_slow2 | walk 慢走 | 0.57 / 0.63 / 0.79 |
+  | walkMid3 | zombie_walk_mid3 (Drunk Walk) | stride 标准 | 1.14 / 1.14 / 1.21 |
+  | running1 | zombie_running_1 (Running 1.1 s) | **sprint** | 3.68 / 3.51 / 3.82 |
+  | running2 | zombie_running_2 (Drunk Run) | **sprint** | 2.12 / 1.95 / 2.21 |
+- **冲刺档按 owner 上轮承诺回归**：`sprint` 池 + `ENEMY_RUN_RANGE`(12 m) + `ENEMY_SPRINT_MIN`(1.5)。
+  触发 = `quickGait`（45 % 的 id）且目标 < 12 m；慢走尸永远不跑。
+- **关键：冲刺速度不是常量**。running1 与 running2 步幅差 1.7×（3.7 vs 2.1 m/s），一个共享数会让
+  输的那段 0.7×/1.5× 时钟。所以 `enemySprintSpeed(id)`（motions.js）= **该 id 抽中的那段**的实测步幅
+  × `enemyBodyScale(id)`，`stepEnemy` 直接用 —— **sprint rate 恒等于 1.00**（4000 id 全量断言）。
+  为此 enemies.js 反向 import motions.js（`enemySprintSpeed`）形成一次受控循环：两模块都只在函数体内
+  互相取值（function declaration 实例化期即有值），node/tsc/esbuild 均验证通过；**若有人在任一模块
+  顶层读对方的绑定，必须先断环**（已写在 import 处注释）。
+- **两端同一条阈值**：客户端 `speed > ENEMY_SPRINT_MIN → cSprint`（`ROLE.sprint` = `ENEMY_CLIP.sprint`），
+  服务端 `clip = speed > ENEMY_SPRINT_MIN ? m.sprint : m.walk`；慢走尸的 `m.sprint` 存的是它的 walk
+  clip（永远进不了冲刺分支，纯兜底）。
+- **重烘**：hitcaps.bin 724,986 → **1,059,474 B**（17 clips × 3 variants；clip12–16 = idle4/walkSlow2/
+  walkMid3/running1/running2，ground 全部实测：0.910/1.399/4.420/2.560 女B bind）。
+- **验证**：`tools/_check-gait.mjs` —— 池表正确、sprint rate p05/med/p95 = 1.00/1.00/1.00、
+  quick 尸 10 m 处 2.09 m/s（sprint）、30 m 处 0.91（stride）、shambler 0.42 且永不跑；
+  `tools/_check-gait-live.mjs` 连真服务器读快照（先 `/tp` 到一只男尸 6 m 内触发追击）——
+  139 个 id 分带：stand 108 / walk 25 / stride 5 / **sprint 1（峰值 2.19 = running2 该身高滚动的实测步幅）**，
+  无 0.75、无固定 2.4；`tsc` 0 错、build OK（index-CMXt3k16.js）、重启 PID 28552。
+- **探针坑**：出生清场 45 m > aggro 55 m 内才追 >12 m 才冲，所以**站在出生点永远量不到冲刺**；
+  必须 `/tp` 贴脸。`_check-gait-live` 已内置这步。
+
+## P406 准星压在敌人身上就切举枪瞄准动画（owner: 「俯视模式以及第三人称模式下，准星指向敌人时，应该切换成举枪瞄准动画」）
+
+- **触发来源**（不是"附近有敌人"，是**准星真的指着**）：
+  - 第三人称：`crosshair.target !== 0` —— 就是那条 `CURSOR_SIGHT_BOOM` 视线射线打中的第一个 mob，
+    与命中判定同源，所以"看起来指着"和"指着"是一回事；
+  - 俯视：`tdHover.target !== 0` —— 吸附硬锁定，与锁定环（0.35 滞回）同一判据。
+  - 两个来源置 `aimOnEnemyHold = AIM_ON_ENEMY_HOLD`（**0.35 s**，与 P403 的 `pitchGateHold` 同值），
+    离开就倒计时。没有新增姿态通道：`aimOnEnemy` 直接接进已有的三条门 ——
+    `wantStance`（`raiseT` 推举枪 clip）、`stanceAim`（朝向）、`setAimPitch`（上半身俯仰）。
+- **纯视觉，不换任何战斗参数**：上行 `input.aimPose` → 服务端 `player.aimPose` → snapshot **第 14 列**
+  （append-only；`aiming` 仍是第 11 列且**恒为 0**）。ADS 精度、`CURSOR_SIGHT_BOOM`、
+  发射起点（第三人称骨骼枪口 / 俯视 `shoulderPoint`）**全部不看这一位**。
+  远端 avatar：`setAiming(target.aiming || target.aimPose)`，朝向的 `aiming` 分支同理 —— 只借姿势，
+  不借"朝向锁死准星"的行为（那是真正会改变战斗的泄漏）。
+- **为什么不做成真 ADS**：owner 要的是"举枪的动作"，ADS 会顺手改 fov / 贴肩相机 / 精度；
+  这只改骨骼 clip，站着不动也能看到队友把枪端起来。
+- **验证**：新 `tools/probe-aim-on-enemy.mjs` **14/14** —— 垂枪对空 `aimPose 0 / clip=idle / pitch off`；
+  准星压身 `aimPose 1 / clip=aim / pitch on / wire aimPose true & aiming false`；松开的 120 ms 仍在
+  `aimPose 1`、560 ms 后回到 idle；俯视光标锁身 `td.target≠0 → aimPose 1`、移到空地回 idle。
+  回归：`probe-pitch-gate` **11/11**（垂枪 Δ0.26° / 开火 14.69° / 松开 −0.69° / ADS 17.39°）、
+  `probe-topdown` **24/24**、`probe-td-snap` **8/8**、`probe-td-reticle` **5/5**、
+  `probe-td-ads-release` **9/9**、`probe-spine-pitch-max` **16/16**；`tsc` 干净。
+- **探针坑（本轮新踩）**：
+  1. `probe-td-snap` 的 `targetGap < 0.06` 太紧：硬锁定写的是**求解那一帧**的 `b.x/b.z`，而丧尸
+    一直在走（0.9 m/s × ~80 ms ≈ 7 cm）。放宽到 **0.25 m** 才是"锁在它身上"的正确判据（失败模式
+     是"瞄点还留在地形上"，那至少差 0.7 m）。同时站位要沿**相机自己的朝向**（`yawDeg`）摆在丧尸
+     身后 7 m，摆 `+x` 侧在 owner 存档的取景里会直接出画（`the body is off screen`）。
+  2. 俯视相机是**固定 heading**，`camera.project()` 出的"胸口像素"经常扫不到锁——探针改成在投影
+     点附近按 ±0.2–0.5 m 步进试探，命中任意 body 即算数（不钉 id）。
+  3. `probe-pitch-gate` / `probe-spine-pitch-max` 里"静立就该跟随"的旧假设会**被本轮改动打歪**
+     （静立时指着敌人 → 现在门是开的）。要测"垂枪不跟随"，必须把准星打到**天上**
+     （`pitch: -50°`），不是"站着不动"。
+
+## P406b ADS 进镜偏移改成"胸口高度位移（米）"（owner: 「ADS进镜的偏移参数不要用角度偏移，而是改用该敌人胸口的位移高度偏移参数」）
+
+- **改的是什么**：`topDownSettings.adsPitchOffsetDeg`（度，±25，+ = 瞄更低）删除，换成
+  **`adsChestOffsetM`（米，±1.2，步 0.05，+ = 胸口往上）**。实现从"解出角度再加度数"变成
+  **"先把锁定敌人的胸口挪 N 米，再让 `aimAt` 重新解角"**：
+  `aimAt(me.x, myRenderY, me.z, tdHover.x, tdHover.y + adsChestOffsetM, tdHover.z, tdAngles)`。
+- **为什么必须换单位**：度数偏置在每个距离上买的"身体量"不同 —— 2° 在 1 m 是 3 cm、在 12 m 是
+  40 cm，玩家调好的取景换个距离就丢了；"胸口上方 0.3 m"处处指同一部位。俯视到敌人的距离本来就在
+  3–20 m 之间大幅变化，这是这类参数最不该用角度的场景。
+- **只在锁定路生效**：未锁定进镜没有"该敌人的胸口"可挪，仍然一律拉平（P397 行为不变）。
+  默认 0 = 正好胸口，与之前默认一致。
+- **F1 面板**：滑块标签「ADS 进镜瞄准高度偏移 (m)」，key `td.adsChestOff`（旧 key `td.adsPitchOff`
+  的存量值会被忽略，不会误读成米——键名不同）。
+- **验证**：`probe-td-ads-lock.mjs` 重写到 **17/17**（原 11 项）。新的三段几何判据（不量角度，量像素）：
+  偏移 0 → 胸口 0 px 居中、`胸口+0.9` 偏离 131 px（证明没有"永远瞄高"的隐性偏置）；
+  +0.9 m → `胸口+0.9` 居中 1 px、胸口掉到中心下 130 px、pitch `−8.66° → −15.65°`（仰起）；
+  −0.9 m → 反向对称 `−8.66° → −1.39°`、胸口在中心上 135 px。回归 `probe-td-ads-release` **9/9**、
+  `probe-topdown` **24/24**。
+- **探针坑（新踩）**：
+  1. `probe-td-ads-lock` 的"自由光标"段原来只判 `td.target === 0 && pitch > 10°`，**漏了
+     `snap < 0.35`** —— 软吸附带里 `target` 也是 0，进镜于是走了"锁定路"（不拉平），把 P397 的
+     回归判成 FAIL（18.2° 不动）。判据改为 `target === 0 && snap === 0`，与 `probe-td-reticle` 一致。
+  2. `probe-td-ads-release` 的第一项用的是**扫描**出的下俯像素，但剧本里的轰炸尸群一直在走，
+     350 ms 后可能走进软吸附带把求解点拉上去（实测 `−4.0°`，判 FAIL）；重跑即过（`9.8°`）。
+     这条是探针的抖动，不是产品缺陷 —— 遇到 FAIL 先重跑一次再判断。
+
+
+
+## P407 首发霰弹枪命中卡顿：血池管线从未预热（owner: 「首发霰弹枪命中敌人时总会卡顿一下」）
+
+- **根因**：命中血液是 P372 独立加的一套池（30 张卡），它跟灰尘池**不是同一个 program** ——
+  `makeDustMaterial` 的 `fadePow` 是 shader 字面量（灰尘 1.6 / 血 1.1），常量不同 → 不同 WGSL。
+  而 `warmupFx()` 只调 `tracers.impact(p, **false**, 0)`，即只画灰尘/火花路径，血池在玩家第一次
+  打中敌人之前**一次都没被绘制过**。
+- **为什么霰弹枪最明显**：一发 9 颗弹丸 ×（1 主雾 + 2 液滴）= **27 张卡**，而池只有 30 张 ——
+  等于把整个血池一帧内全部首绘，pipeline 现编一次性付清。步枪 1–3 张卡，同样的编译摊在几发里看不出来。
+- **实测**（`tools/probe-first-blood-stutter.mjs`，真 GPU、boot 结束、连打 9 次 body impact）：
+  | | 该窗口 max 帧 | 备注 |
+  |---|---|---|
+  | 修前 第一次 | **143.7 ms** | 第二发 25.2 ms；`impact()` 调用本身只 0.3 ms → 成本全在渲染首帧 |
+  | 修后 第一次 | 19.2 ms | 与第二发 28.8 ms 同量级，longtask 0 |
+- **修复**：新增 `Tracers.warm(at)` —— 在池列表唯一的登记点里轮遍 dust/spark（20 次）+ 血（10 次 = 30 张卡），
+  `warmupFx()` 改成一句 `tracers.warm(camera 前 3 m)`。位置放相机前方而不是地图原点，保证卡真的在视锥内被 draw。
+- **以后加 FX 池**：只在 `Tracers.warm()` 里加一行，**别再写在调用点** —— 预热写在调用点的写法
+  已经漏过一次（P372 加血池时没人回头改 warmupFx）。
+- **验证**：`probe-first-blood-stutter` PASS；`tsc` 0 错；`npm run build` OK（index-C0TFSLAL.js）；
+  8240 `build_restart` 重启 PID 24068，`/health` ok、tick 递增。owner 自测手感。
+
+## P408 少部分丧尸出生就默认冲刺（owner: 「改动：少部分丧尸一开始就默认会冲刺」）
+
+- **新增永久属性**：`ENEMY_BORN_SPRINT_SHARE` = **0.12**，`enemyBornSprinting(id)` 用 salt 8 掷骰 →
+  `makeEnemy` 写 `e.bornSprint`。和 45% 的 `quickGait` 独立（实测 478/4000 = 11.9%，其中 228 只同时 quick）。
+- **行为**：`stepEnemy` 里 `e.bornSprint || (e.quickGait && d < ENEMY_RUN_RANGE)` 才取冲刺步幅。
+  即出生冲刺者**不受 12 m 触发限制**，目标在 30 m 外也跑；回家路段也保持冲刺速度
+  （乘 `ENEMY_HOME_SPEED` 会掉到 `ENEMY_SPRINT_MIN` 下，被客户端切回走路 clip）。仍受 55 m aggro 限制，
+  没人可追时照常回家，不会全岛聚成一团。
+- **动画**：`enemyMotion` 给 born 个体真 `sprint` clip（不管 quickGait 掷骰），`walk` 兜底选标准档而非
+  0.42 慢走。两端不用改判档：服务端/客户端仍只看 `spd > ENEMY_SPRINT_MIN`(1.5)。
+- **踩坑（会重踩）**：`idNoise(id, salt)` 的 salt 是**模加**（`h = base*A + salt*B`），相邻 salt 不独立。
+  第一版直接用 `idNoise(id, 8)` → 478 只 born 全抽到 running1（3.7 m/s）、且全部不是 quickGait。
+  改成 `idNoise(id ^ 0x5bd1e995, 8)` 后 running1 221 / running2 257，quick 重叠 228。
+- **验证**：`tools/_check-gait.mjs` 全通过（born 11.9%、30 m 外 born 2.08 m/s、quick 30 m 仍 0.91、
+  shambler 0.42）；`tools/_check-born-live.mjs` 连真服务器、`/tp` 到 30 m 外选中的 born 个体 →
+  峰值 1.97 m/s，同距离慢走对照 0.00；`tsc` 0 错、build OK（index-Bkm9aBWD.js）、
+  重启 PID 6756、`/health` ok、浏览器 boot 到游戏 console errors 0。owner 自测手感。
+
+## P409 一次性首刷（约 1000 只、地图中部）+ 丧尸枪声听力（owner: 「进入游戏首刷的丧尸（约 1000 只）只刷新一次，不会再补充，分布在地图中部一大片区域。增加：丧尸听力系统，丧尸会被枪声吸引而追击玩家，先参考真实中不同的枪声距离定参数，调节参数放到 f1 面板里」）
+
+### 一次性首刷
+- `initialSpawned` 计数全局一生，首刷总量 `ENEMY_MAX_TOTAL`=**1024**；每 tick 64 只（16 tick ≈ 0.5 s 刷完），
+  不再是"持续补到 1024"。尸体照常老化删除，但**打死的永远少一只**，一场能真正清场。
+- 采样范围从全岛 8%–98% 改为中部 `ENEMY_INITIAL_INNER/OUTER` = **12%–68% 岛半径**（默认约 67–381 m 环带）。
+  `sampleEnemySpawn(players, radiusFn, inner, outer)` 后两个参数默认仍是老环带，其他调用点不受影响。
+  仍守 45 m 玩家清场 / 旱地 / 坡度过滤。
+- 探针坑：`m.mobs` 的 far 行**只在 `mf` 帧（每 8 tick）发送**，单帧数 id 只会看到 150–200 只近区；
+  必须跨帧取 id 并集才量得到 1024（`_check-hearing.mjs`）。
+
+### 枪声听力
+- 新模块 `src/shared/hearing.js`（零依赖，前后端共用）。默认值按**真实枪声的可辨认距离**由近到远：
+  霰弹 12 ga 155 dB → **130 m**、9 mm SMG 160 dB → **190 m**、5.56 卡宾 → **250 m**、7.62 步枪 165 dB → **320 m**；
+  `HEARING_HOLD_DEFAULT` = **8 s**（听到后持续追击）。不是"0 dB 可听距离"（那能到 1 km+），而是会激起反应的距离。
+- 服务端 `alertByGunshot(player)` 在 `fire()` 开头调用：半径内每只活尸写 `hearUntil = tick + hold*30`、
+  `hearTo = shooter`。tier split 里 `heard` 优先于 P399 leash，**追开枪者本人而不是最近的人**；
+  `hearUntil` 与中弹用的 `aggroUntil` 分开，避免后来挨一枪就悄悄换目标。
+- F1 新分组「丧尸听觉（枪声）」：4 个枪型半径（20–600 m）+ 追击时长（1–40 s）+ 复位按钮。
+  参数每条都经 `net.sendHearing()` 下发权威，断线重连自动重放；复位会同时写本地存档和服务端。
+- 验证：`_check-hearing.mjs` 连真服务器 → first spawn 1024 ids、枪声后 94/94 原本静止的近区尸体开始移动；
+  临时调试端点确认被唤醒者 `heardBy = target = 开枪玩家 id`、`spd 0.91`（该尸标准步幅）、`left ≈ 34 s`；
+  `_check-hearing-sync.mjs` 验证 F1 包到达服务端（`shotgun=500 / hold=15`）。`tsc` 0 错、
+  build `index-DQxVYF8b.js`、重启 PID 11436、`/health` tick 递增、浏览器 boot 至游戏 console 0 错。
+- 探针坑：假客户端连发一次 input 可能被 ammo/cooldown/reload 拒掉（表现是 `shots` 不涨、唤醒 0），
+  判 FAIL 前先看 `/health.shots` 有没有加；`gm` 免疫要在 `enter` 前发，否则 1000 只尸会把探针玩家打死。
+
+## P410 冠层透视轮廓：树冠不再渐隐，被挡角色透出剪影（owner: 「现在树冠遮挡玩家角色时变渐隐的效果我想换一个，改成树冠不渐隐，玩家俯视视野中，被遮挡的玩家和敌人模型，会透视高亮轮廓出来」+ 补充「描敌人的前提是角色位置要看得见该敌人」「描整只」「分两种颜色」）
+
+### 判定链（owner 定的两道门）
+1. **先过 P394 的"玩家位置看得见"**：`losBlocked`（玩家胸口→目标胸口/头，地形+树干/石头/建筑）不通过的
+   照旧整只塌缩，**不描边**——轮廓绝不泄露角色自己看不见的信息。
+2. 看得见、但**俯视相机→胸口**的视线穿过树冠（`canopyLineBlocked`）→ 描边。两者共用同一份
+   `hold 0.1 s + fade 0.12 s` 缓动，冠层边缘扫过视线不会闪烁。
+
+### 实现
+- **CPU 冠层副本**：`buildCanopyMap`（4 m/texel 覆盖图，原本只喂光照）开机后把 accumulation buffer
+  读回一次（4 MB），按 GPU 同款 3×3 盒 blur + 归一化写成 `Float32Array`（`src/world/CanopyCpu.ts`，
+  separable 滚动行实现 ~6 次读/像素）。判定沿线采 ≤12 点：点在地面+2..+16 m 冠层高度带内且
+  `coverage ≥ 0.35`（F1 可调）才算被树叶挡住——开阔地和林间空地永远不会误描。
+- **敌人**：`zColor` 从 vec3 扩成 **vec4**（w = 轮廓强度，顶点 buffer 仍是 8 个不超限）。
+  每个 part 加两片 twin mesh 共用同一 `InstancedBufferGeometry`/实例 buffer：BackSide 放大壳
+  （绕身体中高轴径向 ×(1+width)，红 `#ff5a48`，alpha 0.9）+ FrontSide 半透明填充（alpha 0.3），
+  `depthTest:false` 盖在树叶上面。`sync` 里按"是否有任何 slot 被标记"整体开关这 22 个 draw——
+  没人被挡时零额外顶点开销。
+- **玩家/队友**（`player.ts Avatar`）：懒构建 twin（SkinnedMesh 共享同一 skeleton/bindMatrix），
+  青 `#4fd1ff`。外壳用**包围盒中点径向放大**——千万别用法线推进：该 GLB 蒙皮局部空间的
+  bind 法线和摆后表面对不上，6 单位法线推 = 4 米大气泡+尖刺（截图踩过）；中点也不能写死
+  厘米数（90 单位悬在头顶拉出锥形），从 `geometry.boundingBox` 取。
+- **只描蒙皮身体网格**：body 下的普通 Mesh 是手电光锥/ muzzle 星/ flare，克隆膨胀会画出 10 米大锥。
+- **树冠渐隐默认关**：`xraySettings.canopyFade = false`，`canopyGainSmooth` 目标恒 0；F1 复选框
+  「冠层渐隐」恢复旧 P395 行为。P394 遮挡剔除开关不变，关掉会同时杀掉轮廓（同一份 slot 状态）。
+- F1 新增：透视轮廓开关、轮廓厚度/填充不透明度/冠层判定阈值/轮廓距离，`xray.*` 走既有持久化。
+- 尸体不描（`m.alive` 门），免得树冠下挂着常亮红圈。
+
+### 验证
+- 新探针 `probe-canopy-xray` **6/6**：CPU 网格落地（1024²）、俯视下 gain 恒 0、玩家站冠层下
+  `xrayOf(-1)→1.00`、尸群汇合后有活尸 `xray→1`（按相机→胸口线最大覆盖 ≥0.35 判）、空地 0、
+  总开关关→0。截图：红/青人形剪影+描边清晰，无残留大块伪影。
+- 回归：`probe-topdown` 24/24、`probe-td-ads-lock` 17/17、`probe-td-ads-release` 9/9、
+  `probe-td-snap` 8/8；tsc 0 错；build `index-C9cvDAft.js`。
+- 探针坑：① 找冠层格必须**直接扫 CPU 网格**，环形射线采样在 r 大时角距 30-60 m 会漏掉散林；
+  岛上冠层覆盖峰值只有 ~0.5，阈值别照 0.8 设。② 尸群经多轮探针已聚到出生点附近，
+  `probe-td-snap` 固定 (40,40) 角像素会落进软吸附带 → 改成沿四边扫描找真正无尸像素。
+
+## P410b 打中丧尸没反应：service `hearingHold` 未 import，开火 tick 整体抛错（owner: "发现bug：打中丧尸没有反应"）
+
+- **症状**：真浏览器扣扳机，弹药在减、`/health.shots` 持续涨，但**没有任何弹着、血雾、命中标记、击杀**——
+  `hits=0`、`shotLog` 空、hitmark 空。owner 眼睛看到的就是"打中丧尸没反应"。
+- **根因**：P409 最后一次移除临时 `/debug-hearing` 端点时，把 import 里的 `hearingHold` 一起删了，
+  但 `alertByGunshot()`（fire() 第一行）还在读它 → 每发一枪 `ReferenceError: hearingHold is not defined`。
+  主循环把整个 tick 包在 `try{ simulate() }catch{ logThrottled }` 里（P275），所以异常被吞：
+  `shots++` 已经执行，但 `fire()` 后半（生成弹丸、广播 impact、结算伤害）**整段没跑**。
+  这是 P390.1 的翻版——**纯 `.mjs` 服务端：`tsc` 查不到、离线探针不加载它**。
+- **定位手法**（可复用）：在 catch 里临时加 `globalThis.__tickErrors/__lastTickError` 并 echo 到 `/health`，
+  重启后扣扳机 → 立刻看到 `ReferenceError` 与调用栈；真浏览器 `shotLog` 为空 + `shots` 在涨
+  是"fire 半途抛错"的指纹（弹丸从未生成）。修完把临时字段清掉。
+- **修复**：`src/server/index.mjs` 的 hearing.js import 补回 `hearingHold`（并删掉未用的 `gunHearing`）。
+- **验证**：贴脸 6 m 打一只尸 → `mobHit` ×3 / `mobDown` / `impact v=target`，`/health.hits=3`；
+  真浏览器扣扳机 → `shotLog` 出现 authority 弹着点（之前恒空）。`tsc` 0 错、build `index-C9cvDAft.js`、
+  重启 PID 22296、`/health` ok。临时诊断脚本已删。
+
+## P410b 树干/建筑也透出轮廓：遮挡判定按来源拆分（owner: 「除了树冠会透出轮廓，树干和建筑物也同样能透出轮廓」）
+
+### 语义变化（`src/client/occlusion.ts`）
+- `sightBlocked` 拆成 `terrainBlocked`（高度场）与 `obstacleBlocked`（`rayObstacles`：树干/岩石/
+  编辑器 prop——建筑就在这张表里）两条独立线，`sightBlocked` = 两者之或（P394 行为不变）。
+- **塌缩判据改为仅地形**：`terrainHides`（玩家→胸口/头两线都被山挡）→ 照旧整只不画；
+  `obstacleHides`（两线都被树干/建筑挡）→ 不再消失，改亮轮廓。
+- 轮廓触发（`wantX`）三路任一即可：冠层挡相机线（原 P410）∪ **障碍物挡相机线**（新增，相机→胸口
+  过 `rayObstacles`）∪ **障碍物挡玩家线**（墙后尸体不凭空全亮，以轮廓形式露出）。
+  仍守「玩家位置地形上看得见」这道门 + `xraySettings.range`。
+- 探针钩子：`culler.terrainHidesFrom / diagnose / diagnoseFrom`（任意相机位四线诊断）、
+  uplink `__tf.occ.obstacleTable`（扫树干/岩石表找停靠点用）。
+
+### 验证
+- `probe-canopy-xray` 扩到 **7/7**（新增：扫障碍表选「挡相机线且线上无冠层」的巨石，停靠后
+  `xray→1.00` 且 `hide→1.00`（没塌缩）、现场 `diagnose` 复核 camObst=true/terr=false/canopy=false）。
+- `probe-td-occlusion` 改判据后 **5/5**：塌缩只剩地形路（站位搜索假眼高度取停靠点真实地面，
+  否则坡上眼睛悬空全漏判）；帧内 9 只地形遮挡尸全部 `show=false/hide=0`，clear 全画。
+  轮询塌缩必须**限帧内尸体**——原始线判据全岛都成立，只有帧内的才会被 `factor()` 真正裁决。
+- 回归 `probe-topdown` 24/24（首跑 hover-snap 一条因尸群漂移偶发 FAIL，重跑过，已知）。
+  `tsc` 0 错、build `index-DNZAPwNh.js`、重启 PID 12900、启动段 `tick failed`=0。
+
+## P411 弃置透视轮廓，改为遮挡物半透明（owner: 「最近做的透视轮廓的效果暂时弃置吧，改成（俯视角下，相机与玩家之间的遮挡物"树冠、树干"变半透明）」）
+
+- **轮廓下线，不删代码**：`xraySettings.enabled` 默认 **false**；`factor()` 里 `wantX` 先短路，三条判定线
+  （冠层/障碍物挡相机线、障碍物挡玩家线）一次都不采；敌人 22 片 twin 与玩家 twin 都按 slot 状态懒构建，
+  `xf` 恒 0 → 不建、不画、不多一遍蒙皮顶点。F1 复选框保留作对照，标签写明「已弃置」。
+- **顺手修一个耦合坑**：旧 `factor()` 把「离开俯视」和「xray 关闭」写在同一支（`if (!this.active ||
+  !xraySettings.enabled) { show = true; … }`），等于关掉轮廓就顺带关掉 P394 塌缩。现在拆成两支：
+  `!active` 才复位 `show`，`!xraySettings.enabled` 只清 `xshow/xhold`。
+- **半透明 = P395 那套顶点判定，把「淡到 0」换成「保底 alpha」**：
+  `canopyKeep()` 里 `kept = mix(canopyAlpha, 1, smoothstep(canopyInner, canopyOuter, clear))`，
+  `canopyAlpha` 是**下限**——视线真正穿过时保留 `canopySettings.alpha`（默认 **0.35**）比例的像素，
+  树形/树干仍在，人透得出来；净空外的树照旧全实。dither 而非 blend：实例化植被没有绘制顺序，
+  真 alpha 会和相邻树冠排序打架。
+- **默认开**：`canopySettings.enabled = true`，`canopyGainSmooth` 目标跟 `controls.topDown` 走（进 ADS morph
+  冠层平滑回实）。树干不用额外代码：`Forests` 的 `canopyOn` 对 `cls < TREE_CLASS_MAX` 的**全部 part** 为 true，
+  bark part 用它自己 bbox 的 `canopyY/canopyR`（细长球）——所以穿线时淡的是整棵树的树干。
+- **F1**：新滑条「遮挡物保留不透明度」(`td.canopyAlpha`, 0–1, 默认 0.35)；原「冠层渐隐」复选框改语义为
+  「遮挡半透明」(`qa-canopy-fade` → `canopySettings.enabled`)。净空/恢复距离/灌木自身净空三个旧滑条不变。
+- **验证**：新探针 `probe-canopy-soft.mjs` **7/7**（CPU 网格在位、gain 默认 1、alpha 0.35 到 uniform、
+  冠层下 gain 仍 1、`xrayOf(-1)` 恒 0、空地 no-op、开关归零再恢复）。
+  视觉：按投影把玩家位置投到屏幕再 clip 320²，alpha 0.35 / 0.2 / 0.05 三档对比——0.35 时林下玩家清晰可读、
+  树冠呈绿纱；同位置把 alpha 拨回 1.0 整屏被冠层糊死（= 旧行为），证明切割确实在起作用。
+  树干单独一次：扫 `obstacleTable().trunks`（`top` 是**世界 Y**，树高要 `top - groundProbe().ground`，
+  别拿 `top` 直接当高度判据）站到「相机线擦过树干、线上无冠层」的点，截图中树干呈断续半透明。
+  `tsc` 0 错、build `index-fKwiqpFp.js`、重启 PID 9612、启动段 `tick failed`=0、console 0 错。
+- **遗留手感**：dither 35% 在密林里偏"噪点纱"，`td.canopyAlpha` 可现场调；多层冠层叠加因为共用同一屏噪
+  不会简单相加，但净空值不同仍会有一部分变实（觉得糊就调低 alpha 或加大 `canopyInner`）。
+
+### P393f — ADS 退出后准星回到「ADS 瞄的那个点」（owner: 退出 ads 准星没更新到瞄准位置）
+
+- **根因**：松手那一帧 `tdAdsActive` 立刻变 false，俯视求解（光标→yaw/pitch）马上
+  用**ADS 之前**的旧光标重算，ADS 期间瞄到的方向同一帧就被覆盖；准星于是跳回旧
+  鼠标位置，aim 丢失。
+- **改法**（`TerrafrontGame.ts`）：
+  - `tdAim` 追加 `&& tdAdsBlend <= 0`：morph 回程期间俯视求解暂停，yaw/pitch 保持
+    ADS 的最后方向。
+  - 释放边沿（复用 P397 的 `tdAdsWas`）置 `tdAimPinPending`；此后每帧（含落地帧）
+    把第三人称瞄准点 `torchAim` 用**当帧相机**投影回屏幕坐标，写入
+    `controls.cursor` 并置 `cursorActive`——准星随相机回落一路钉在该世界点上，
+    不是瞬间跳到地面点。blend 归零即解除；俯视求解从该光标接管，aim 完全连续。
+  - 投影 `z > 1`（点在相机身后）时跳过，避免镜像坐标。
+- 探针 4d 段：ADS 中写 yaw 0.9 / pitch 0.35 → 松手后 Δyaw 0.0° / Δpitch 0.0°，
+  光标离 ADS 前位置 134 px；`probe-topdown` **26/26**（含 P397/P395 期间新增的
+  ADS 轴向检查）。bundle `index-D7kp7Wvz.js`，8791 PID 10156。
+
+## P412 审计清理（owner: 「按你建议」）
+
+### 1. 真 bug：动画时钟按错误步长回绕
+- 客户端 `src/client/enemyFleet.ts` `writeSlot`：`if (s.clipT > 60) s.clipT = 0;`（归零）。
+- 服务端 `src/server/index.mjs` `stepEnemyAnim`：`if (t > 60) t -= 60;`（减常数）。
+- 60 s 不是任何池内 clip 长度（1.8 / 2.5 / 3.4 s）的整数倍，所以每约 60 s：客户端步态相位从
+  0.31 跳回 0（一帧抽动），服务端 `floor(t*fps) % count` 同秒跳到别的帧 —— 那一刻正在挥爪就会
+  漏判/误判。改为 `t -= len * Math.floor(t / len)`（门限 `len*4`，避免每帧浮点除）：
+  `len` 的整数倍回绕在 `t*fps mod count` 下是恒等变换，相位完全连续，walk → idle → walk
+  的时钟交接也不受影响。
+
+### 2. `damageFlash` 只有写没有读 → 受击完全没有反馈
+- `TerrafrontGame` 里 `net.onHit` 每帧写 `damageFlash = 0.35`，全工程零读取，**被咬时屏幕什么都不发生**。
+- 接上：`index.html` 增加 `#dmg`（`inset:0` 径向渐变，中心 40% 透明、边缘 `rgba(196,14,14,.52)`，
+  `pointer-events:none`，不遮准星），帧循环按 `damageFlash / DMG_FLASH_SECONDS` 写 `opacity`，
+  只在变化 > 0.01 时写 DOM。
+
+### 3. 三个「只写不读」
+- `xrayF`（player）P411 弃置轮廓后的残留 → 删。
+- `reloadSeenServer`（TerrafrontGame）→ 删（装填状态本来就由 `msg.rl` 分支决定）。
+- `switchActive`（player）不删，补上它注释里说的用途：它现在进 `clipOwner` 键，换枪帧上
+  base clip 变化时 twist 会**吸附**而不是缓慢旋转跟上（与 reload 同一处理）——原来那几帧是漏门的。
+
+### 4. 死代码
+- 删 `src/client/enemyAvatar.ts`（96 行，全工程零 import）。
+- `src/shared/rockCollider.js` **不删**：`tools/bake-obstacles.mjs` 在用它烘焙障碍表（审计脚本
+  当时把 tools 目录排除了，属于漏判）。
+- `shared/terrain.js` 的 51 个零引用导出（`reliefHeight`/`reliefSlope` 恒等桩、`__debugRiver*`
+  返回 0）**保留**：那是与上游对齐的兼容层，生态阈值将来要从这里接。
+- `tsc --noUnusedLocals` 从 16 处清到 0：debugPanel 4 个无用 import + `game.refs.me`、
+  enemyFleet `CLIP_SECONDS_FALLBACK`、freeFly `panelMode`（保留 `keys.clear()` 副作用）、
+  hitboxOverlay `tmp`、player `STOP_FADE`/`sqrt`、Bookmarks `apply`、PostStack `exp`、
+  Atmosphere `cross`、SunSky `Color`、Forests `setVegLodScale`。
+
+### 5. 七项热路径（都不是帧率瓶颈 —— JS 只占 1.4–1.7 ms，别指望涨 fps）
+| 位置 | 原来 | 现在 |
+|---|---|---|
+| `net.ts` state/mobs | 每包 `new Set` + `[...keys]`（1024 项） | 复用 Set + 边删边遍历（Map 语义允许） |
+| `Engine.collectStats` | 每帧复制 120 项再 sort 取 p95 | Float32 环形缓冲 + 每 10 帧算一次 |
+| `enemyFleet.sync` | 每帧 3 个 variant × 3 buffer 无条件 `needsUpdate` | 每 variant 脏标记，没写就不传 |
+| `topDownHover` | 1024 只全部跑 `rayBodyAxis` | 先算到射线地面轨道的水平距离，> `snapRadius+0.75` 直接跳过（`miss ≥ 水平距离`，只剪掉必然出局的） |
+| `occlusion.terrainHides` | 胸口/头两条线各扫一遍高度场（同 xz） | `terrainBlockedTwo` 一次行走判两个高度（mask） |
+| 服务端选最近玩家 / 敌人速度 | `Math.hypot` | `Math.sqrt`（热点，hypot 的防溢出缩放贵 3–5 倍） |
+| HUD | `hp-fill` / `--gap` / `--tick` / `--ring-a` / fps 文本每帧写 | 阈值脏检查；`--base` 常量改成初始化写一次 |
+
+### 6. 验证
+- `npx tsc --noEmit` 0 错、`--noUnusedLocals` 0 项；`npm run build` 通过（bundle 1496 kB）。
+- 重启 8791（PID 18804）：`/health` tick 实测 **30.0 Hz**（10 s 305 tick），
+  本次启动后 `tick failed` / `ReferenceError` 计数 **0**。
+- 浏览器启动 console 错误 **0**。
+- `tools/_check-p412.mjs` **9/9**：`#dmg` 0 → 0.62 → 0（onHit 触发后 0.35 s 内回落）；
+  1024 个 active slot、40/40 slot 的 clipT 前进、最大 clipT 11.83 s（< len*4 界）；
+  相隔 1.2 s 两帧截图 1.14 MB 字节不同（证明实例属性还在上传，脏标记没饿死渲染）。
+- `tools/probe-td-snap.mjs` 前两条 PASS 后报 "the body is off screen"（摆位/环境问题，非本次改动）。
+- `tools/probe-enemy-gait.mjs`：flips/body/s p50=0 p90=0 max=1.75，`bodies with >=2 flips/s: 0`，
+  `errors=0`，fps 58.9 —— 步态没有因为时钟回绕改动而抖。
+- `tools/zombie-metrics.mjs` 离线全绿（三个身体 17 clip 全 `links=71/71`）。
+- `tools/probe-hitmark-kill.mjs` **11/11**（首轮 9/11 是探针自身的旧假设：`plain hit` 段按住
+  110 ms 会打出**两发** 48 → 100 hp 的身体直接死，红标记其实是第二次击杀；改成 60 ms 单发
+  并在身体未死时才判定，顺带把"靶子死了/脱靶"如实标成 skip）。
+
+## P413 阴影"多一层薄影"（owner: 截图 + "除了模型自身投在地面的投影以外，还显示了一层薄薄的阴影"）
+
+### 结论：屏幕空间接触阴影（SSCS）在低太阳下的误命中
+不是草、不是手电、不是 AO、不是级联混合 —— 逐项消融的结果：
+
+| 候选 | 做法 | 结果 |
+|---|---|---|
+| 草叶投太阳影 | 场景里 6 个 `InstancedMesh` 全是 `castShadow=false`（草丛那批 x13107 也在里面） | 排除 |
+| 胸灯 spot 阴影 | spot `intensity=0`（白天关灯），关 `castShadow` 画面不变 | 排除 |
+| 太阳 CSM（含级联 fade） | 同帧 `castShadow=false` 前后差分：影子是"人形 + 一条长尾"，**没有**额外的大范围灰层；`?csmfade=0`、`?csmcasc=2` 也不改变观感 | 排除为"多出来的层" |
+| GTAO | 同帧 `aoGain 1→0` 差分均值 6.17（TAA 噪声基准 3.84），贡献集中在**身体与脚下**，不是一片地面 | 排除 |
+| **SSCS** | 同帧 `sscsGain 1→0` 差分均值 **11.95**（≈3× 噪声），亮区就在身体旁边、沿太阳方向一条 | **就是它** |
+
+机制：`PostStack` 的接触阴影沿**视空间太阳方向**走固定 1.7 m，判据是"深度缓冲比采样点近
+0.05–1.4 m"。太阳高时这个方向几乎与视线同向（只在身体自己身上命中）；太阳低时它几乎**平行于地面**，
+一步就跨过几米地面 —— 而那段地面的深度差正好落在 0.05–1.4 m 里，于是整条带子都按最低值
+（`occl = 1 - f*0.5`，f≈0.4 → 0.8 → 强度 0.6 → 画面暗 0.48）涂一层灰。观感就是"模型自身投影之外
+还有一层薄薄的阴影"，且只在低太阳出现 —— 与 owner 的截图完全一致。
+
+### 改动（`src/render/PostStack.ts`）
+- march 距离随太阳高度缩放：`range = 1.7 * clamp(sunW.y * 2.2, 0.42, 1.0)`。
+  太阳 >60° 行为不变；30° → 1.0×；15° → ~0.97 m；5° → 0.71 m。
+- 接受深度差从固定 1.4 m 改成 `range * 0.8`（1.4 m 在低太阳时等于"好几个身位的地面"）。
+- 强度 0.6 → 0.35（接触提示，不是第二层投影）。
+- 新增两个**同帧**调参/取证 uniform：`PostStack.aoGain`、`PostStack.sscsGain`，挂在
+  `window.__post`。这是本次能定位问题的关键 —— `?ablate=` 需要重载，而重载会让俯视机位换地方
+  （actor 重生 + boom 可能塌到 2 m），A/B 根本不可比。
+
+### 验证（同帧，低太阳 18.3，俯视 boom 19.8 m）
+- SSCS 差分均值 **11.95 → 4.31**（TAA 噪声 1.65–3.84）；`sscsGain` 开/关的裁剪图肉眼已无可辨差异。
+- AO 差分 3.10（未改动，作为对照）。
+- `npx tsc --noEmit` 0 错；`npm run build` 通过；服务已重启（8791）。
+- 新增常驻探针 `tools/probe-post-gains.mjs`（同帧切 AO / SSCS / 两者，含噪声基准）。
+  一次性脚本（_shot-shadow-* / _shot-sscs* / _shot-ab3 / _shot-sunab / _shot-3p-diff）已删。
+
+### 备查
+- 只要还想更干净，`window.__post.sscsGain.value = 0`（或 URL `?ablate=contact`）可整体关掉接触阴影。
+- 顺带记录：俯视 boom 在密林里会收缩到 ~2 m（相机贴地），这是独立问题，不是本次阴影问题的成因。
+
+### P413b 开关化（owner: 「屏幕空间接触阴影这个功能能关吗？有什么影响？」）
+- F1 →「LAAS 渲染 / 音频（仅本次会话）」新增复选框 `#qa-sscs`，直接写 `post.sscsGain`
+  （1/0），打开面板时同步初值。与 AO 增益一样是**本次会话**设置，刷新回默认开。
+- 三条关闭路径，粒度不同：F1 复选框（即时、会话内）｜URL `?ablate=contact`（每次加载都关，
+  但要重载 → 俯视机位会变，AB 不可比）｜控制台 `window.__post.sscsGain.value = 0`。
+- 实测（1016×572 @2x，低太阳 18.3，俯视 boom 19.8 m，同页交替 4 s × 2 轮）：
+  开 39.2 fps / 关 39.5 fps（差 0.3 = 噪声）→ **它不占帧**，别指望靠关它提帧。
+  同机位关掉后的全屏平均像素差 3.84（TAA 噪声量级 1.65–3.84），肉眼无差。
+- 代价定性：失去的只是 CSM 分辨率兜不住的 0.1–2 m 接触暗部（脚/桶/台阶与地面的那圈贴合阴影），
+  太阳投影与 GTAO 都还在。所以它"关掉也不难看，开着更贴地"。
+- 探针 `tools/_check-sscs-toggle.mjs`（一次性）：断言复选框存在/默认勾选/取消后 uniform 归零/
+  文案正确，并给两轮 fps 中位数。
+
+### P393g — ADS 瞄准点在俯视视野外时，回收视野边缘（owner: "松开 ADS 后准星跑到屏幕以外"）
+
+- **问题**：ADS 视线可以打到几百米外（仰角射击、远距离朝下打），这个点投影到俯视
+  相机里落在画面外。P393f 的 pin 只是把光标 clamp 到窗口边，之后俯视求解用的
+  边缘射线打哪儿算哪儿 —— 准星和瞄准方向都丢了。
+- **改法**（`TerrafrontGame.ts` pin 块）：先按原样投影 ADS 瞄准点；**只有当它落在
+  画面外**时才回收：
+  - 取 `me → torchAim` 的**水平朝向**（bearing），沿这个朝向从角色脚下把地面点
+    由近到远推移（`renderGround` 取地形高度），二分出"仍在画面内"的最远距离
+    （18 次二分，保 6 px 边距），把该点投影写入光标。
+  - 关键：**不能沿 3D 视线回收**。俯视求解是从**相机**发射线（不是枪口），把点
+    拉回身体附近会让射线在地面上偏到身后——实测 yaw 偏 29°。沿地面 bearing 走，
+    相机射线穿过的正是同一个 bearing 点，方向精确（实测 0.9–1.1°）。
+  - 画面内的情形完全走老路（pinT = 1，yaw/pitch 分毫不差）；俯视角的 pitch 在这
+    种情形下必然要落到地面（"只保留方向"就是 owner 的原话），`xhair.td.pinT`
+    暴露回收比例，便于探针/调试判断走的是哪条路。
+- 探针新增 4e 段（近水平 ADS → 瞄准点远超视野）：pinT 0.04–0.05，`--xoff/--yoff`
+  落在画面内（±640/±360 里 584/308），Δyaw 1.1°。4d 的 pitch 断言改为
+  "画面内才要求 pitch 不变"（画面外按设计丢 pitch）。`probe-topdown` **29/29**。
+  顺带把 4b 距离圈判据改成"取实测最远点 + 次线性增长"（圈 ∝ 距离/深度，不 ∝ 距离），
+  hover 的 xz 容差放到 0.16 m（怪以 2.4 m/s 走，读数差一帧就是 0.1 m）。
+  bundle `index-Dn0Mh6SA.js`，8791 PID 16724。
+
+### P393h — 俯视模式下右键 = 点击切换 ADS（owner: "点击右键切换到 ads，再点一次切回"）
+
+- **行为**：俯视模式内，**单击右键**进入第三人称 ADS（松开按键也保持），**再单击**
+  切回俯视。第三人称下右键仍是**按住**，一行没动。
+- **实现**：
+  - `input.ts`：新增 `tdMode`（模式主开关，**含 ADS 子态**）与 `adsClickLatch`。
+    mousedown 右键时若 `tdMode` → `mouseAim = !mouseAim`，锁定 `adsClickLatch`；
+    mouseup 只在**非** latch 时清 `mouseAim`（按住语义原样）。离开模式
+    （`!tdMode`）、blur、开 F1 面板都会清 latch，第三人称不会继承一个卡住的瞄准。
+  - `TerrafrontGame.ts`：`controls.tdMode = tdView`（ADS 期间 `controls.topDown`
+    已经是 false —— 相机在第三人称 boom 上，光靠它分不清"在俯视 ADS 里"）。
+- 探针：4c/4d/4e 的按住语义改成点击语义；新增 4f——
+  单击后 `aiming=true / topDown=false / camY 1.66 m`（键已松开仍保持），
+  再单击 `aiming=false / topDown=true / camY 19.77 m`。`probe-topdown` **31/31**。
+  bundle `index-BK_lQ4vf.js`，8791 PID 6588。
+
+### P393i — 俯视 ADS 中冲刺：切回俯视后准星不跟鼠标（owner 报的 bug）
+
+- **症状**：俯视模式点右键进 ADS 后按 Shift 冲刺 → 相机自动回俯视（正确），但准星
+  不再跟鼠标。
+- **根因两条**（都真）：
+  1. **退出 pin 抢光标**：ADS 退出边沿会 arm `tdAimPinPending`，把 ADS 瞄准点投影成
+     屏幕坐标**每帧覆写 `controls.cursor`**，直到 `tdAdsBlend` 衰减到阈值（~0.7 s）。
+     冲刺打断 ADS 也走这条边沿 → 冲刺那 0.7 s 里鼠标事件全被覆盖，准星钉在画面
+     边缘（实测 cursor 被写到 1269,49 不动），松手后也停在那个角落。
+  2. **点击锁存活过了冲刺**：俯视 ADS 是 CLICK-TOGGLE（P393h），是个“模式”，冲刺把
+     aiming 压掉但 `mouseAim` 锁存还在 → 松开 Shift 立刻又 morph 回 ADS，玩家根本
+     拿不回俯视。
+- **改法**：
+  - `input.ts`：新鲜冲刺接管（`intentWinner = 'sprint'`）时，若 `tdMode && adsClickLatch`
+    则清 latch + `mouseAim`——冲刺=“收枪跑路”，和离开模式同义。第三人称按住语义零改动。
+  - `TerrafrontGame.ts`：退出 pin 加 `&& !controls.sprint`，冲刺打断时不 arm。
+  - `TD_MORPH_SETTLE = 0.05`：pin 与 td 求解的“回程结束”判据从 `blend <= 0` 改成
+    `< 0.05`（smoothstep 后 <0.7 %，18 m 抛距上 ~13 cm，画面级不可见）。原来 `<= 0`
+    要等原始指数衰减**真落到 0**（0.69 s），这段时间光标一直被 pin 扣着，回落早就
+    结束了准星还“死”着。
+- **顺带把 pin 的几何改对**（P393j）：pin 原来只投**像素**，像素反解要过俯视相机射线，
+  而 ADS 是枪口射、俯视是相机射，瞄准点不在**地面**上时（打在胸口/空中/超出画面）就
+  带视差——实测 yaw 抖 13°/24°/31°。现在无论是否在画面内都**沿地面走 bearing**：
+  从角色脚下沿“角色→瞄准点”的水平方向走，到瞄准点自身射程为止（超出画面就二分到
+  6 px 边距内），投影那个地面点。相机射线穿过同一 bearing 点 → 方向按构造精确
+  （实测 Δyaw 0.1° / Δpitch 0.0° @ 44 m）。代价：空中/胸口瞄准时准星落到该方向的地面。
+- **验收**：`tsc` 0 error · bundle `index-CVRDooMI.js` · 8791 PID 24368 ·
+  `probe-topdown` **34/34**：
+  - 新增 4g：ADS 中按 Shift+W → `aiming false / topDown true / camY 19.77`；
+    光标 384,302 → 896 精确跟手（--xoff -256.8 → 257.2，Δ514 = 鼠标 Δ512）；
+    松开 Shift 仍在俯视（锁存已清）。
+  - 4d/4e 去 flaky：4e 改成**对天开火**（瞄准点必然远超画面，`pinT 0.028`）；4d 的
+    Δyaw 断言在“瞄准点 <3 m（肩部偏移主导）”或“pin 像素上有怪（胸口吸附）”时豁免
+    并打印原因；4g 的准星位移断言在脚下有怪吸附时豁免（光标跟手始终硬断言）。
+  - 4b 距离圈判据改成区间断言 `1 < gap× < d×`（次线性），不再用固定斜率。
+
+## P414 — 行走换成 `Walk With Rifle_fit` + 走速对齐 + 1 s 冷却（2026-12-09）
+
+用户三段要求：①正常行走换成新给的 `walk_with_rifle_fit_inplace_anim_only.glb`，移动速度
+匹配动画速度；②开火冷却期保持战术走（举枪走），冷却结束切普通走，冷却改 1 s；③收枪行走
+暂时弃用。
+
+- **资产**：`public/models/soldier_v2/anim_walk.glb` 直接换成新文件（git 已跟踪，可回滚），
+  内里 clip 名 `Walk With Rifle_fit`，1.433 s / 68 通道；`CLIPS.walk` 同步改名。
+- **步幅**：three.js FK 采样（720 帧/clip）测脚踝最低点附近的后移速度：
+  新 clip **2.27–2.31 m/s**（脚尖 2.5，滚动偏高），旧 `Rifle Walk_fit` 同法 1.0（代码常数
+  1.13）。按旧常数的口径 +11% → `WALK_STRIDE = 2.4`；新 clip 接触地面只占周期 34%，
+  有腾空，本质是"大步慢跑"。
+- **走速**：`PLAYER_SPEED` 1.8 → **2.4**、`SPRINT_MULT` 3 → **2.25**（冲刺仍 5.4 m/s）；
+  `RIFLE_UP_SPEED` 1.8 → 2.4 保持腰射不减速（原来是 no-op，不跟着改会凭空多一个 25% 减速）。
+- **档位切换线**：`RUN_HANDOVER = 1.35`（原 1.05 两处）。坡度曲线把走速抬到 1.4×，1.05 正好
+  落在日常速度带内 → walk ↔ sprint 每几帧抖一次（实测 2.48~2.57 m/s 反复跨线）。1.35 让整个
+  坡度走速带留在 walk，冲刺（2.25×）照旧交棒；顺带修掉"下坡走路播冲刺 clip"的老毛病。
+- **冷却**：`FACE_AIM_HOLD` 3 → **1 s**（最后一发起算）。抬枪 `raiseReady` 默认 0.1 s，
+  所以 1 s 后收枪、再开火有 0.1 s 门槛。准星压敌人（P406）仍算举枪，按用户要求保留。
+- **收枪行走弃用**：`meAvatar.setLowCarry(lowCarryForce === true)`，自动的贴墙触发不再传入；
+  `game.lowCarry()` 回报同步改成只看 force。`wallHolstered` 仍管开火限制与镜头吊臂。
+- **验收**：`tsc` 0 error · bundle `index-CkHC92w7.js` · 8791 PID 17200 ·
+  `node tools/run-probe.mjs 240 node tools/probe-p414-walk.mjs` **PASS 15 项**：
+  walk 动作名 = `Walk With Rifle_fit`；rate 0.982~1.019 与 speed/2.4 一致（2.36~2.45 m/s）；
+  3 s 内只出现 walk（无 sprint 抖动）；冲刺 5.35 m/s 且 clip 交棒；开火后 1 s 窗口内出现
+  `rifle aiming walking_fit`、窗口内不提前回 walk、结束后回到 walk；低姿收枪 off；console 0 error。
+  探针遇"出生朝向随机 + 坡面滑落把步态带成 strafe/back"会重开重试（ATTEMPTS=4）。
+  第三人称截图 `.shots/p414-third-zoom.png` 确认姿态/持枪正常。
+- **探针坑**：`page.mouse.down()` 打不到 canvas（无 pointer lock、HUD 在顶层），要用
+  `canvas.dispatchEvent(new MouseEvent('mousedown'))` + `window` 的 `mouseup`；
+  开火后头 ~0.2 s 是 `Firing Rifle_fit`（shootHold），不是冷却窗口，采样要轮询不能定帧。
+
+## P415 — 行走换 `Walk Forward_fit` + 移动开火借瞄准走的腿（2026-12-09）
+
+用户先给 `Walk Forward.fbx`（原始 Mixamo，含 root motion），随后用 ActionForge 转成
+`walk_forward_fit_inplace_anim_only.glb` 并指明用它。
+
+- **资产**：`public/models/soldier_v2/anim_walk.glb` 原位替换（git 已跟踪），clip
+  `Walk Forward_fit`，1.000 s / 68 通道 / 74 节点，骨架命名与本项目 rig 一致。
+- **步幅 1.81 m/s**：两个独立读数——FBX 自带 pelvis 位移 180.7 cm/s（31 帧最小二乘，
+  残差 6.8 cm 是步态前后摆）；换成 in-place GLB 后脚踝接触带 1.60(L)/1.87(R)、2-3 cm 带
+  1.7-1.9、脚尖 1.9-2.0（滚动偏高）。取 pelvis 值（两脚自差 15%，平均会低估）。
+  旧 `Walk With Rifle_fit` 是 2.4。
+- **走速仍 2.4**（`PLAYER_SPEED`/`SPRINT_MULT`/`RIFLE_UP_SPEED` 全不动），因此普通走
+  播 1.33×：脚不打滑（`WALK_STRIDE` 保证），但步频比原动画快 1/3。要 1× 就
+  `PLAYER_SPEED=1.81` + `SPRINT_MULT=3.0` + `RUN_HANDOVER=1.5`（注释里已写）。
+- **移动开火改分层**：`Firing Rifle_fit` 全身 step 1.58 m/s vs 瞄准走 1.00，按住扳机
+  步频跳一档。现在 = `aimWalkLegs`（腿）+ `fireUpper`（开火循环上半身，`layerClip` 切掉
+  LEG_TRACK）。两者 clip 不同但腿是同一个 action → 相位连续、无 seek、rate 公式共用
+  `AIM_WALK_STRIDE`。删掉 `FIRE_STRIDE / FIRE_TIME_MIN / FIRE_TIME_MAX` 与
+  `rig.fireMove`（全身 action 不再创建，clip 仍作为 `fireUpper` 的源）；
+  `lowUpper` 让路条件加 `!fireUpperOn`。
+- **验收**：`tsc` 0 error · bundle `index-Ciwh-Q_u.js` · 8791 PID 19108 ·
+  `node tools/run-probe.mjs 240 node tools/probe-p414-walk.mjs` **PASS 19 项**：
+  walk = `Walk Forward_fit`；rate 1.327 = speed 2.40/1.81；3 s 只出现 walk；冲刺 4.65-5.42
+  且 clip 交棒；开火后 tail 出现 `aimWalkLegs`（`active === rig.aimWalkLegs`）、rate 2.04
+  = speed/1.0 钳制、结束后回 walk；console 0 error。截图 `.shots/p415-walk-a.png`、
+  `p415-fire-hold.png`、`p415-aimwalk.png` 确认姿态与持枪正常。
+- **探针坑**：tail 采样必须**带时间戳**（`evaluate` 往返 10-30 ms，按"前 10 个样本"数会
+  漂到 1 s 窗口外，把正常退出判成 FAIL）。
+- **FBX 直转不可行的原因**（写在这里省下次摸索）：`soldier.glb` 是 Sketchfab 重建的
+  rig —— **所有骨骼 rest local rotation 都是 identity，骨骼方向写进子节点偏移**；Mixamo
+  原生是 rest rotation 带 roll、子偏移一律 +Y。直接搬 local quaternion 会让四肢摊成星形
+  （实测手/脚误差 186 cm）。唯一可行的是世界增量左乘：
+  `W_tgt(t) = [W_src(t)·W_src(bind)⁻¹]·W_tgt(bind)` 再回读 local，误差降到 4-7 cm
+  （纯骨骼长度差）。右乘局部增量、S 最小旋转补偿都试过，均有 70-115 cm 误差。
+
+## P416 — 普通行走退回举枪走（同 clip 同 action）+ 走速回到 1.8（2026-12-09）
+
+用户看过 `walk_forward_fit_inplace_anim_only.glb` 的效果后叫停，原话两段：①还是用回
+举枪移动的动画；②"正常行走到举枪移动之间的过渡不流畅、动画有跳变"。
+
+- **根因**：P414/P415 的 walk 与 aimWalk 是两条不同 clip（`Walk Forward_fit` 垂手放枪 vs
+  `rifle aiming walking_fit` 举枪贴腮），切换要在 0.12 s 内跨过整条手臂 + 躯干差，`strideCarryTime`
+  只能对齐脚（残差 ~12 cm），所以每次进/出战术窗口都看得见跳。
+- **改法**：`CLIPS.walk = CLIPS.aimWalk = 'rifle aiming walking_fit'`。`pick()` 走
+  `mixer.clipAction(clip)`，同一 clip 返回**同一个 action** → `rig.walk === rig.aimWalk`；
+  `walkLegs` 直接复用 `aimWalkLegs`（不再对同一 clip 切第二份，否则两个 action 相位独立，
+  分层状态反而新增跳变）。两档之间没有 action 切换，也就没有淡入/seek/跳变。
+- **步幅统一**：删 `WALK_STRIDE`（1.81），walk/aimWalk/移动开火共用 `AIM_WALK_STRIDE = 1.0`
+  （实测两脚 0.99/1.00、脚尖 1.01-1.02，720 采样 1 cm 接触带）。
+- **走速**：`PLAYER_SPEED` 2.4 → **1.8**、`SPRINT_MULT` 2.25 → **3**（冲刺仍 5.4）、
+  `RIFLE_UP_SPEED` 2.4 → 1.8（腰射仍 no-op）。1.0 m/s 的 clip 在 1.8 下播 1.8×，
+  2.6 步/s；用户在三档里选了这一档（2.4 会 3.4 步/s 且脚滑 8%，1.4 则移动慢 42%）。
+- **连带**：`RUN_HANDOVER` 1.35 → **1.5**（坡度抬到 1.4× 仍留在 walk，顶 2.52 < 
+  `WALK_TIME_MAX` 2.9）；`WALK_TIME_MIN` 0.22 → 0.25（= idle gate / stride）；
+  去掉 `anim_walk.glb` 的加载（省 88 KB，文件留在磁盘作备份）；stride 表构建用 `Set` 去重。
+- **验收**：`tsc` 0 error · bundle `index-Btv1ou8M.js` · 8791 PID 23912 ·
+  `node tools/run-probe.mjs 240 node tools/probe-p414-walk.mjs` **PASS 21 项**：
+  walk/aimWalk 同为 `rifle aiming walking_fit` 且 `===` 同一 action、腿层同一 action；
+  走速 1.76、rate 1.762 = speed/1.0；3 s 采样只有一条 clip；冲刺 5.05 交棒后回走；
+  开火后 700 ms 内 aiming 全 true、整段 tail gait 不变；移动开火仍踩同一 legs action、
+  rate 同式；console 0 error。截图 `.shots/p416-walk-a.png` / `p416-stop-160ms.png`。
+- **注意**：现在普通走也是举枪姿态（枪举着走），停下切 `Rifle Idle_fit`（枪位略低，
+  0.1 s `standAimFade`），截图上看差别不大；若用户觉得停步这一下也算突兀，下一步就把
+  站立不瞄准也换成 `aim`（`rifle aiming idle_fit`），全程举枪。
+
+## P417 — 俯视准星牵引相机（2026-12-09，owner: "准星距离玩家越远，相机会跟随过去，并且稍微抬高相机高度，最终会保持玩家和准星在同一屏幕内"）
+
+- **语义**：俯视 rig 不再钉在玩家身上。准星离人越远，相机沿**准星方向**平移、并略微升高，
+  平移量/抬升量全部 F1 可调；玩家始终留在画面内。
+- **双趟求解（关键）**：`solveTopDownAim(dt)` 现在跑两趟。
+  - **PASS 1 定平移量**：用 **未平移** 的 rig 打一条光标射线，`rayGround` 粗步长（1.5 m，
+    量程 `tdPanProbeRange()` = 牵引饱和距离 +12）只取地面距离 → 喂 `stepTopDownPan`。
+    **必须用未平移 rig**：平移会改变同一像素落地的世界点，用平移后的视图测牵引量是正反馈，
+    会一路爬到上限（pan → 更远的瞄准点 → 更多 pan）。
+  - **PASS 2 定瞄准点**：用**平移后**的 rig 从相机真实位置重新打同一像素 → 地面 + 丧尸吸附
+    → `aimAt`。这样准星依旧钉在鼠标像素上（P392 契约不破），相机走开时准星不会跟着漂。
+- **纯平移**：`topDownRig(px,py,pz,out,panX,panZ,lift)` 把相机与 lookAt **一起**平移，
+  视线轴不变 → `topDownRay` / `topDownProject` 的解析基仍然有效（不需要等相机矩阵）。
+- **clampPanToFrame**：`topDownProject`（`topDownRay` 的逆，同一基）在**相机 block 之前**
+  就能算出玩家的 NDC，超 0.92 就以 0.7× 逐步回退 pan（含 lift），6 步内必收敛
+  （pan=0 时玩家恒在 ndc 0,0）。准星本身不用判——它在光标上，光标已被框裁过。
+- **参数**（`topDownSettings`，进 `debug-settings.json`）：`panFollow` 0.55（0 = 关，旧行为）
+  / `panStartM` 3（死区，指自己脚下不动）/ `panMaxM` 10（上限）/ `panLiftM` 1.6（满牵引多高）
+  / `panRate` 7（缓动 1/s）。F1「俯视角射击」组新增 5 条滑条 + 说明；「复位俯视角」同时
+  `resetTopDownPan()`；离开俯视（`!tdView`）立即清零，再进从人身上起。
+- **状态**：`topDownPan {x,z,lift}` 单一实例（`stepTopDownPan` 写、相机 block 读），
+  `xhair.td.panX/panZ/panLift/panT` 供探针读。
+- **验收**：`tsc` 0 error · bundle `index-6irZJTMc.js` · 8791 PID 4108 ·
+  `HEADED=1 node tools/run-probe.mjs 420 node tools/probe-topdown.mjs` **41/41 PASS**，新增 4h 组 6 项：
+  光标居中零牵引（0.00 m / 0.00 m）且取景与纯 rig 一致；远边缘牵引 2.20 m、方向余弦 1.000、
+  抬升 0.44 m、玩家 ndc (0.00, −0.23) 仍在画面内；相机牵引时准星仍在光标像素（--yoff −288 vs −288）；
+  光标回中牵引归零。**旧用例全部保持绿**（1 号组先在 `panFollow=0` 下跑纯几何，4h 后归还）。
+- **探针坑**：P415/P416 已被行走会话占用，本机编号用 **P417**。4g 偶发「光标没跟鼠标」实为
+  pointer lock 尚未释放时 `page.mouse.move` 落在冻结的 clientX（600 px 偏），已在 4g 前
+  `waitForFunction(controls.locked === false)`。
+
+### P417b — 牵引滑条上限放大 + 后退减速取消 + 空弹匣自动换弹（2026-12-09 追加）
+
+1. **F1 牵引 5 滑条上限放大**（owner: "新增的5滑条上限值设置大一点"）：强度 `0→4`（原 1.5）、
+   起跟 `40 m`、最大平移 `60 m`、牵引抬升 `30 m`、跟随速率 `40`。默认值不变（0.55/3/10/1.6/7），
+   已存的旧值原样有效。另：`panFollow=0` 时不再跑 PASS 1 的地面 march（直接把人身上的
+   pan 缓回 0），省一趟射线。
+2. **后退减速取消**（owner: "玩家后退时移动速度减半的设定暂时取消"）：`BACKPEDAL_FACTOR`
+   0.5 → **1**。整套机制（`backpedalFactor` + `stepPlayer` 的 `* backMul`）保留，恢复只是改一个数。
+   客户端预测与服务端权威都走 `stepPlayer`，所以不会出现位置回拉。实测 `probe-backpedal`
+   倒走/正走比 **1.002**（原 0.5 ±0.06）；纯 node 表：走倒 1.80、冲刺倒 5.40、ADS 倒 1.00、
+   举枪倒 1.80（后两者是 ADS/举枪的速度上限，不是后退税）。
+3. **空弹匣自动换弹**（owner: "武器弹量到0的时候好像不会自动换弹"）：根因在**服务端**——
+   自动换弹原先只有两条路：①空弹匣还在送 `shot` 报告（`player.ammo <= 0 → startReload`），
+   ②客户端 `fire && magServer <= 0` 的电平。所以"打完最后一发就松扳机"时两条都不成立，
+   枪直接卡死在 0 发；客户端 0.5 s 前预测出的 `reloading` 又被下一包 `ammo`（rl:0）按掉。
+   修法：服务端在**最后一发扣完的同一 tick** `if (player.ammo <= 0) startReload(entry)`。
+   `startReload` 自带守卫（备弹为 0 / 换枪窗口内 直接返回），不会凭空生弹或抢换枪的手。
+   新增探针 `tools/probe-auto-reload.mjs`（两轮打完→**松手**→看换弹条→回满→备弹 −满匣→再能开火）**13/13 PASS**，
+   实测松开后 **31 ms** 出换弹条、2.1 s 回满 30 发。
+
+- **验收**：`tsc` 0 error · `node --check src/server/index.mjs` ok · bundle `index-Dg8fpRBY.js` ·
+  8791 PID 24500 · `probe-topdown` **41/41**（连跑绿；见下"探针坑"）· `probe-auto-reload` 13/13 ·
+  `probe-backpedal` PASS。
+- **探针坑（本轮修的三处）**：①4g 前的 pointer lock 未释放会让 `page.mouse.move` 读到冻结
+  clientX（600 px 偏）→ 先等 `controls.locked === false`；②4e/4f 的右键切换偶发"少一次点击"
+  （被 pointer-lock 过渡吞掉，表现为 4e pinT=1.000 且 4f 两次点击错位）→ 点击后等
+  **效果**（`aiming === true`，2.5 s 上限）再量，并把 `window.__blurs` 打进失败信息；
+  ③4b 圈半径在用户的 `pitch 50 / fov 40`（`debug-settings.json` 里他自己存的）下距离被压缩，
+  3×150 ms 取样只覆盖呼吸周期的一个相位 → 改 5×800 ms 覆盖大半个 4 s 周期，gap× 1.22 → 1.42。
+
+### P417c — 俯视牵引在远处"鬼畜"（2026-12-09 追加，owner: "准星指向远处时这个相机偏移功能会鬼畜"）
+
+- **根因是极限环，不是噪声**：`stepTopDownPan` 每帧朝目标缓动（+11 %/frame），
+  `clampPanToFrame` 紧接着把 `pan.x/z/lift` **硬乘 0.7**（−30 %）。两者方向相反且**同帧都执行**，
+  于是只要准星指向远处（pan 顶到上限、玩家贴到画面边缘、clamp 每帧都咬）就形成 4-6 帧一周期、
+  振幅约 1.8 m 的相机来回 —— 就是"鬼畜"。
+- **修法：clamp 改调"上限"而不是"位置"**。`TdPan` 新增 `limit`（0..1，相对 `panMaxM` 的可用比例）
+  与 `goalX/goalZ`（本帧缓动目标，clamp 需要的是"将要去哪"的方向）。
+  `stepTopDownPan` 用 `panMaxM × limit` 当上限 → 目标与 clamp 同向，不再对抗；
+  朝缩小方向用 **3× 缓动**（~40 ms 回到框内），朝外仍是 `panRate`。
+- **可行性用二分求**，不再 0.7× 循环：沿 `goal` 方向对 `fraction ∈ [0, limit]` 二分 12 次
+  （`topDownProject` 同一解析基，玩家 ndc 随平移单调），一次收敛到 ~0.02 % 的精确上限；
+  不再有"每帧砍一刀导致过冲"。
+- **恢复带双保险**：①clamp 咬后 0.2 s 冷却；②只有实测牵引已缩到**当前上限的 40 % 以下**
+  （玩家确实在看近处）才以 4/s 把 `limit` 补回 1。用全量 `panMaxM` 的 40 % 会失效——
+  上限被压小后该条件恒真 → 相机会在边缘缓慢呼吸。另设 `limit ≥ 0.5 m 等值` 下限，
+  避免上限归零后恢复条件 `curLen < 0` 永假、功能粘死。
+- **状态**：`xhair.td.panLimit` 暴露上限（探针读）。F1 滑条语义/默认值不变，用户的旧值照用。
+- **验收**：`tsc` 0 error · bundle `index-DZ3_1Dyf.js` · 8791 PID 10236 ·
+  `HEADED=1 node tools/run-probe.mjs 420 node tools/probe-topdown.mjs` **44/44 PASS**。
+  新增 3 项：远处停住时**最差逐帧位移 0.000 m / 末 0.8 s 漂移 0.00 m**（旧实现约 1.8 m 振幅）、
+  牵引全程玩家 ndc ≤ 0.60（框内）、**画面最上沿**（射线近水平、`rayGround` 可能打空）
+  同样 0.000 m 稳定。`probe-topdown` 其余用例全绿。
+
+## P419 — 攻击移动目标、围攻收口、跑步概率（2026-12-10）
+
+owner 三条：「丧尸攻击移动中的玩家经常 miss，有什么解决方案？围攻时玩家理应被堵住无法逃脱，
+但操作移动还是容易卡位逃脱出去；稍微减少丧尸触发跑步的概率」。
+
+### 1. 攻击 miss：根因是"单 tick + 原地挥"
+
+命中帧是 clip 的 32%（1.8/2.5/3.4 s → **0.58–1.09 s**），旧实现只在那一 tick 用
+`clawConnects` 测一次，尸体全程钉在原地。玩家 1.8 m/s 后退 1–2 m，1.45 m 的命中环
+必然落空；所以"经常 miss"不是概率问题，是运动学必然。
+
+修法两件，互相补：
+- **前冲**：`lungeEnemy()` 在锁窗内沿触发时冻结的方向走，`ENEMY_ATTACK_LUNGE_SPEED=2.4 m/s`，
+  上限 `ENEMY_ATTACK_LUNGE_MAX=1.8 m`，到 `玩家半径+丧尸体半径+0.02` 停住。方向随 yaw 一起
+  在起手时锁死，所以横移仍能躲；1.8 m 的位移刚好追回走路目标的 1–2 m 后退。
+- **命中窗口**：`pendingMobHits` 条目改成 `{ at, until }`，`until = at + 0.12 s`（≈4 tick）。
+  命中帧没中会继续测；命中/过期才移除。既不是"只测一帧"，也不是"整段前摇都能中"。
+
+平衡断言（探针）：走路目标被追到并 `clawConnects`；**冲刺 4 m/s 仍能跑出**（命中窗口关闭时
+距离 3.7 m+）；前冲位移严格 ≤1.8 m。
+
+### 2. 围攻逃脱：间距 + 扫掠
+
+- `ENEMY_SEPARATION` **1.6 → 1.2**。玩家通过两尸之间需要 `2×(0.35+0.4)=1.5 m`；
+  1.6 的间距意味着**每个缝都是合法门**。1.2 时缝差 0.3 m，环真正闭合；两具 0.4 m 身体
+  仍留 0.4 m 空，不会叠成一坨。
+- `sweepBlockMobs(x0,z0,x1,z1,y,mobs)`：在 `stepPlayer` 提交位移**之前**做线段 vs 扩大圆
+  （半径 0.35+0.4）第一次求交，截停后把剩余位移投影到切线（最多 3 次接触）。
+  旧 `blockOutOfMobs` 只看终点，斜着一步落到环外就会被"推"到环外——这就是卡位逃脱；
+  扫掠把这一步在接触点拦住。最后仍跑 `blockOutOfMobs` 兜底（起点已重叠/推到墙里）。
+
+探针：8 尸 1.2 m 环，向 +x 走 4 s，最终半径 **<0.6 m**（没出去）；1.4 m→3.2 m 的长步
+在尸体前 **0.75 m** 被截停，不穿人；单尸斜走仍能滑过去（不是把人粘死）。
+
+### 3. 跑步概率：独立掷骰 32%
+
+旧逻辑 `e.quickGait && d < 12` —— 45% 的快走 body 全部会冲刺。直接降 `quickGait` 会把
+"标准走路"也变成慢走，不是 owner 要的。新增：
+`enemyCanSprint(id) = idNoise(id ^ 0x27d4eb2d, 9) < 0.32`。
+`stepEnemy` 与 `enemyMotion().sprint` 共用它，出生冲刺 12% 不变。
+实测 0..9999：sprint **32.0%** / quickGait **45.0%** / born **12.0%**，三者独立。
+
+### 验收
+
+- `npx tsc --noEmit` **0 error**；`node --check src/server/index.mjs` OK；
+  `npm run build` OK → bundle `index-pJVDH0FN.js`。
+- `probe-player-hitbox` **24/24**；`probe-enemy-zones` **25/25**；
+  `probe-player-block` **18/18**（含 P418 的滑块项 + 本次 5 项）。
+- 8240 `build_restart` 重启 8791（PID 16360），启动段
+  `tick failed / ReferenceError / TypeError = 0`，`[hitcaps] loaded 3 variants x 17 clips` 正常。
+
+**手感调参**（都在 `shared/enemies.js`）：前冲太猛 → `ENEMY_ATTACK_LUNGE_MAX` 1.8→1.4；
+还是打不到 → `ENEMY_ATTACK_HIT_GRACE` 0.12→0.18；围得太死 → `ENEMY_SEPARATION` 1.2→1.3；
+跑步还是多 → `ENEMY_SPRINT_SHARE` 0.32→0.26。
+
+---
+
+## P420 — 尸体：两层（远景瘫倒 + 近景真物理），停留 15 s（2026-12-10）
+
+owner：**"我想加入布娃娃效果，有什么方案建议？"** → 方案对比后 → **"先做 C（以后可能做 D）；尸体停留 15 秒"**。
+
+C 的定义（先说清，避免"说布娃娃结果给了个盒子"）：
+
+- **远景层**：所有尸体继续留在 instanced 管线里播 death clip，额外按 id 抽一个 ±70° 的
+  **倒地朝向**（`ENEMY_FALL_YAW_SPREAD` / `ENEMY_FALL_SECONDS`，`enemyFleet.writeSlot()` 的
+  `drawYaw`）。**0 额外 draw**，1024 具全开。解决"一堆尸体全朝同一方向倒"。
+- **近景层**：最多 **12 具**（`RAGDOLL_MAX`）被**挖出 instanced 管线**，换成独立 `SkinnedMesh`
+  （`client/ragdoll.ts`），由 `shared/ragdoll.js` 的**带接触点刚体**驱动：位置 + 四元数 + 线速度
+  + 角速度，5 个球接触点贴地形。**能**：再打一枪会转/会滑/会翻、顺坡停住、不悬空不埋地。
+  **不能**：躯干停了手臂还在甩 —— 那是关节求解器（D）的事，接缝是 `contacts` 表。
+
+为什么不直接上关节链：共享 boneTex 是"clip × 身体"的表，**没有逐尸自由度**；关节链要每帧
+重走 `framePose` + 重传 54~71 根骨的 skin 矩阵 ×12 具，而整座岛其他丧尸是一次纹理采样。
+
+### 改动
+
+| 文件 | 内容 |
+|---|---|
+| `src/shared/enemies.js` | `ENEMY_CORPSE_SECONDS` **2.5 → 15**；新增 `ENEMY_FALL_YAW_SPREAD=1.22`、`ENEMY_FALL_SECONDS=1.1` |
+| `src/shared/ragdoll.js`（新） | 刚体 + 接触点求解：`makeBody/stepBody/applyImpulse/penetration/clearance`，零 three 依赖 |
+| `src/client/ragdoll.ts`（新） | `RagdollField`：克隆骨骼 + 独立 SkinnedMesh + 姿势冻结 + 物理 + 15 s 回收 |
+| `src/client/enemyFleet.ts` | `onCorpse` 回调、`setGhost`、`ragdollSource`、`poseMatrices`、`ghost` 字段、死亡倒向、`Assets.scene/skeleton/motionRowBase/Count` |
+| `src/game/TerrafrontGame.ts` | 建 `RagdollField`、每帧 `update`、`onMobHit` 里施加冲量、`__tf.ragdolls`（含 `demo(n)`） |
+| `tools/death-pose.mjs`（新） | 量三身 ×2 段 death 末帧的关节/包围盒，`CONTACT_POINTS` 与 `CENTROID_FRACTION` 的依据 |
+| `tools/probe-ragdoll.mjs`（新） | 15 项纯数学 |
+
+### 三个真坑（都踩过）
+
+1. **接触点必须来自"躺着的"身体**。第一版用站立布局（头/手/脚有 y 分层），结果尸体悬空/埋半米：
+   mesh 原点是**站立脚底平面**，而躺下的轮廓在它上面 ~0.48h。`tools/death-pose.mjs` 量出
+   躺姿沿 ±Z 展开、竖直只有 0.3 m，于是改成质心平面上的环 + `r=0.15h` 半厚度 + `centroid=0.48h`。
+2. **`bindMode` 必须 `'detached'`**。three 默认 `attached` 每帧重算 `bindMatrixInverse = matrixWorld⁻¹`，
+   模型矩阵随之自我抵消 —— 骨骼姿势正确但**整具尸体钉在世界原点**，物理推不动。
+3. **`contacts` 里的 `z` 缺省 = NaN 毒**。`{x,y,r}` 的写法让 `qrotate` 收到 `vz=undefined`，
+   整个求解器算出 `-Infinity` 穿透、尸体永不落地。`makeBody` 现在规范化补 `z:0`。
+
+次要：`ghost` 与 `hide` **必须分开**（`hide` 每帧可能被俯视遮挡重写，会把这具尸体"复活"成两个）；
+覆盖 `skeleton.update` 后**要自己置 `boneTexture.needsUpdate`**；独立 mesh 的缩放要复现
+`(skinned*uScale+uOffset)*bodyScale`（`inner.scale` + `inner.position`）。
+
+### 验收
+
+- `npx tsc --noEmit` **0 error**；`node --check src/server/index.mjs` OK；
+  `npm run build` OK → bundle `index-NfJ2JM2p.js`。
+- `probe-ragdoll` **15/15**（落地停在半厚度 0.002 m、任何一步末尾不穿地、会睡着、睡着零漂移、
+  冲量位移 0.210 m、头端侧向冲量绕竖轴 1.86 rad/s、坡面不穿、12 具 0.007 ms/帧）。
+- 回归：`probe-player-hitbox` **24/24**、`probe-player-block` **18/18**、`probe-enemy-zones` **25/25**。
+- 8240 重启 8791（PID 16032），启动段 `tick failed / ReferenceError / TypeError = 0`。
+- **实机渲染未验证**：本机 headless WebGPU 起不来（`requestAdapter` null；
+  `--use-angle=swiftshader` 只够 WebGL，Vulkan-swiftshader 参数也不够）。
+  `tools/probe-ragdoll-live.mjs` 已写好，会在有 GPU 的机器上跑；实机入口
+  `__tf.ragdolls.demo(6)` → `__tf.ragdolls.stats`。
+
+### 调参
+
+`RAGDOLL_GRAVITY=-19`（9.81 像慢动作）、`RAGDOLL_FRICTION=3.2`（6.5 时每枪都像打沙子）、
+`RAGDOLL_MAX=12`、`ENEMY_FALL_YAW_SPREAD=1.22`、`ENEMY_CORPSE_SECONDS=15`。
+整层关掉：`__tf.ragdolls.field.enabled = false`（退回纯 A）。
+
+---
+
+## P421 — 布娃娃的三个实机 bug（方向反 / 看不到 / 又站起来）
+
+owner 实机反馈：「打死的丧尸突然方向变反了然后播放死亡动画了，没看出布娃娃效果，并且倒地的尸体突然又站起来了」。
+三条都是代码级根因，不是参数问题。
+
+### 1. 方向变反 —— 独立 mesh 少了 180°
+
+`EnemyFleet.skinnedPosition` 里 `yaw = aXform.w + Math.PI`（rig 朝 +Z、游戏 yaw 0 朝 -Z）。
+`ragdoll.ts` 的 SkinnedMesh 走 three 自己的 object matrix，**没有这个修正**，于是尸体一交接就整具反向。
+修：`MESH_YAW_OFFSET = Math.PI`，`makeBody({ yaw: yaw + PI })` + `root.quaternion` 同值；
+杠杆臂（`leverZ`）是 body-local，`applyImpulse` 内部会乘 `b.q`，不用另改。
+
+### 2. 倒地的尸体又站起来 —— one-shot clip 被 P412 的 wrap 卷回第 0 帧
+
+P412 的「按该 clip 长度回绕」是为 locomotion 写的，实际对所有 clip 生效：
+`if (wrapLen > 0 && clipT > wrapLen*4) clipT -= wrapLen*floor(clipT/wrapLen)`。
+death clip 1.8 / 3.4 s → 阈值 7.2 / 13.6 s，**15 s 的尸体必然踩到**，而 death clip 的第 0 帧是站着的。
+修：`motionOneShot[clip] === true` 时只钳位到 `len`（末帧 = 躺姿），只有 loop 才 wrap。
+这也是"看不出布娃娃"的一半原因 —— 大多数尸体根本没进近景层，只吃远景那套，然后原地复活。
+
+### 3. 致命那一枪的冲量被丢掉
+
+`mobHit` 在 hp 归零的 tick 就到，但带 `alive:0` 的交接行要等**下一帧快照**。`hit()` 里
+`byMob.get(id)` 那时是 undefined，直接 return —— 最该生效的一下丢弃，每具尸体都只是重放作者动画。
+修：`pending` 缓冲（≤0.5 s、上限 32 条），`spawn()` 领尸体时补冲量；补的时机 `state` 仍是 `fall`，
+所以不提前结束 collapse，`freeze` 一开步就沿弹道滑/转出去。
+
+### 4. 12 个槽被远处尸体吃光
+
+服务端对 `ENEMY_NEAR_RADIUS`（150 m）内的尸体都发全行，客户端每次死亡都抢槽 →
+槽位常年是 100 m 外的尸体，脚边那具退回 instanced。修：`RAGDOLL_NEAR_M = 35` 之外不抢槽
+（`attach(fleet, () => camera.position)`）。
+
+附带两条：
+- `release(c, restoreGhost)`：自然过期**不复原** ghost（否则 mesh 消失的同一帧 instanced 版又画出来，
+  看起来就是"尸体站起来"）；只有槽位抢占才复原（年轻尸体不能凭空消失）。
+- 槽位复用时 `s.ghost = 1` 必须重置（`s.hide = 1` 旁边），否则新丧尸继承 `ghost=0` = 隐形。
+  这是 P421 引入 `restoreGhost=false` 的必然配套，漏了就是一整批看不见的丧尸。
+
+### 验证
+
+- `tsc --noEmit` 0 error；`npm run build` OK（`index-kq7nXvby.js`）。
+- `probe-ragdoll` **15/15**（离线物理不变）、回归 `probe-player-hitbox` **24/24**、
+  `probe-player-block` **18/18**、`probe-enemy-zones` **25/25**。
+- 本轮无服务端改动，不需要重启 8791。**实机渲染仍需 owner 验**（本机 headless WebGPU 起不来）。
+
+### 调参
+
+`__tf.ragdolls.impulse = 40`（每颗弹丸 kg·m/s，默认 9）、`RAGDOLL_NEAR_M=35`（近景门槛）、
+`RAGDOLL_MAX=12`、`ENEMY_CORPSE_SECONDS=15`。
+
+---
+
+## P422 — 近景尸体升级为真布娃娃：Rapier 关节链（D 版）
+
+owner 对 P421 的实机结论仍是「还是在播放死亡动画，没有布娃娃效果，尸体还是会变回站立姿态，
+等了两三秒才消失」。先用有界面 Chrome 实机探针（`probe-corpse-live.mjs`，真开一枪）取证：
+近景层确实接管、one-shot 不再卷回、尸体活满 15 s —— 但**单刚体天生播不出软倒**：骨骼冻结在
+death clip 末帧，动画放完就静止。这是 B 层的设计上限，不是 bug。owner 拍板按上轮建议做 D
+（Rapier 路线，先移植官方 demo 思路）。
+
+### 实现
+
+- **依赖**：`@dimforge/rapier3d-compat@0.21.0`（WASM 内联，Node 可跑 → 离线探针跑真求解器）。
+  build 5.85 MB / gzip 2.12 MB（+1.4 MB）。
+- **`src/shared/ragdollRig.js`（新，纯矩阵零依赖）**：死亡帧（death clip 第 0 帧 = 站姿）的
+  骨骼世界矩阵 → 18 胶囊刚体（与 `hitcaps.bin`/`ENEMY_HIT_CAPSULE_SPEC` 同表，物理形状=打击盒）
+  → 球关节接子胶囊近端 → **每根骨**（含无胶囊的手指/锁骨）刚性挂最近祖先胶囊。
+  头部 ball 单独一条关节挂颈胶囊。塌陷本身交给物理，不再播作者动画。
+- **`src/client/ragdoll.ts` 重写**：`RagdollField` 持一个 Rapier World；spawn 时
+  `poseMatrices(kind, clip, 0)` 取死亡姿势 → 装配 → 建刚体/关节 → **7 m 半径 trimesh 地形贴片**
+  （步距 0.45 m，`heightAt`）→ 每帧 `writePose` 回写 skin 矩阵。骨骼姿势从求解器来，
+  `Skeleton.update` 覆盖为空 + 手动 `boneTexture.needsUpdate`。
+- **`enemyFleet.ts`**：`Assets` 增 `bindWorld`（bind 世界矩阵）/`boneParent`/`rig`；
+  `poseMatrices(kind, clip, time, out)` 直接拷烘焙行；`ragdollSource(kind)`。
+- **冲量**：沿用 P421 的 `pending` 缓冲 + `applyImpulseAtPoint`（zoneBody 按解析后 spec 选胶囊）。
+- 旧 `src/shared/ragdoll.js`（单刚体）删除，引用 grep 清零；`probe-ragdoll.mjs` 重写。
+
+### 本轮抓到的真 bug（探针钉死）
+
+1. **IBM 方向**：烘焙行是 `boneWorld·bindWorld⁻¹`（zombiePose Wheel 3），装配端
+   `M·bindWorld = boneWorld`（还原，对）；回写端 skin 需要 `boneWorld·bindWorld⁻¹`，
+   第一版写成 `offset·bindWorld` → t=0 时 `boneMat = M·bindWorld²` ≠ M，第一帧姿势就坏。
+   修：KindCache 预存 `ibm = bindWorld.map(invert)`，`c.m[i] = offset·ibm`。
+2. **zoneBody 错位**：按 SPEC 表位置索引，但 spec 解析 `from<0` 会 `continue` 跳过 →
+   rig 索引与表索引错位。修：按解析后的 spec（id 定 head/chest，四肢取第一个 zone===2）。
+
+### 验证
+
+- `probe-ragdoll.mjs`（重写，**16/16**）：
+  - A 纯数学：胶囊轴复现骨段 0.0001 mm、关节锚点世界重合 0.0001 mm、
+    **boneWorld = bodyWorld·offset 全骨成立**、1.12 缩放骨架四元数单位长。
+  - B 真 Rapier（Node）：站姿倒下**躺平**（|up.y|=0.10）、关节最大拉伸 8.7 mm、不沉地
+    （最低 y 0.053）、13/13 静止、60 kg·m/s 推 0.113 m 不炸链、**12 具 0.85 ms/帧**。
+- 回归：`probe-player-hitbox` 24/24、`probe-player-block` 18/18、`probe-enemy-zones` 25/25。
+- `tsc --noEmit` 0 error；`npm run build` OK（`index-peA1Xzos.js`）。
+- 无服务端改动，不需重启 8791；刷新页面即用新包。**实机渲染待 owner 验**
+  （`__tf.ragdolls.demo(6)` / `.stats` / `.impulse` / `.field.enabled=false`）。
+
+### 调参
+
+`src/shared/ragdollRig.js`：`RAGDOLL_MAX=12`、`RAGDOLL_GRAVITY=-19`、`RAGDOLL_LINEAR_DAMP=0.35`、
+`RAGDOLL_ANGULAR_DAMP=0.9`、`RAGDOLL_MASS=72`、`RAGDOLL_SOLVER_ITERS=8`；
+`src/client/ragdoll.ts`：`RAGDOLL_NEAR_M=35`、`GROUND_HALF_M=7`、`SLOTS_PER_BODY=4`；
+`__tf.ragdolls.impulse`（每弹丸 kg·m/s，默认 9，实时生效）。
+
+## P423 — 打死丧尸"直接消失"：近景尸体从未被摆到死亡点
+
+owner：「laas 的布娃娃系统没做好，现在打死丧尸模型会直接消失」。有界面 Chrome 实机取证
+（`probe-corpse-live.mjs` + 一批临时探针），四个独立缺陷，**第一条就是"消失"的全部原因**。
+
+### 1. 致命：`spawn()` 从未设置 `root` 的位置和朝向
+
+`K = inv(pn)` 把尸体的位置 + 朝向（含 `MESH_YAW_OFFSET`）从 skin 行里折叠掉了，注释写着
+"由 root 补回"——但 `root.position` 一直是 `(0,0,0)`。所以**每一具近景尸体都画在世界原点**，
+而它的物理胶囊在死亡点：实测 `root.position=[0,0,0]`、`bodies` 中心 `[-218.6, 202.8, 65.3]`，
+相距 300 m 以上。玩家看到的就是"打死的瞬间模型没了"。
+
+修：`spawn` 里 `root.position.set(x,y,z)` + `root.quaternion = rotY(yaw + PI)`。`K` 不变。
+
+**为什么三个探针都没抓到**：`probe-corpse-live` 断言的是 `root.visible / extent / age`，
+`extent` 用 `mesh.matrixWorld` 只量跨度、不量位置；离线 `probe-ragdoll` 全部是相对数学。
+教训：**尸体类验收必须断言绝对世界位置**（`root.position` ≈ 物理胶囊中心），不能只断言可见/大小。
+
+### 2. `claim()` 先抢活尸体、后查池容量 → 每种身体永远只有一具 ragdoll
+
+旧代码在遍历到第一个同 kind 的活尸体时立刻 `release(victim)`，`held >= SLOTS_PER_BODY`
+的判断永远走不到。实测 `__tf.ragdolls.demo(6)`（每种两具）只产生 **3 具** active。
+观感：打死同种第二只时，第一具布娃娃凭空消失。
+修：先收集同 kind 的活尸体，**`mine.length < SLOTS_PER_BODY` 时新建**，满了才回收最老的。
+
+### 3. 骨骼矩阵直写改回 three 的原生路径
+
+`(skeleton as any).update = () => {}` + 手写 `bones[].boneMatrices` 在这个 three 版本
+（r184，`SkinningNode` 用 `referenceBuffer('skeleton.boneMatrices')`）不可靠。
+改成：**每帧写 `bones[i].matrixWorld`，然后调原生 `skeleton.update()`**；
+`Skeleton` 的 `boneInverses` 用 `bindWorld⁻¹`（`KindCache.ibm`），于是
+`boneWorld · bindWorld⁻¹` 正好还原烘焙行。骨骼**不挂进场景树**（否则 `updateMatrixWorld`
+会用 bind pose 覆盖）。`m[i]` 从 `offset·ibm` 改成 `offset`（世界空间 body→bone），
+无胶囊骨用 `pn · skin行 · bindWorld`。
+
+### 4. 布娃娃蜷成一团（观感）
+
+Rapier 的 spherical joint **没有角度限制**（JS API 无 cone/twist limit），
+`GRAVITY=-19` 下 1.83 m 骨架 6 s 内缩到 **1.12 m**、高 0.52 m —— 一坨球，掉进草丛几乎看不见。
+- `RAGDOLL_GRAVITY -19 → -12`、`LINEAR_DAMP 0.35 → 0.6`、`ANGULAR_DAMP 0.9 → 2.2`；
+- 新增 `RAGDOLL_POSE_STIFFNESS = 14`：`update()` 在 `world.step()` 之前对每个关节施加
+  朝"死亡时的相对旋转"的扭矩冲量（`qRel0` 在装配时记录）。实测 6 s 后
+  man **1.54 m / 高 0.53 m**（旧 1.12 / 0.52），形状是趴着的人而不是球。
+  冲量用 `wakeUp=false`（`true` 会让 12 具尸体永不入睡，`asleep` 恒 0）。
+
+### 5. 顺带
+
+`__tf.ragdolls.demo()` 写死 `scale=1`，而 woman_a 的资产 bind 只有 0.688 m
+（靠 `enemyBodyScale(id)` 放大到 1.6-1.7）→ demo 造出来的女尸只有 0.7 m。改成真实
+`enemyBodyScale(id)`。`probe-corpse-live` 的第三人称截图一直被开始遮罩挡住，加
+`#overlay` 隐藏（这就是 P421 那张"看不出布娃娃"的截图里其实是一张菜单卡）。
+
+### 验证
+
+- 实机 `probe-corpse-live` **7/7**：`rootY` 从 0 变成死亡点高度 220.2/237.8，
+  `extent` 1.33→0.4~0.53（躺平），存活 14 s，服务端 16 s 删行。
+- 悬空验收（临时探针，已删）：把一具尸体放在镜头前 8 m / 高 2 m，画面清楚看到
+  **展开的人形**（P423 前是同位置一团/根本不可见）。
+- `probe-ragdoll`（离线）16/16：关节最大拉伸 8.6 mm、`|up.y|` 0.10→0.46、12 具 0.88 ms/帧。
+- tsc 0、build `index-BpCLt0g9.js`；无服务端改动（刷新页面即用）。
+
+### 调参
+
+`RAGDOLL_GRAVITY=-12`、`RAGDOLL_LINEAR_DAMP=0.6`、`RAGDOLL_ANGULAR_DAMP=2.2`、
+`RAGDOLL_POSE_STIFFNESS=14`（0 = 关掉姿态约束）、`RAGDOLL_MASS=72`、`RAGDOLL_SOLVER_ITERS=8`。
+
+## P424 — 布娃娃落地后鬼畜
+
+owner：布娃娃掉地上后现在会鬼畜。不是"看不见"，是**动起来不像尸体**。
+
+### 病因（分层，全部实测）
+
+1. **P423 的姿态弹簧本身就是抖源**。`RAGDOLL_POSE_STIFFNESS=14` N·m/rad 对每个关节
+   一视同仁：0.4 kg 的手和 20 kg 的躯干拿到同样的力矩冲量，而手上的胶囊主惯量只有
+   0.0012 kg·m²（绕自身长轴）——每帧 Δω 冲到 3.5 rad/s，实测**骨骼每帧位移 368 mm、
+   自旋 78 rad/s**。offline 探针 `probe-ragdoll-jitter.mjs` 用 A/B 复现并量化。
+   → 换成**按惯量缩放、临界阻尼**的 PD（`poseTorque`，`shared/ragdollRig.js` 纯函数，
+   客户端和探针同一个函数）：力矩 = I·(ω²·角误差 − 2ω·相对角速度)，
+   **`I` 取最小主惯量**（薄的轴一旦过驱动就自旋）；冲量在父子两侧等值反向。
+   实测 368 → **0.00 mm/帧**。
+2. **可变步长**。`world.timestep = clamp(dt)` 每帧不同，同一条静止链抖动是定步长的
+   6 倍（13.8 vs 2.3 mm/帧）。→ 固定 1/60 + 累加器，最多补 3 步（掉帧就让尸体慢放）。
+3. **真实地形上的链条永远不睡**。12 s 后 0/18 asleep，残余 5-8 cm/s 的爬行（把弹簧
+   关掉也一样 → 是接触求解器，不是弹簧）。→ **settle latch**：全体线速度 < 0.10 m/s
+   且角速度 < 16 rad/s（绕自身长轴的胶囊自旋肉眼不可见，之前卡 0.9 让 latch 永不触发）
+   持续 0.45 s 就手动 `sleep()`；再加**贴地兜底**：年龄 > 6 s 且最低点离地 < 1 m
+   就强制冻结（不冻结正在掉下悬崖的）。
+4. **出生即冻结 → 50-85 m 爆炸（最坑）**。刚 spawn 的链条是静止的，"安静 0.4 s"
+   立刻成立 → latch 在出生帧就触发，`c.slept=true` 之后 `settle`/`stabilize`/**刹车**
+   全部短路；随后地面穿透把整条链唤醒并炸开，**一路没有任何速度被记录到**
+   （`lastBlowup` 一直是 null，因为刹车被 `slept` 跳过了）。
+   → `RAGDOLL_SETTLE_MIN_AGE=1`（1 s 内不许判settle）；刹车**不受 `slept` 约束**；
+   `freeze()` 先把线/角速度清零再 sleep（否则醒来还是那个速度）。
+5. **按最高地形出生**。死亡点是斜坡时，站立死亡姿势的肩膀/髋会生在坡里，求解器的
+   穿透修正直接把链撕开。→ 出生高度取脚下 ±0.7 m **网格最高点** + 0.15 m。
+6. **物理半径不能缩**。试过 0.65×（想减少互相嵌入），结果四肢互不接触、没有东西
+   把腿撑开，尸体缩成 0.6 m 的球（P423 的老毛病）。→ 保持 1.0×（=命中胶囊），
+   `RAGDOLL_PHYS_RADIUS` 留作旋钮并写明这个权衡。
+7. 副作用修正：`onCorpse` 无击杀冲量时给胸一个确定性侧推 `topple()`（14 N·s，方向由
+   `idNoise` 定），否则尸体原地跪下成一堆；摩擦 0.85→1.2（30-40° 斜坡上会一直滑）。
+
+### 验证
+
+- 实机 `probe-corpse-live`（新增 jitter 测量）：连续 4 次 **0.00 mm/帧、18/18 asleep**，
+  span 1.27 / 1.01 / 1.30 / 1.36 m（1.7 m 尸体躺开），无爆炸。修前 4-7 mm/帧、
+  0/18 asleep、偶发 50-85 m 爆炸。
+- 离线 `probe-ragdoll-jitter.mjs` 9/9：P423 弹簧 367.98 mm/帧 vs 现方案 0.000；
+  变步长 3.66 vs 定步长 0.00；latch 后 13/13 asleep；摊开 1.39 m（limp 1.24）。
+- 离线 `probe-ragdoll.mjs` 16/16 无回归；tsc 0；build `index-SE-xSwkn.js`；无服务端改动。
+
+### 旋钮
+
+`RAGDOLL_POSE_OMEGA=4`（rad/s，目标角频率；`field.poseScale` 现场倍乘，0=关）、
+`RAGDOLL_STEP=1/60`、`RAGDOLL_SETTLE_LIN=0.10`、`RAGDOLL_SETTLE_ANG=16`、
+`RAGDOLL_SETTLE_HOLD=0.45`、`RAGDOLL_SETTLE_MIN_AGE=1`、`RAGDOLL_FREEZE_AGE=6`、
+`RAGDOLL_FREEZE_LIN=0.35`、`RAGDOLL_MAX_SPEED=8`、`RAGDOLL_SPAWN_LIFT=0.15`、
+`RAGDOLL_PHYS_RADIUS=1`。
+
+## P425 — 死亡瞬间上跳 / 躺下的动作很弱 / 跪着躺不到地上
+
+owner 三连：①「丧尸死亡的时候会往上位移了一下，然后躺下的动作也很弱」；
+②（截图：尸体跪坐、膝弯、躯干直立、双臂外张）「击杀的丧尸经常躺不到地上」；
+③「你有移植这个仓库吗 mattvb91/rapierjs-ragdoll」。
+
+### 病因（四条，按发现顺序）
+
+1. **上跳 = 出生高度取"脚下九宫格最高点 + 0.15 m"**。斜坡上那个最高点比脚下高
+   0.14-0.28 m，尸体出生的第一帧就比远景高出一截，肉眼就是"死亡时往上位移"。
+   → 改成**按自身胶囊足迹贴合**：每个胶囊底 `p.y - (|axis.y|·halfHeight + radius)`
+   与**它自己脚下**的 3×3 地形（step=min(0.3, r+half)）取最小余量 `minSlack`，
+   `dy = RAGDOLL_SPAWN_LIFT(0.05) - minSlack`；再叠一层视觉缓动：`c.py` 是物理高度、
+   `c.dy0 = 远景高度 - 物理高度`，`writePose` 在 `RAGDOLL_HANDOVER_SECONDS(0.3)`
+   内把 `root.position.y` 滑过去。试过把拟合上限压到 5 cm（`RAGDOLL_SPAWN_POP_MAX`）
+   → 斜坡上尸体**陷进地形**（span 0.73 m、整体 0.4 m 在地下），撤销。
+2. **躺不下 = 纯物理永远做不到**。18 个胶囊互相支撑，屈膝后原地"跪住"，实测 4/4
+   在 6 s 后仍 1.14-1.26 m 直立，与 owner 截图的跪坐完全一致。
+   → 改为**动画→物理交接**：前段刚体是 `KinematicPositionBased`，由死亡 clip 每帧
+   `setTranslation/setRotation`（`animStep` ← `poseCapsules`，只算 18 个位姿，不建关节），
+   交接判据用**姿态**不用时间：`animTop(c) < RAGDOLL_HANDOVER_TOP(0.85)`，下限
+   `ANIM_MIN=0.35`，上限 `ANIM_MAX`。交接时把上一帧 `prevP/prevQ` 与当前帧差分出的
+   线速度（夹 `RAGDOLL_MAX_SPEED`）和角速度（`dq` 轴角/dt）一起交给求解器。
+3. **交接后尸体悬空不动（最坑）**：`anim` 变 true 但 top 1.6-1.8 m 一直不变。
+   kinematic 步进过的刚体处于 **sleep**，`setBodyType(Dynamic, false)` 不积分。
+   → `setBodyType(Dynamic, true)` + `setLinvel/setAngvel(..., true)` + 显式 `b.wakeUp()`。
+   （单刚体 `tools/_kintest.mjs` 验证过能落，所以问题在"链 + sleep"而不是 API。）
+4. **弹簧目标 = 死亡 clip 末帧是错的**。clip 靠**整体旋转**把人放倒，各关节**相对**
+   旋转与站姿几乎一样；spherical joint 只感知相对旋转 → 弹簧把尸体按回站姿。
+   → 删掉 `tgt`，改成**落地后锁形** `latchPose()`：把"它自己躺成的相对旋转"记进
+   `qRel0`，只在 `top < RAGDOLL_DOWN_HEIGHT` 或超时才锁，之后只用于防蜷球。
+5. **跪着 = `ANIM_MAX=1.6` 把 2.8 s 的 clip 砍在半途**。实测交接时 `top 1.48 m`（还在
+   踉跄），物理接手的是自由落体 → 18 链落地蜷成一堆（span 0.50 m），这正是 owner 的
+   「躺下的动作也很弱」。→ `ANIM_MAX` 1.6 → **2.4**，让作者动画自己把人送下去
+   （实测交接点 `top 0.73 m`、span 1.46 m，落点 span 1.07-1.48 m）。
+   砍到更晚之所以安全，是因为跪住现在有兜底：
+6. **跪住兜底 `knockOver()`**：`animDone && age > RAGDOLL_KNOCK_AGE(3) && top > 1.15`
+   就把整条链**绕触地点刚性翻滚**（`v = ω × (p - pivot)`，`pivot` 取链中心下方的地形，
+   `ω = 1.3 rad/s` 沿 `idNoise` 抽的方向）。不用冲量：72 kg 的链在胸口给 55 N·s
+   只会滑动或炸开，每个关节都得跟身后的质量较劲；而刚性旋转不动相对关节角，
+   锁过的形状弹簧没得可fight。翻完 `poseLatched=false` 让它在落点重新锁形。
+7. 顺带：`freeze()` 改运动学（`KinematicPositionBased` + `sleep()`），`thaw()` 还原
+   Dynamic 并清零速度 + 唤醒——否则子弹冲量被沉睡的刚体吞掉；`unbury()` 每步把整链
+   抬到"最低胶囊不低于 `heightAt`"（薄 trimesh 对慢速磨穿无效，CCD 只防快穿）。
+
+### 验证
+
+- 实机 `probe-corpse-live`：**14/14 ALL PASS**（此前 `DOWN by three seconds` FAIL）。
+  `pose t=0.8/1.6/3s` = 1.13/0.83/0.80 m above、span 1.27/1.36/1.20 m；settle 后
+  0.00 mm/帧、span 1.24 m；出生两条断言 PASS（`draw y 203.25 vs feet y 203.25`、
+  `eased -0.24 m`）；存活 14.6 s。
+- 姿势探针 `probe-corpse-pose`（`demo(4)` + 截图）：6 s 后 span 1.07-1.48 m、
+  top 0.15-0.33 m、`latched=true`；`handover {clip:9, clipSeconds:2.8, until:2.4,
+  at:1.82, top:0.73, span:1.46}`；截图确认面朝下趴在地上（此前是跪坐）。
+- `probe-ragdoll.mjs` 回归通过，tsc 0，build `index-czHC7gCk.js`。
+
+### 旋钮
+
+`RAGDOLL_ANIM_MAX=2.4`、`RAGDOLL_ANIM_MIN=0.35`、`RAGDOLL_HANDOVER_TOP=0.85`、
+`RAGDOLL_HANDOVER_SECONDS=0.3`（绘制缓动）、`RAGDOLL_SPAWN_LIFT=0.05`、
+`RAGDOLL_KNOCK_AGE=3`、`RAGDOLL_KNOCK_TOP=1.15`、`RAGDOLL_KNOCK_RATE=1.3`、
+`RAGDOLL_POSE_LATCH_AGE=1.1`、`RAGDOLL_DOWN_HEIGHT=1.05`。
+
+### 关于 mattvb91/rapierjs-ragdoll
+
+**没有移植**。该仓库同样是"每骨一刚体 + spherical joint + 每帧写回骨骼"，与本项目
+P422 起的架构一致，没有可借鉴的新机制；且 `@dimforge/rapier3d-compat` 的 spherical
+`JointData` **没有 cone/twist 角度限制**（`setLimits` 只对 prismatic/revolute 生效），
+所以"关节不折叠"这件事两边都得自己用 PD 维持——这也是本项目 `poseTorque` 存在的原因。
+
+## P425.1 — 用 F9 录制器给 owner 出片（探针侧）
+
+owner：「你探针可以用 f9 录制出来给我看吗」。能——F9 录制器是 canvas 级录制
+（`src/client/recorder.ts`，1280×720 MP4 + 游戏混音抽头），监听 window keydown，
+所以探针在真 Chrome 里合成一次 keydown 就能起录，停止后 blob 走 `<a download>`，
+Playwright 的 `download` 事件接住并 `saveAs` 到 `.shots/`。
+
+新增 `tools/probe-corpse-movie.mjs`（`node tools/run-probe.mjs 240 node tools/probe-corpse-movie.mjs`，
+`REC_SECONDS` 控时长）。踩到的四个坑，都是「画面不像」而不是「录不出」：
+
+1. **站位**：`demo()` 原来固定 4.5 m 环，第三人称肩后视角只能看见正前方一具。
+   → `demo(n, radius)` 加可选环半径（QA 钩子，默认值不变），出片用 `demo(4, 2)`。
+2. **机位**：`window.terrafront.setFreeCam` **不在 QA 面**（`defineProperty` 只挑了
+   `game.refs` 的子集），改走 `terrafront.controls.pitch`（可写）测符号——两侧各试
+   0.7 s，看 `camera.position.y` 是否升高，自动选「往下看」的那个符号。
+3. **fov 归 rig**：`camSettings.fov = 70` 设了不生效（P397 的结论再次成立），大俯角
+   把 fov 收窄到只覆盖 6 m 地面 → 四具只剩一具在画。改回近默认 boom 3.4 + 俯角
+   0.3，fov 自然回到 56°，2 m 环刚好全在画。
+4. **`avatar.group.visible=false` 无效**（`player.ts` 每帧 `this.group.visible = this.visible`），
+   要走 `avatar.setVisible(false)`；但那一版录制时长从 8 s 缩到 3.6 s、尸体 age 回到 0.1，
+   判定为副作用，已回退，出片保留玩家做尺度参照。
+
+产物 `.shots/corpse-movie-20261210_153727_terrafront_clip.mp4`：8.5 s / 1280×720 /
+h264+aac / 4.8 MB。画面里 1 具丧尸从站立 → 张臂前扑 → 侧躺落地，其余 3 具在画面边缘外
+（56° fov 在 3 m 处水平只覆盖 ±1.6 m，2 m 环两侧正好出画）；实测 4 具 `top 0.13–0.36 m`、
+`span 1.17–1.60 m`，全部躺平。
+
+## P426 — 重做布娃娃架构：播 clip 的「倒下段」，再整链交给物理
+
+owner 两条：①「好的，重做架构，记得要对齐行业做法」；②「是不是可以不用死亡动画
+引导？直接用被打死时的动画状态？」
+
+### ②的答案：单帧不行，整段也不必
+
+- **「只用被打死那一帧」做不到**。那一帧的姿态就是**站着**的，而布娃娃并不会因为
+  「没有力」而倒下。实测（`POSE_SCALE=0` 关掉一切驱动，`probe-corpse-view`）：
+  纯布娃娃从死亡姿态出生，6 s 后仍站着 —— `up 0.99`、`top 1.18 m`；实机击杀同样
+  关驱动则落在 `0.72 m above、span 0.78 m` 的**一堆**里。**「瘫软」≠「倒下」**：
+  脚掌 1.2 摩擦钉在地上、关节自由，身体只会屈膝蹲住，不会翻过去。
+- **「不用整段 clip」对，而且已经这么做了**。`clipFloor` 用位姿剖面（逐烘焙帧的
+  最高胶囊高度 + 胶囊跨距）自动截出 `[开始倒, 最低帧]`：clip 9 是 `[1.73, 2.53]`，
+  只有 **0.8 s**，前 1.7 s 的踉跄和末帧的「起身」（1.42 m）全部丢掉。
+
+### 试过的四种形态，各自的实测结论
+
+| 形态 | 结果 |
+|---|---|
+| 全 18 胶囊角弹簧（惯量正确、250 rad/s² 封顶） | 胸口 `err 97°` 挂了 8 s，`up` 一直 0.99 |
+| 同上 + 去 twist（改为**轴向**误差） | 仍然不动（`up 0.99`）；但确认了 twist 白吃扭矩 |
+| + 骨盆**位置**驱动 | 骨盆精确到位（误差 0.07 m），朝向纹丝不动（`axisUp 0.98` vs 目标 `-0.14`） |
+| + 骨盆**速度伺服**（`setAngvel` 7 rad/s） | 仍 0.96 |
+| 骨盆 kinematic + 四肢 dynamic | 关节被撕开：`jointGap 0.131`，脚被甩到 16 m/s → `freeze` |
+
+**为什么力学不动它**：站姿布娃娃是一个**三脚架**。双腿几乎是「髋→脚」的直柱，脚
+被 1.2 摩擦钉住，每一牛·米的翻倒力矩都被这根柱子原样顶回接触点。力矩不能把它翻
+倒，只能把它压蹲 —— 就是 owner 说的那堆 `0.72 m / span 0.78`。`probe-torque-kick`
+排除了 API 问题（0.35 N·m·s 能让胸口动，只是远小于自由刚体）。
+
+### 最终形态（= 行业里最朴素的 animation→physics blend）
+
+1. 死亡 clip **不作为骨架播放**，每帧只当作**目标姿态**读出来（每骨世界矩阵 → 每胶囊）；
+2. `clipFloor` 的倒下段里，18 个胶囊全部 `KinematicPositionBased`，以
+   `1.5 m/s` / `2.4 rad/s` 的**限速**追那个姿态（整链一起动，关节永不受力，撕不开）；
+3. 追到位（`age ≥ 窗口` 且每胶囊残差 < 0.12 m / 0.30 rad）就**整链一次性**转
+   `Dynamic` + `wakeUp()`，之后全交给求解器；
+4. 目标姿态每帧先做一次 **`liftTarget()`**：整姿态抬到「没有胶囊在地形里」，否则
+   交接第一帧的解穿透会把肢体甩出去（实机见过 `1.29 m above / 0.00 mm per frame`
+   —— 尸体冻结在半空，看起来正是「躺不到地上」）。
+
+关键前提是 `clipFloor`：**交接发生在身体最低的那一帧**，物理接手时人已经贴地。
+P425 交接在「起身帧」，于是尸体自己撑起来了 —— 错的是**区段**，不是机制。
+
+### 验证
+
+- 实机 `probe-corpse-live`：**14/14 ALL PASS**（连跑 3 次）。`pose t=3s` =
+  `0.28 m above ground`、`span 1.34 m`、`up 0.26`（此前 1.13 m / 1.20 m / 0.41）。
+- `probe-corpse-pose`（`RING=7 demo(4)`）7 s：`top` 0.26/0.23/0.25/0.24 m、
+  `up` 0.22/0.10/0.06/0.24、`span` 1.11–1.57 m，4/4 全部躺平（此前 `up` 0.97–1.0、
+  `top` 0.78–1.10）。
+- 截图 `.shots/chain-3_5s.png`：面朝下趴地、双臂外张、双腿向后伸展。
+- 回归：`probe-ragdoll` 16/16、`probe-ragdoll-jitter` 9/9，tsc 0。
+
+### 旋钮（只剩三个）
+
+`RAGDOLL_DRIVE_ROOT_SPEED=1.5`、`RAGDOLL_DRIVE_ROOT_TURN=2.4`（两者同时决定倒下时长
+≈0.7 s；2.2/3.5 只要 0.4 s，看起来像「被按倒」）、`RAGDOLL_DRIVE_DROP=0.9`
+（`clipFloor` 判定「站着」的高度，会被改自身跨度 30% 截断）。P425 的
+`ANIM_MIN/ANIM_MAX/HANDOVER_TOP/POSE_LATCH_AGE/DOWN_HEIGHT/KNOCK_*` 与 P426 自己的
+`DRIVE_OMEGA/ZETA/MAX_ACC/POS*` 全部删除。
+
+### 已知代价
+
+- 倒下段那 0.7 s 内是 kinematic，**不参与碰撞**：并排的两具尸体会互相穿过去，
+  `demo(4, 4.5)` 挤在一起时偶尔有一具落到别人身上被顶成侧靠（`RING=7` 不复现）。
+  实机尸体分散击杀，不触发。
+- 若出生点上方有树冠/岩石，那段 kinematic 会穿过它。
+
+---
+
+## 2026-12-10 owner 指令：复用优先（BINDING，已写入 AGENT.md §4 红线 10）
+
+- 原话：「交接文档里记录好，以后都用现成的代码，尽量不要手搓，我给你的开源仓库案例先读透，再移植」。
+- 固定流程：列案例 → 通读源码/注释/LICENSE + 写「整搬 vs 不能照抄」清单 → 才动手写代码。
+  不许先手搓一版（P425 四种物理驱动全试过才想起 `mattvb91/rapierjs-ragdoll`，白费一整轮）。
+- 案例登记表（owner 新给的仓库直接追加）：`mattvb91/rapierjs-ragdoll`（布娃娃，**未读未移植**）、
+  `2600th/web-ocean-3d`（`Surf.ts` 已整搬）、`owenyuwono/poseidon`（只调研）、
+  `D:/FastProjects/solar_system_20261119`（planet 已按 RECON 搬）、
+  threejs-biomes/grass/trees/scatter（planet 在用）、上游 `terrafront/src/client/`（光柱已照抄）。
+- 无现成案例才允许自研，必须在 STATUS 写明「查过哪些案例、为何都不适用」。
+
+## P428 — 架构对齐案例的实证：照搬纯 Dynamic 在本工程不成立（诊断，未改产品代码）
+
+owner 选了「架构对齐 `mattvb91/rapierjs-ragdoll`」。重读该仓库 README + `Ragdoll.ts` + `main.ts`
+确认它的机制是：10 个 uniform cuboid、`JointData.spherical` 球铰、全 Dynamic、**在 y=10 生成后
+自由落体**，落地无序化翻倒；骨骼同步用 `targetWorld = bodyQuat × initialBoneWorldQuat`，
+仅 root 骨取刚体位置、子骨保留 rest 偏移。
+
+**本工程 P422 起已经是「每胶囊一刚体 + spherical joint + 每帧写回骨骼」**，骨架拓扑同构，
+没有"换成球铰"这件事可做。真正可直接迁移的是**骨骼同步公式**（当前 `writePose` 用的是死亡帧
+冻结偏移 `c.m[i]`，不是 `bodyQuat × initialBoneWorldQuat`）；不可迁移的是"纯 Dynamic 站立倒下"。
+
+新增 `tools/probe-ragdoll-launch.mjs`（只改运行时 QA 状态，不碰产品代码），三次实测：
+
+| 出生方式 | 结果 (4–5 s) |
+|---|---|
+| 全 Dynamic + 整链腾空 vx=4/vy=2.5 | `up 0.96`、`above 1.08 m`、蹲住不倒 |
+| 全 Dynamic + 胸口高位冲量 40 kg·m/s | `up 0.95`、`span 1.24`、蹲住不倒 |
+| 全 Dynamic + **6 m 自由落体**（完全复刻案例） | `up 0.98`、`span 1.22`、蹲住不倒 |
+
+结论：差异不在关节类型，在**骨骼拓扑**——案例 10 个均匀 cuboid、脚非直柱；本工程 18 胶囊
+来自站立丧尸、髋→脚是近直柱三脚架，1.2 摩擦钉脚，任何冲量/落体都只能压蹲不能翻倒（与 P426
+的 `probe-torque-kick` 一致）。故"照搬案例架构"在本工程物理上被证伪；P426 的 clip 引导段
+（kinematic 播倒下段→整链交接）是这套拓扑下唯一能可靠躺平的机制，予以保留。
+
+**下一步候选**（待 owner 定）：把两处真正偏离案例的地方对齐——① `writePose` 改用案例的
+`bodyQuat × initialBoneWorldQuat` 骨骼同步（解决"像一层皮、没有骨骼感"）；② 引导段从匀速
+`1.5 m/s` 搬运改成重力加速下落（解决"轻飘飘、无下坠"）。
+
+## P429 — 死亡瞬间换 10 刚体骨架：可行性探针通过（诊断，未改产品代码）
+
+owner 问「能不能击杀的瞬间转换成方案 3 的模型」。先澄清：案例里没有专门的布娃娃模型，
+10 个 cuboid 是**隐形碰撞体**，画面仍是同一个 GLB；真正该换的是物理骨架。又重读案例源码，
+确认它**没有 `setCollisionGroups`**（默认自碰撞）、密度 0.16、出生点 y=10。
+
+新增 `tools/probe-ragdoll10.mjs`：从实机抓死亡帧的 54 根骨骼世界矩阵，在 Node 里用 Rapier
+离线搭案例拓扑——**10 cuboid + 9 spherical joint + 全 Dynamic**，无 clip 引导、无 kinematic
+搬运、无蒙皮；量 `up`/`span`/`pvy`/`maxV`/`maxW`。结果：
+
+| 播种方式（自碰撞开，54 骨死亡帧） | 4–7 次重复 |
+|---|---|
+| 零抬升、零冲量（完全站立出生） | 蹲住不倒 `up 0.96`（复现 P428） |
+| 抬升 0.05 m（现有 `RAGDOLL_SPAWN_LIFT`） | 仅 2/4 倒下，不可靠 |
+| 抬升 0.20 m | 仅 1/4 倒下，不可靠 |
+| 抬升 0.05 m + 全链同轴角速度 3 / 6 rad/s | 2/4、2/4 |
+| 抬升 0.05 m + 角速度 8 rad/s | 6/7 |
+| **抬升 0.05 m + 全链同轴角速度 10 rad/s** | **7/7 全部倒下** |
+
+终态（`SPIN=10`）：`up 0.02–0.05`、`span 1.26–1.35`、`maxV/maxW` 归 0（睡稳），
+下坠段 `pvy` 到 −2.4…−2.9 m/s；逐帧 `up` 从 0.99 → 0.96 → 0.93 → 0.90 → 0.80 →
+0.68 → 0.52 → 0.28 → 0.04，约 0.8 s 躺平，**不是瞬倒**，也没有蜷缩或 blow-up。
+角速度绕"垂直于枪口水平方向"的轴、10 个刚体取同一个值，所以关节两端不会被要求追两个运动。
+
+结论：**死亡帧换 10 刚体骨架在物理上可行**，且不需要 clip 搬运段——这比 P426 更接近案例，
+也直接解决"轻飘飘/无下坠"。但仍有两项产品化前置：① 骨骼同步必须换成案例的
+`bodyQuat × initialBoneWorldQuat`，否则仍是"一层皮"；② 54/71 根骨要映射到 10 主刚体
+（其余按最近主刚体刚性跟随），并保留现有 18 胶囊命中盒做补枪映射。
+**P426 仍是当前基线，未改产品代码。** 等 owner 确认后再进实现阶段。
+
+## P430 — 第一项前置：案例式骨骼同步已落地（实测等价，视觉问题不在这一处）
+
+owner 指令「先解决第一项前置」。已在 `src/client/ragdoll.ts` 把 `writePose()` 改成案例的骨骼同步结构，
+**P426 物理链一个参数都没动**：
+
+- `spawn()` 在死亡帧一次性缓存 `q0[i]`（骨骼世界四元数，K-space）和 `qb0[j]`（胶囊世界四元数），
+  与案例的 `initialBoneWorldQuaternions` 对应；
+- 每骨写作 `bodyQuat_now × qb0[j]⁻¹ × q0[i]`，即"骨骼继承刚体相对死亡帧的旋转增量"；
+- 18 根"骨骼即胶囊"的骨继续取刚体位置；其余 36 根跟随骨改为在**父骨 K-space** 中保留死亡帧局部位置，
+  对应案例的 "child bones keep their rest offsets so the skinned mesh isn't stretched"。
+
+`tools/probe-bone-sync.mjs` 对同一帧逐骨比较新旧公式：**最大位置差 0（<1e-6 m）、最大角度差 0.07–0.15°**。
+结论必须如实写明：**这套公式在数学上等价于原来的 `m[i]` 冻结偏移，它本身不会消除"一层皮"**。
+原因是 54 根骨只被 18 个胶囊驱动，每根跟随骨仍只能继承其最近胶囊的朝向，clip 的关节内动作在
+`poseCapsules()` 压成胶囊时已经丢失——这是**驱动骨数量**问题，不是同步公式问题。
+
+曾试 `field.clipSkin = true` 把 clip 的 54 骨局部关节旋转叠加到求解姿态上：按年龄取样会在死亡帧把
+蒙皮瞬间掰到塌陷姿态（实测角差 175°，即 P427 的"瞬倒"回归）；改成按根骨真实下降进度门控后仍有
+40–99° 的早期跳变。**该实验默认关闭**，保留为 QA 开关供后续 A/B，不是交付路径。
+
+验收：tsc 0；`npm run build` + 8240 重启；`probe-corpse-live` 14/14、`probe-ragdoll` 16/16、
+`probe-ragdoll-jitter` 9/9；无 blow-up/freeze。P426 仍是交付基线。
+
+**下一项前置（真正动视觉）**：把 18 胶囊驱动骨扩到案例式的主骨数量（或死亡帧直接换 10 刚体 rig），
+让手指/锁骨/脚趾之外的每一步关节都有自己的朝向来源；P429 已证明 10 刚体 + 5 cm 抬升 +
+10 rad/s 共享角速度可 7/7 躺平。
+
+## P431 — 按 owner 决定退回：近景布娃娃默认关闭，尸体只用动画
+
+owner：「这个布娃娃系统做了很久也没得到预期效果，还是先退回不用布娃娃了」。
+
+- `src/shared/ragdollRig.js` 新增单一开关 `RAGDOLL_ENABLED = false`；
+  `src/client/ragdoll.ts` 的 `enabled` 取自它，`attach()` 在关闭时**不注册死亡钩子、不加载 Rapier、
+  不建 world**，`hit()` / `update()` 早退。P420–P430 的全部实现保留，改常量 + 构建即可恢复。
+- 退回后的必要修复：两个死亡 GLB 的**最后一帧又回到站姿**（`probe-clip-profile.mjs` 实测三体型
+  `top` 从 0.02–0.19 m 低点回到 1.52–1.61 m）。P421 的 one-shot 钳末帧会让动画尸体最终"站起来"。
+  在 `MOTIONS.death1/death2` 加 `hold`（2.4 / 2.85 s，三种体型最低帧的取值），
+  `enemyFleet` 新增 `motionHold[]`，one-shot 钳到 `hold` 而不是 `wrapLen`。攻击动画不受影响。
+- 验收：`npx tsc --noEmit` 0；`npm run build` + 8240 重启；新增
+  `tools/probe-anim-corpse.mjs` 实机 **14/14**：启动即无 world / 无钩子 / 无近景尸体，
+  击杀后 fleet 槽位 `hide=1`、`deadMix→1`、death clip 到 2.4 s 定格且全程不回退，
+  16 s 内无 console/page error，服务器行到 16 s 才消失。
+- **当前基线 = 动画尸体**。布娃娃相关旧探针（`probe-corpse-live` 等）在此基线下会按设计失败，
+  它们只用于重新开启近景层时验收。
+
+## P432 — 俯视 ADS 俯仰"有时失灵"（owner: "通常是在锁定丧尸时候发生的"）
+
+**结论：不是俯仰拉平（P397/P404 servo）的问题** —— 探针实测 servo 最多压 ~0.2 s 且鼠标一旦
+越过 goal 立即交还，从未出现"持续对抗鼠标"。真正的根因在 pointer lock：
+
+1. **锁被自己杀掉（主因）**：`Controls.update` 在 `topDown` 分支里无条件
+   `document.exitPointerLock()`。而 game.update 是**先**跑 `controls.update`、**后**才把
+   `controls.topDown` 翻成 false —— 右键进 ADS 的同一帧，`topDown` 还是 true。锁是异步的：
+   pointerlockchange 落在下一帧之前就被这条 exit 杀掉，落得快才活下来 → 概率性失败，
+   表现正是"ADS 进去了、鼠标俯仰完全不动"（`aiming true` 但 `locked false`，look delta 全被
+   `if (!locked) return` 丢弃）。锁定丧尸时每帧 hover/occlusion 负载不同，撞上坏时序的概率更高。
+2. **锁被拒后无兜底（次因）**：Chrome 在 exitPointerLock 后 ~1 s 内可拒绝再次 requestPointerLock，
+   拒绝被静默吞掉，同样死锁 delta。
+
+修法（`src/client/input.ts` 两处）：
+- exit 条件改 `if (this.locked && !this.aiming)`：ADS 是俯视模式的合法锁定子态，只在
+  "无 aim 的俯视 / 切出俯视" 时才退锁。P393h 的 click-toggle 进/出边沿、F1 面板、
+  切出俯视回第三人称 ADS（锁保留）语义全部不变。
+- mousemove 兜底：`if (!this.locked && !(this.tdMode && this.aiming && !this.panelMode)) return` ——
+  俯视 ADS 是 click-toggle 模式，锁被拒时 movementX/Y 依然有效，不再吞 delta。
+
+验证：
+- 新 `tools/probe-td-ads-pitch-locked.mjs`（6 项）：软锁定（snap≥0.35）进 ADS 后指针锁在位、
+  进镜瞬间鼠标上/下各 >3°、servo 800 ms 内清零；再把 `requestPointerLock` 强制成 reject，
+  ADS 俯仰照样可控（Δ −13.9°）。
+- 新 `tools/probe-td-ads-pitch-lock.mjs`（8 项）：冷进入/150 ms/50 ms 快速重进全部拿到锁；
+  进镜 blend 期间鼠标可转向（Δ −11.2°）；servo 必然收敛。
+- 回归：`probe-td-ads-release` **9/9**（其"松手回俯视"一步按 P393h 改成第二次点击，
+  旧 mouseup 语义在 click-toggle 下本来就不释放）；`probe-topdown` **43/44**（修复前基线跑出
+  22/44 且伴随成串 `Cannot read properties of undefined` PAGEERR；唯一 FAIL 是
+  `probe-td-mode-edges` 同款的 HUD 元素挡 mousedown 的已知 flake）。
+  `probe-td-mode-edges` 的 4g 段偶发失败为光标落在 HUD 元素上、右键没到 canvas，与本次改动无关
+  （基线同 flake，且探针 detail 只打 cam 坐标，需另轮修探针取样）。
+- tsc 0；build `index-y34VdiAb.js` + 8240 重启（PID 7220）。

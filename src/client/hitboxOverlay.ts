@@ -12,7 +12,7 @@
  * at a point, the way real hitboxes work).
  */
 import {
-  Group, InterleavedBuffer, Line2NodeMaterial, Vector3,
+  Group, InterleavedBuffer, Line2NodeMaterial,
 } from 'three/webgpu';
 import { LineSegments2 } from 'three/addons/lines/webgpu/LineSegments2.js';
 import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js';
@@ -97,7 +97,6 @@ export class HitboxOverlay {
   private caps: Cap[][] | null = null;
   private off = new Float32Array(0);
   private enabled = false;
-  private readonly tmp = new Vector3();
 
   constructor() {
     // Shared file with the authority. If it is missing/still loading the

@@ -34,11 +34,36 @@ export const PLAYER_STAND_HEIGHT = 1.78;
 export const PLAYER_TORSO_HEIGHT = 0.9;
 
 /**
- * Radius of a mob's body as a physical obstacle, metres. Matches the `0.4` that
- * `stepEnemy` already passes to `resolveObstacles` for trunks — one zombie must
- * not be a wider obstacle than a tree trunk to the player walking into it.
+ * Authored radius of a mob's body as a physical obstacle, metres. Matches the
+ * `0.4` that `stepEnemy` already passes to `resolveObstacles` for trunks — one
+ * zombie must not be a wider obstacle than a tree trunk to the player walking
+ * into it. The F1 slider overrides the live value below; this is the reset point.
  */
-export const MOB_BODY_RADIUS = 0.4;
+export const MOB_BODY_RADIUS_DEFAULT = 0.4;
+
+/**
+ * Live radius, tuned from the F1 panel (`mob.radius`). `export let` keeps the
+ * ESM binding live: `blockOutOfMobs` reads the current number every tick, while
+ * every other module that imports `MOB_BODY_RADIUS` sees the same value without
+ * a re-import. The setter is the only way in, so a bad packet cannot make the
+ * body negative or wide enough to fill the map.
+ */
+export let MOB_BODY_RADIUS = MOB_BODY_RADIUS_DEFAULT;
+const MOB_RADIUS_MIN = 0.05;
+const MOB_RADIUS_MAX = 1.2;
+
+/** @param {number} v @returns {number} the clamped value now in force */
+export function setMobBodyRadius(v) {
+  MOB_BODY_RADIUS = Number.isFinite(v)
+    ? Math.min(MOB_RADIUS_MAX, Math.max(MOB_RADIUS_MIN, v))
+    : MOB_BODY_RADIUS_DEFAULT;
+  return MOB_BODY_RADIUS;
+}
+
+/** @returns {number} back to the authored 0.4 */
+export function resetMobBodyRadius() {
+  return setMobBodyRadius(MOB_BODY_RADIUS_DEFAULT);
+}
 
 /**
  * Height above a mob's feet where its claw passes, metres. Chest height of a
@@ -101,6 +126,100 @@ export function clawConnects(mob, victim, centreRange) {
   return clawY >= y0 - CLAW_VERTICAL_SLACK && clawY <= y1 + CLAW_VERTICAL_SLACK;
 }
 
+/** Does mob `m` occupy the same vertical slab as a body standing at `y`? */
+function sharesBodySlab(m, y) {
+  const bodyY = y + PLAYER_TORSO_HEIGHT;
+  return !m.dead
+    && bodyY >= m.y - 0.2 && bodyY <= m.y + PLAYER_STAND_HEIGHT + 0.2;
+}
+
+/**
+ * Sweep the player's MOVEMENT against the mob cylinders, before committing it.
+ *
+ * `blockOutOfMobs` is a position-only push-out: it can only see where the body
+ * ended up. If a step lands on the far side of a body (or of a pair with a gap
+ * narrower than 2 x minD), the push-out happily places the player on that far
+ * side — the body "clips through" the ring and escapes. This pass closes that
+ * hole: for every live mob it solves the first intersection of the segment
+ * start -> end with the expanded circle, moves to that contact, and slides the
+ * remaining displacement along the tangent. The caller still runs
+ * `blockOutOfMobs` afterwards for the touch case (start already overlapping).
+ *
+ * @param {number} x0 @param {number} z0 start
+ * @param {number} x1 @param {number} z1 desired end
+ * @param {number} y ground height of the player
+ * @param {ReadonlyArray<{ x: number, z: number, y: number, dead?: boolean }>} mobs
+ * @returns {[number, number]} clamped/slid `[x, z]`
+ */
+export function sweepBlockMobs(x0, z0, x1, z1, y, mobs) {
+  if (!mobs || !mobs.length) return [x1, z1];
+  const minD = PLAYER_BODY_RADIUS + MOB_BODY_RADIUS;
+  const minD2 = minD * minD;
+  let px = x0;
+  let pz = z0;
+  let tx = x1;
+  let tz = z1;
+  // Three contacts is enough for a single body plus the two sides of a wedge;
+  // more only costs time, and the final push-out is the backstop.
+  for (let iter = 0; iter < 3; iter++) {
+    const dx = tx - px;
+    const dz = tz - pz;
+    const len2 = dx * dx + dz * dz;
+    if (len2 < 1e-10) break;
+    let bestT = 2;
+    let bestM = null;
+    for (let i = 0; i < mobs.length; i++) {
+      const m = mobs[i];
+      if (!sharesBodySlab(m, y)) continue;
+      const fx = px - m.x;
+      const fz = pz - m.z;
+      const c = fx * fx + fz * fz - minD2;
+      let t;
+      if (c <= 0) {
+        t = 0; // already touching/inside: resolve this contact first
+      } else {
+        const b = 2 * (fx * dx + fz * dz);
+        const disc = b * b - 4 * len2 * c;
+        if (disc <= 0) continue;
+        t = (-b - Math.sqrt(disc)) / (2 * len2);
+        if (t < 0 || t > 1) continue;
+      }
+      if (t < bestT) {
+        bestT = t;
+        bestM = m;
+      }
+    }
+    if (!bestM) break;
+    let nx = px + dx * bestT - bestM.x;
+    let nz = pz + dz * bestT - bestM.z;
+    let nl = Math.hypot(nx, nz);
+    if (nl < 1e-6) {
+      nx = dx;
+      nz = dz;
+      nl = Math.hypot(nx, nz) || 1;
+    }
+    nx /= nl;
+    nz /= nl;
+    // Contact point exactly on the expanded circle, then keep only the part of
+    // the remaining displacement that is TANGENTIAL — walking into a body
+    // slides around it instead of sticking (the P142 rule, applied earlier).
+    const cx = bestM.x + nx * minD;
+    const cz = bestM.z + nz * minD;
+    let rx = tx - cx;
+    let rz = tz - cz;
+    const inward = rx * nx + rz * nz;
+    if (inward < 0) {
+      rx -= nx * inward;
+      rz -= nz * inward;
+    }
+    px = cx;
+    pz = cz;
+    tx = cx + rx;
+    tz = cz + rz;
+  }
+  return [tx, tz];
+}
+
 /**
  * Push a player body out of the mobs it is standing inside.
  *
@@ -127,10 +246,7 @@ export function blockOutOfMobs(x, z, y, mobs) {
   const minD2 = minD * minD;
   // A zombie standing on a 2 m cliff above must not block the player walking
   // underneath it; the same bodyY the obstacle pass uses decides that.
-  const bodyY = y + PLAYER_TORSO_HEIGHT;
-  /** Does mob `m` occupy the same vertical slab as this body? */
-  const overlaps = (m) => !m.dead
-    && bodyY >= m.y - 0.2 && bodyY <= m.y + PLAYER_STAND_HEIGHT + 0.2;
+  const overlaps = (m) => sharesBodySlab(m, y);
   /**
    * DEEPEST single overlap, metres — the acceptance test. Summing the depths was
    * tried and is wrong: between two bodies it can stay constant while the player

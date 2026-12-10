@@ -580,6 +580,30 @@ export class Tracers {
   }
 
   /**
+   * P406: draw EVERY impact pool once, behind the boot overlay.
+   *
+   * A node graph is compiled the first time it is DRAWN, not when the pool is
+   * built. `puff()` routes body hits to a separate blood pool (P372) whose
+   * `fadePow` is a shader literal, so it is a different program from dust's —
+   * and the old warm-up only ever called `impact(..., false)`, i.e. the blood
+   * pipeline had never been built when the player's first shell landed. A shell
+   * is nine pellets x (mist + two droplets) = 27 cards, the whole pool in one
+   * frame; measured 144 ms in that frame against 25 ms on the next burst, while
+   * the 27 `impact()` calls themselves cost 0.3 ms.
+   *
+   * Keep this method the ONE place that knows the pool list: a warm-up written
+   * at the call site is always one effect away from missing the next one added.
+   */
+  warm(at: Vector3): void {
+    // Ground pools: dust + spark (20 > MAX_DUST so the whole ring is cycled).
+    for (let i = 0; i < MAX_DUST + 4; i++) this.impact(at, false, 0);
+    // Blood: three cards per body hit, so MAX_BLOOD / 3 hits drain the pool.
+    const body = at.clone();
+    body.y += 0.8;
+    for (let i = 0; i < Math.ceil(MAX_BLOOD / 3); i++) this.impact(body, true, 0);
+  }
+
+  /**
    * Where a round stopped, as reported by the authority.
    *
    * P372: `opts` carries what the old signature threw away — the surface kind

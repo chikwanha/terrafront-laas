@@ -7,16 +7,20 @@
  * HUD. It deliberately reuses the original shared/ modules byte-for-byte so
  * the server's movement, ballistics and reload rules stay authoritative.
  */
-import { Vector3 } from 'three/webgpu';
+import { Quaternion, Vector3 } from 'three/webgpu';
 import { HitboxOverlay } from '../client/hitboxOverlay.js';
 import type { Engine } from '../core/Engine';
 import type { LaasHooks } from '../core/Hooks';
+import { frameBox } from '../core/frame';
 
 import {
+  CLOSE_LAUNCH_DIST,
+  CURSOR_SIGHT_BOOM,
   HOLSTER_CLIP_OUT,
   MUZZLE_SPEED,
   aimPoint,
   createHolsterGate,
+  rayGround,
   shoulderPoint,
   resetHolsterGate,
   stepHolsterGate,
@@ -72,9 +76,31 @@ import {
   stepCameraShake,
 } from '../shared/camera.js';
 import { SEA_LEVEL, terrainHeight, waterLevel } from '../shared/terrain.js';
+import { obstacles as obstacleTable } from '../shared/obstacles.js';
 import { reticleTuning } from './reticle';
+import { OcclusionCuller, occlusionSettings } from '../client/occlusion';
+import { canopyCpu, canopyCoverageAt } from '../world/CanopyCpu';
+import {
+  TD_RAY_RANGE,
+  aimAt,
+  clampPanToFrame,
+  initTopDownMode,
+  resetTopDownPan,
+  setTopDownEnabled,
+  stepTopDownPan,
+  tdPanProbeRange,
+  topDownHover,
+  topDownMoveYaw,
+  topDownPan,
+  topDownRig,
+  topDownRay,
+  topDownSettings,
+  type TdHover,
+  type TopDownRig,
+} from '../client/topDown';
 import { footRipple } from '../render/FootRipple';
 import { footSplash } from '../render/FootSplash';
+import { setCanopyFocus, setCanopyGain, canopyKnobs, setCanopyKnobs, canopySettings, setCanopyAlpha } from '../render/VegInstance';
 
 import { Avatar, TORCH_ADAPT_MIN, preloadAvatarModel, setStandAimFade, setTorchAdaptation, tintFor, torchAxisFade, torchBeamWorld } from '../client/player.js';
 import { WEAPON_TYPES } from '../client/weaponRig.js';
@@ -86,6 +112,9 @@ import { Controls } from '../client/input.js';
 import { Tracers, type FlightTarget } from '../client/tracers.js';
 import { BulletHoles } from '../client/bulletHoles.js';
 import { EnemyFleet, type Blocker } from '../client/enemyFleet.js';
+import { RagdollField } from '../client/ragdoll.js';
+import { SLOT_CLIPS } from '../shared/motions.js';
+import { enemyBodyScale } from '../shared/enemies.js';
 import { audio } from '../client/audio.js';
 import { registerLight } from '../client/lightRegistry.js';
 
@@ -129,6 +158,8 @@ export interface TerrafrontGame {
   lowCarry(on?: boolean): boolean;
   /** P379: toggle live zombie hit-box wireframes. */
   hitboxes(on?: boolean): boolean;
+  /** P392: top-down shooting view — the default view mode. Returns the state. */
+  topdown(on?: boolean): boolean;
   /** P291: render all four guns once behind the boot overlay so their WebGPU
    *  pipelines are compiled before the player can swap. */
   warmupWeapons(onStep?: (fraction: number) => void): Promise<void>;
@@ -166,6 +197,10 @@ export interface TerrafrontGame {
 }
 
 export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): TerrafrontGame {
+  // P392: the top-down view is the DEFAULT view mode, so it has to be resolved
+  // before the first frame — `?td=1|0` first, then the QA ladders (which pin the
+  // camera and must keep the third-person rig), then the stored preference.
+  initTopDownMode();
   const scene = engine.scene;
   const camera = engine.camera;
   const renderer = engine.renderer;
@@ -175,6 +210,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   const hud = el('hud');
   const hpFill = el('hp-fill');
   const hitmark = el('hitmark');
+  const dmgEl = el('dmg');
   const deadEl = el('dead');
   const toastEl = el('toast');
   const ammoMagEl = el('ammo-mag');
@@ -183,6 +219,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   const reloadBar = el('reload-bar');
   const reloadFill = el('reload-fill');
   const crosshairEl = el('crosshair');
+  // P316/P412: the ring's bottom vertex IS the aim point, so --base is a
+  // constant. Writing it once here beats a per-frame style write that always
+  // sets the same value (the CSS default is 2px, so it cannot be left unset).
+  crosshairEl.style.setProperty('--base', '0px');
   const statsEl = el('stats');
 
   // ---------------------------------------------------------------- debug switches
@@ -233,6 +273,20 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
      *  plus the last 12 in `fireLog` so a probe can see the whole burst. */
     fire: { speed: 0, burst: 0, spreadMoa: 0, ringPx: 0, ringMoa: 0 },
     fireLog: [] as { speed: number; burst: number; spreadMoa: number; ringPx: number; ringMoa: number; at: number }[],
+    /** P392: top-down aim mirror — the point the cursor is on, which body it
+     *  snapped to (0 = ground), and the angles that were solved from it. */
+    td: { on: false, hovering: false, target: 0, snap: 0, tx: 0, ty: 0, tz: 0, yaw: 0, pitch: 0,
+      /** P393g: how much of the ADS sight line the pin kept (1 = the whole
+       *  point was in frame, <1 = pulled back to the picture edge). */
+      pinT: 1,
+      /** P417: the live camera trail (metres, relative to the body) and its
+       *  height gain — what the pan probe asserts against, and what the F1 row
+       *  prints. */
+      panX: 0, panZ: 0, panLift: 0, panT: 0, panLimit: 1 },
+    /** P406: the crosshair-on-a-body pose — 1 while the rifle is shouldered for
+     *  a body under the centre line, plus that body's id (0 = none). The single
+     *  read-out the pose probe asserts against. */
+    aimPose: 0, aimMob: 0,
   };
   const toast = (text: string): void => {
     toastEl.textContent = text;
@@ -241,6 +295,17 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   };
   let hitTimer = 0;
   let damageFlash = 0;
+  /** P412: seconds the taken-damage vignette takes to fade out. */
+  const DMG_FLASH_SECONDS = 0.35;
+  let dmgAlpha = 0;
+  // P412: last values written to the HUD. Every one of these used to be a DOM
+  // write per frame even when the value had not moved.
+  let hpShown = -1;
+  let deadShown = false;
+  let gapShown = -1;
+  let tickShown = -1;
+  let ringShown = -1;
+  let fpsShown = -1;
 
   // ---------------------------------------------------------------- controls
   const controls = new Controls(renderer.domElement as HTMLCanvasElement, overlay);
@@ -286,7 +351,9 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     overlay.classList.add('hidden');
     hud.classList.remove('hidden');
     (renderer.domElement as HTMLCanvasElement).focus();
-    if (!controls.touchMode) {
+    if (!controls.touchMode && !controls.topDown) {
+      // P393c: top-down plays unlocked — the update tick would exit this lock
+      // a frame later, so do not take it at all.
       const lock = (renderer.domElement as HTMLCanvasElement).requestPointerLock?.() as unknown as Promise<void> | undefined;
       lock?.catch?.(() => { /* iframe / preview may refuse; canvas click retries */ });
     }
@@ -307,8 +374,30 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   // HOLDS the tactical aim pose for these many seconds, then drops back to
   // locomotion. The port originally fired it to a constant 0.55 and NEVER
   // decayed it, so the first shot latched the aim pose permanently.
-  const FACE_AIM_HOLD = 3;
+  // P414 (user call): 3 -> 1 s. One second of tactical (rifle-up) walking after
+  // the last round, then the ordinary walk clip takes over. Re-raising costs
+  // `raiseReady` (0.1 s default) because the hold also drives `wantStance`,
+  // which is why the tail is not cut further.
+  const FACE_AIM_HOLD = 1;
   let faceAimHold = 0;
+  /**
+   * P403: how long the upper body keeps following the crosshair after the
+   * trigger is released. The torso pitch layer is gated to "weapon up"
+   * (aiming or firing); without this tail, tap-firing flipped the spine
+   * between shots and the body visibly nodded between rounds. Aiming keeps the
+   * gate open on its own, so this only smooths the trigger path.
+   */
+  const PITCH_GATE_HOLD = 0.35;
+  let pitchGateHold = 0;
+  /**
+   * P406: how long the rifle stays shouldered after the crosshair leaves the
+   * body it was on. A zombie walking behind a trunk drops the ray for a frame
+   * or two; without the tail the pose (and the aim clip's cross-fade) would
+   * churn at walking speed. Same length as the pitch gate's, so the torso and
+   * the clip let go together.
+   */
+  const AIM_ON_ENEMY_HOLD = 0.35;
+  let aimOnEnemyHold = 0;
   let wasOrbiting = false;
   let orbitMoveYaw = 0;
   let sprintWeight = 0;
@@ -368,6 +457,23 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   // P360: the mob population is instanced, so the game loop no longer owns a
   // per-enemy avatar record. `EnemyFleet` keeps interpolation and slot reuse.
   const mobs = new EnemyFleet();
+  // P420: the near tier of the corpse system — up to 12 bodies near the player
+  // are pulled out of the instanced fleet and driven by `shared/ragdoll.js`, so
+  // they can be shot again, shoved and settled onto the terrain. Everyone else
+  // stays in the fleet with the procedural fall (`ENEMY_FALL_YAW_SPREAD`).
+  const ragdolls = new RagdollField();
+  ragdolls.attach(mobs, () => camera.position);
+  scene.add(ragdolls.group);
+  /** P420: impulse per pellet that lands on a corpse, kg·m/s. A 9-pellet load
+   *  that lands fully on one body is ~81, i.e. about 1.1 m/s of shove on a 72 kg
+   *  corpse — enough to spin it, not enough to launch it. P421: tunable at
+   *  runtime (`__tf.ragdolls.impulse = 30`) instead of a rebuild. */
+  let ragdollImpulse = 9;
+  /** Scratch for the corpse shove direction — one allocation for the session. */
+  const hitDir = new Vector3();
+  // P394: top-down visibility gate — sight line from the player's chest, no
+  // draw when terrain or a baked obstacle covers it. See client/occlusion.ts.
+  const occ = new OcclusionCuller();
   // P391: reusable set of nearby live bodies handed to `stepPlayer` so the local
   // player cannot walk through a zombie. Reused every frame, never reallocated.
   const mobBlockers: Blocker[] = [];
@@ -390,6 +496,11 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   const torchAimArr = [0, 0, 0];
   const torchAim = new Vector3();
   const muzzleWorld = new Vector3();
+  /** P401: launch origin for the current round — the crown normally, the
+   *  shoulder when the target is inside `CLOSE_LAUNCH_DIST` (hugging bodies sit
+   *  level with or behind the crown, which made every point-blank shot miss). */
+  const launchScratch = [0, 0, 0];
+  const launchVec = new Vector3();
   const muzzleUplink = new Vector3();
   const shotDir = new Vector3();
   /** P314g: solved launch direction (see launchLocalRound). */
@@ -408,6 +519,75 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   const camShake = makeCameraShake();
   let bobPhase = 0;
   let camDistSmooth = cameraSettings.hipBoom ?? 3.4;
+  /**
+   * P393e: top-down ⇄ third-person-ADS morph factor. 0 = the overhead rig owns
+   * the camera, 1 = the third-person ADS boom does. Right-button inside the
+   * top-down view raises it, release lowers it; the camera block blends the
+   * two poses with a smoothstep on this. The fov is NOT part of the blend —
+   * both branches already ease it at the same rate, so chaining them reads
+   * as one continuous move.
+   */
+  let tdAdsBlend = 0;
+  /** P393i: a blend this small is visually home — the pose smoothstep is under
+   *  0.7 % (≈13 cm on the 18 m throw), i.e. sub-pixel at the rig's fov. The
+   *  gates that must wait for the camera (the aim solve, the cursor pin) use
+   *  this instead of `<= 0`: the raw decay only *snaps* to 0 at 0.7 s, and
+   *  holding the cursor hostage that long reads as a dead crosshair. */
+  const TD_MORPH_SETTLE = 0.05;
+  /**
+   * P393f: while an ADS exit morphs back, the aim stays frozen on the ADS line
+   * and the cursor is re-derived from that aim point every frame (projected
+   * with the morphing camera). Without this the td solve snapped yaw/pitch back
+   * to the stale pre-ADS cursor on the release frame, so the crosshair (and the
+   * aim) jumped to wherever the mouse had been BEFORE the ADS — the owner's
+   * "准星没有更新到刚刚 ads 瞄准的位置".
+   */
+  let tdAimPinPending = false;
+  /** P393g: scratch for the pin — the point being projected (usually the ADS
+   *  aim, pulled back along its bearing when it falls outside the picture). */
+  const tdPinTmp = new Vector3();
+  /** P397: the pitch the ADS entry is easing toward — 0 (level) when the
+   *  reticle was free, or the locked body's own elevation (P404). */
+  let adsPitchGoal = 0;
+  /** P397: radians of travel still owed to `adsPitchGoal`. Signed, so the old
+   *  "mouse crossed the target, hand the pitch back" rule still works. */
+  let adsPitchDrop = 0;
+  /** P397: previous frame's `tdAdsRaw`, for the entry edge. */
+  let tdAdsWas = false;
+  /** P395: eased 0..1 enable for the top-down canopy clear-out. */
+  let canopyGainSmooth = 0;
+  /** P395: probe override (−1 = follow the view mode). Lets one viewpoint be
+   *  shot with the clear-out on and off, which is the only honest A/B. */
+  let canopyGainOverride = -1;
+  /** Captured overhead-rig pose for the morph (written before the boom runs). */
+  const tdPosePos = new Vector3();
+  const tdPoseQuat = new Quaternion();
+  /**
+   * The boom pose is copied here before the blend. `lerpVectors` / `slerp`
+   * cannot have the camera itself as the SECOND argument: `slerpQuaternions`
+   * starts with `this.copy(qa)`, which overwrites that same object, so the
+   * quaternion slerped from the rig to itself and the ADS view kept the
+   * overhead pitch — the boom position with the top-down orientation (the
+   * "over-the-shoulder looks wrong" bug). Position survived only because
+   * `lerpVectors` reads each component before writing it.
+   */
+  const tdAdsPos = new Vector3();
+  const tdAdsQuat = new Quaternion();
+  // P392 top-down scratch: one rig, one cursor ray, one hover result, one pair
+  // of solved angles. Filled in place every frame — no allocation on the path.
+  const tdRig: TopDownRig = { cx: 0, cy: 0, cz: 0, tx: 0, ty: 0, tz: 0 };
+  const tdRay = [0, 0, -1];
+  const tdHover: TdHover = { hit: false, x: 0, y: 0, z: 0, t: 0, target: 0, snap: 0 };
+  const tdAngles = { yaw: 0, pitch: 0 };
+  /** Last offsets written to the HUD, so the style is only touched on change. */
+  let tdXoff = 0;
+  let tdYoff = 0;
+  /** P400: projection scratch for the reticle — the aim point is projected onto
+   *  the picture so the crosshair can SLIDE onto whatever it snapped to. */
+  const tdProj = new Vector3();
+  /** P400: latched "this reticle is locked on a body" flag for the warm cue.
+   *  Latched with hysteresis so sweeping the pull band's edge cannot strobe. */
+  let tdLockHeld = false;
   /** True while the F1 god-mode rig owns the camera. The boom must not write
    *  camera.position, otherwise every LOD/streaming pass later in the frame
    *  solves against the BODY and the free camera sees the wrong tile ring. */
@@ -461,7 +641,6 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   let reloading = false;
   let reloadLeft = 0;
   let reloadDur = 2.1;
-  let reloadSeenServer = false;
   let ammoDirty = true;
   let dryToasted = false;
   let torchOn = false;
@@ -502,7 +681,6 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     mag = saved ? saved.mag : w.mag;
     magServer = mag;
     reserve = saved ? saved.reserve : w.reserve;
-    reloadSeenServer = false;
     reloading = false;
     reloadLeft = 0;
     // The authority clears lastFire on a swap (`no free shot on swap`), so the
@@ -597,10 +775,13 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   let lastTimeOfDay = -1;
   net.onHit = (msg) => {
     if (msg.by === net.id) {
+      // Any non-lethal tick clears the kill styling: the mark is white again
+      // before it is shown, so a fresh hit never inherits last kill's red.
+      hitmark.classList.remove('kill');
       hitTimer = 0.12;
       hitmark.style.opacity = '1';
     }
-    if (msg.id === net.id) damageFlash = 0.35;
+    if (msg.id === net.id) damageFlash = DMG_FLASH_SECONDS;
   };
   net.onDown = (msg) => {
     if (msg.by === net.id) toast('击杀 +1');
@@ -608,13 +789,34 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   net.onMobHit = (msg) => {
     if (hitOverlay.on) hitOverlay.flashHit(msg.id, msg.z ?? (msg.k ? 0 : 1), performance.now() / 1000);
     if (msg.by === net.id) {
+      hitmark.classList.remove('kill');
       hitTimer = 0.12;
       hitmark.style.opacity = '1';
     }
     mobs.hit(msg.id);
+    // P420: a round that lands on a corpse shoves it. The direction is the
+    // camera-to-body ray (the shooter's own line of fire, which is what the
+    // authority traced too), the lever arm comes from the zone the server
+    // reported — a headshot spins the body, a leg shot only slides it.
+    if (msg.by === net.id) {
+      const m = net.mobs.get(msg.id);
+      if (m) {
+        hitDir.set(m.x - camera.position.x, (m.y + 0.9) - camera.position.y,
+          m.z - camera.position.z).normalize();
+        ragdolls.hit(msg.id, hitDir, ragdollImpulse, msg.z ?? (msg.k ? 0 : 1));
+      }
+    }
   };
   net.onMobDown = (msg) => {
-    if (msg.by === net.id) toast('击杀 +1');
+    if (msg.by === net.id) {
+      // P402: the authority sends mobHit and then mobDown for the same round,
+      // so this re-arms the mark that was just shown — red, 30% larger, and
+      // held ~4x longer (0.45 s vs 0.12 s) so the kill reads at a glance.
+      hitmark.classList.add('kill');
+      hitTimer = 0.45;
+      hitmark.style.opacity = '1';
+      toast('击杀 +1');
+    }
   };
   net.onMobAttack = (msg) => {
     mobs.attack(msg.id, msg.s ?? 0);
@@ -629,7 +831,6 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     }
     mag = m;
     magServer = mag;
-    reloadSeenServer = msg.rl === 1;
     reserve = msg.r;
     if (msg.rl && !reloading) {
       reloading = true;
@@ -727,7 +928,15 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   };
 
   const launchLocalRound = (): void => {
-    const boom = controls.aiming && !wallHolstered ? 3.3 : CAMERA_DISTANCE;
+    // P401: in the cursor-aimed view the sight line starts at the SHOULDER. The
+    // third-person boom camera is a fiction here (the real camera is 14 m up),
+    // and with the steep depression the rig aims at, that fictional point sits
+    // inside the hill behind the player — the convergence point then becomes
+    // terrain next to the target and point-blank shots miss. See
+    // CURSOR_SIGHT_BOOM.
+    const boom = controls.topDown
+      ? CURSOR_SIGHT_BOOM
+      : controls.aiming && !wallHolstered ? 3.3 : CAMERA_DISTANCE;
     const view = viewPoint(me.x, me.y, me.z,
       controls.yaw, controls.pitch, boom, refreshTargets());
     aimPoint(view, aimWorld);
@@ -738,18 +947,41 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     // + drag, exactly like the authority (see server fire()). The old code
     // jittered the BARREL and let the arc fall where it wanted, which put the
     // whole pattern below the circle at range.
-    const aimDist = Math.hypot(
+    //
+    // P401 — the launch origin must be the SAME point `aimAt` solved from.
+    //  • Cursor view: `aimAt` uses the shoulder, so firing from the crown
+    //    (0.8 m lower, 0.5 m to the side) sends the round down a parallel line
+    //    that misses by half a metre at contact range — measured 0/8 hits at
+    //    0.8 m with the reticle dead on the chest.
+    //  • Third person, hugging body: the crown sits level with or BEHIND the
+    //    target (skinned muzzle reaches 0.75–1.3 m, collision stops a zombie at
+    //    ~0.75 m), so `muzzle → aim` degenerates and the round leaves away from
+    //    the reticle. Inside `CLOSE_LAUNCH_DIST` the shoulder is again correct —
+    //    the parallax the crown cancels is sub-millimetre there.
+    // The authority applies the identical rule (server fire()).
+    const muzzleDist = Math.hypot(
       aimWorld[0] - muzzleWorld.x,
       aimWorld[1] - muzzleWorld.y,
       aimWorld[2] - muzzleWorld.z,
     );
-    const baseX = (aimWorld[0] - muzzleWorld.x) / Math.max(1e-3, aimDist);
-    const baseY = (aimWorld[1] - muzzleWorld.y) / Math.max(1e-3, aimDist);
-    const baseZ = (aimWorld[2] - muzzleWorld.z) / Math.max(1e-3, aimDist);
+    let ox = muzzleWorld.x;
+    let oy = muzzleWorld.y;
+    let oz = muzzleWorld.z;
+    if (controls.topDown || muzzleDist < CLOSE_LAUNCH_DIST) {
+      shoulderPoint(me.x, me.y, me.z, controls.yaw, launchScratch);
+      ox = launchScratch[0];
+      oy = launchScratch[1];
+      oz = launchScratch[2];
+    }
+    launchVec.set(ox, oy, oz);
+    const aimDist = Math.hypot(aimWorld[0] - ox, aimWorld[1] - oy, aimWorld[2] - oz);
+    const baseX = (aimWorld[0] - ox) / Math.max(1e-3, aimDist);
+    const baseY = (aimWorld[1] - oy) / Math.max(1e-3, aimDist);
+    const baseZ = (aimWorld[2] - oz) / Math.max(1e-3, aimDist);
     // P324: remember the sight line so an incoming authority impact can be
     // measured against it (`shotLog[].off`, metres, + = above the crosshair).
     {
-      shotRay.ox = muzzleWorld.x; shotRay.oy = muzzleWorld.y; shotRay.oz = muzzleWorld.z;
+      shotRay.ox = ox; shotRay.oy = oy; shotRay.oz = oz;
       shotRay.dx = baseX; shotRay.dy = baseY; shotRay.dz = baseZ;
       let ux = -baseY * baseX;
       let uy = 1 - baseY * baseY;
@@ -794,7 +1026,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     // group keeps its angular size but rides the zero line, so the rounds fall
     // below the crosshair and the player has to hold over.
     const liftDist = zeroedAimPoint(
-      muzzleWorld.x, muzzleWorld.y, muzzleWorld.z,
+      ox, oy, oz,
       aimWorld[0], aimWorld[1], aimWorld[2],
       zeroRange(weaponType), zeroAim,
     );
@@ -812,14 +1044,14 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
         shot: n - 1,
       }, [baseX, baseY, baseZ], lift);
       solveLaunchDir(
-        muzzleWorld.x, muzzleWorld.y, muzzleWorld.z,
+        ox, oy, oz,
         zeroAim[0] + sx * liftDist,
         zeroAim[1] + sy * liftDist,
         zeroAim[2] + sz * liftDist,
         w.speed, w.drag, shotDirOut,
       );
       shotDir.set(shotDirOut[0], shotDirOut[1], shotDirOut[2]);
-      tracers.launch(muzzleWorld, shotDir, w.speed, 0, tracerRule, w.drag);
+      tracers.launch(launchVec, shotDir, w.speed, 0, tracerRule, w.drag);
     }
     // P324 probe/debug mirrors: how far the barrel was allowed to compensate for
     // and how far it actually had to tilt above the sight line. `liftDist <
@@ -864,6 +1096,54 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     // P343: the live cone handed to PostStack.setTorchBeam — probes read
     // gain/len/tan here instead of digging through the render pipeline.
     beam: torchBeamWorld,
+    // P394: top-down occlusion — the culler's per-body state plus the knobs.
+    // P410b: `obstacleTable` lets probes scan the baked trunks/rocks/props for
+    // a staging spot without dragging the whole array across the bridge.
+    occ: { settings: occlusionSettings, culler: occ, obstacleTable },
+    // P395: canopy clear-out state (probes read the eased gain + the metre
+    // knobs; `gain` is a getter so it tracks the frame the probe lands on).
+    // P410: `cpu` is the readback grid the x-ray verdicts sample — a probe
+    // finds crown cells with it instead of guessing where a forest is.
+    canopy: {
+      get gain(): number { return canopyGainSmooth; },
+      knobs: canopyKnobs,
+      setKnobs: setCanopyKnobs,
+      /** P411: the translucent-occluder knobs (enabled + surviving alpha). */
+      settings: canopySettings,
+      cpu: canopyCpu,
+      coverageAt: canopyCoverageAt,
+      /** −1 = follow the view mode; 0/1 = force (probe A/B on one viewpoint) */
+      override: (v: number): void => { canopyGainOverride = v; },
+    },
+    // P394: the instanced population (interpolated slot state + drawn scales).
+    mobs,
+    // P420: the corpse pass, plus a staging hook so the near tier can be looked
+    // at (and probed) without waiting for a real kill: `__tf.ragdolls.demo(6)`
+    // drops six bodies on the terrain in front of the camera.
+    ragdolls: {
+      field: ragdolls,
+      get stats() { return ragdolls.stats; },
+      // P421: how hard a round shoves a corpse, kg·m/s per pellet. Tune live
+      // instead of rebuilding: `__tf.ragdolls.impulse = 40` makes a corpse jump.
+      get impulse() { return ragdollImpulse; },
+      set impulse(v: number) { ragdollImpulse = Math.max(0, Number(v) || 0); },
+      // P425: `radius` is the staging ring, so a recorder can cluster the
+      // bodies inside one frame instead of spreading them over 9 m.
+      demo: (n = 6, radius = 4.5): number => {
+        const p = camera.position;
+        let made = 0;
+        for (let i = 0; i < n; i++) {
+          const a = (i / Math.max(1, n)) * Math.PI * 2;
+          const x = p.x + Math.cos(a) * radius;
+          const z = p.z + Math.sin(a) * radius;
+          const id = 90000 + i;
+          ragdolls.spawn(id, 1 + (i % 3), x,
+            terrainHeight(x, z) + 0.9, z, a, enemyBodyScale(id), SLOT_CLIPS.death[0] ?? 0);
+          made++;
+        }
+        return made;
+      },
+    },
     // F1 QA panel + probes share this: `__tf.debug.allTracers(true)`.
     debug: debugApi,
   };
@@ -961,7 +1241,95 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
 
   measureReticleScale();
 
-  const hudTick = (dt: number): void => {
+  /**
+   * P393d: MOA → metres at the aim point → px at the aim point's depth.
+   * The overhead rig looks at the ground from an angle, so the honest ring is
+   * the target-plane circle the cone implies, projected where it lands — it
+   * grows toward the far edge of the frame exactly like the real group does.
+   * `reticlePxPerRad` is the focal length in px (h/2 / tan(fov/2)), so
+   * focal ÷ depth is px per metre at the aim point; the camera pitch and the
+   * cursor-dependent distance both flow through that one division.
+   */
+  const tdShoulder: [number, number, number] = [0, 0, 0];
+  const topDownRingPx = (spread: number): number => {
+    const d = xhairDbg.td;
+    shoulderPoint(me.x, me.y, me.z, controls.yaw, tdShoulder);
+    const aimDist = Math.max(0.5, Math.hypot(
+      d.tx - tdShoulder[0], d.ty - tdShoulder[1], d.tz - tdShoulder[2],
+    ));
+    const e = camera.matrixWorld.elements;
+    // The camera forward is the −Z basis column of matrixWorld; the depth of
+    // the aim point along it is what the projection divides by.
+    const depth = Math.max(1, (d.tx - camera.position.x) * -e[8]
+      + (d.ty - camera.position.y) * -e[9]
+      + (d.tz - camera.position.z) * -e[10]);
+    return Math.tan(spread) * aimDist * (reticlePxPerRad / depth);
+  };
+
+  const hudTick = (dt: number, tdView: boolean): void => {
+    // P392: in the top-down view the crosshair is welded to the MOUSE, not to
+    // the screen centre and not to the projected aim point — the owner's call
+    // ("准星跟随屏幕中鼠标的位置"): the cursor IS the aiming finger, so the
+    // reticle lives wherever it lives. The solved aim point (chest snap, the
+    // aimMin ring) still decides where the ROUNDS go; P393d: the ring's SIZE
+    // is the cone converted to metres at the aim distance (see topDownRingPx).
+    if (tdView) {
+      // The cursor is stored in window pixels; the picture is a centred 16:9
+      // box, so subtract the letterbox bars before measuring from the centre.
+      const box = frameBox();
+      const halfW = box.width * 0.5;
+      const halfH = box.height * 0.5;
+      // P400 (owner: "没看出有准星吸附锁定的效果") — the reticle rides the SOLVED
+      // AIM POINT, not the raw cursor. With nothing near the cursor the two are
+      // the same pixel: the aim IS the cursor ray's ground hit, projected back,
+      // so sweeping empty ground moves nothing. The moment the soft band or the
+      // hard radius bites, the aim point leaves the cursor ray and the crosshair
+      // visibly SLIDES onto the body — before this the pull only steered the
+      // rounds while the reticle stayed glued to the mouse, i.e. the magnetism
+      // had no visual at all.
+      const d = xhairDbg.td;
+      let xoff: number;
+      let yoff: number;
+      if (d.on) {
+        tdProj.set(d.tx, d.ty, d.tz).project(camera);
+        xoff = Math.max(-halfW, Math.min(halfW, tdProj.x * halfW));
+        yoff = Math.max(-halfH, Math.min(halfH, -tdProj.y * halfH));
+      } else {
+        // Aim not solved yet (cursor outside the picture, ADS morph): park the
+        // reticle on the cursor so it never freezes somewhere stale.
+        xoff = Math.max(-halfW, Math.min(halfW, controls.cursor.x - box.barX - halfW));
+        yoff = Math.max(-halfH, Math.min(halfH, controls.cursor.y - box.barY - halfH));
+      }
+      // Only touch the style when the pixel actually moved: this runs every
+      // frame and a redundant setProperty still costs a style recalc.
+      if (Math.abs(xoff - tdXoff) > 0.1 || Math.abs(yoff - tdYoff) > 0.1) {
+        tdXoff = xoff;
+        tdYoff = yoff;
+        document.body.style.setProperty('--xoff', `${xoff.toFixed(1)}px`);
+        document.body.style.setProperty('--yoff', `${yoff.toFixed(1)}px`);
+      }
+      // P400: lock cue — warm ticks plus a bracket ring that blooms out of the
+      // reticle, so even in peripheral vision "the crosshair caught something"
+      // reads without watching the cursor. On at a hard body or 0.35 pull, off
+      // at 0.22, so a sweep along the band's edge cannot strobe it.
+      const lockNow = d.on && (d.target !== 0 || d.snap >= 0.35);
+      const lockHold = tdLockHeld
+        ? d.on && (d.target !== 0 || d.snap >= 0.22)
+        : lockNow;
+      if (lockHold !== tdLockHeld) {
+        tdLockHeld = lockHold;
+        document.body.classList.toggle('td-lock', lockHold);
+      }
+    } else if (tdXoff !== 0 || tdYoff !== 0 || tdLockHeld) {
+      tdXoff = 0;
+      tdYoff = 0;
+      document.body.style.setProperty('--xoff', '0px');
+      document.body.style.setProperty('--yoff', '0px');
+      if (tdLockHeld) {
+        tdLockHeld = false;
+        document.body.classList.remove('td-lock');
+      }
+    }
     if (toastTimer > 0) {
       toastTimer -= dt;
       if (toastTimer <= 0) toastEl.style.opacity = '0';
@@ -969,6 +1337,17 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     if (hitTimer > 0) {
       hitTimer -= dt;
       if (hitTimer <= 0) hitmark.style.opacity = '0';
+    }
+    // P412: the taken-damage vignette. `damageFlash` is armed by net.onHit; it
+    // used to be write-only, so the edges never reddened. One opacity write per
+    // 1% change instead of one per frame.
+    if (damageFlash > 0) {
+      damageFlash = Math.max(0, damageFlash - dt);
+      const a = Math.min(1, damageFlash / DMG_FLASH_SECONDS);
+      if (Math.abs(a - dmgAlpha) > 0.01 || (a === 0 && dmgAlpha !== 0)) {
+        dmgAlpha = a;
+        dmgEl.style.opacity = a.toFixed(2);
+      }
     }
     if (ammoDirty) {
       ammoDirty = false;
@@ -981,8 +1360,15 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     if (reloading) {
       reloadFill.style.width = `${100 * (1 - reloadLeft / Math.max(0.01, reloadDur))}%`;
     }
-    hpFill.style.width = `${Math.max(0, Math.min(100, me.hp))}%`;
-    deadEl.style.display = meAlive ? 'none' : 'block';
+    const hpNow = Math.max(0, Math.min(100, me.hp));
+    if (Math.abs(hpNow - hpShown) > 0.05) {
+      hpShown = hpNow;
+      hpFill.style.width = `${hpNow}%`;
+    }
+    if (!meAlive !== deadShown) {
+      deadShown = !meAlive;
+      deadEl.style.display = meAlive ? 'none' : 'block';
+    }
     // P314: same inputs the AUTHORITY uses — including the traced range, which
     // the old call omitted (the server multiplies the cone by up to 1.5× at
     // long range, so the drawn circle was smaller than the real cone and
@@ -1028,19 +1414,36 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     // that, so the holes fill the ring instead of hiding in its centre.
     // P322: the F1 panel may scale the DRAWING (debug only, default 1) — the
     // cone itself is untouched.
-    const radiusPx = spread * reticlePxPerRad * reticleTuning.displayGain;
+    // P393d (owner: "把 moa 换算成距离影响准星圈大小"): the centre-of-screen
+    // px-per-radian says nothing in the top-down view — the same MOA drew
+    // identically at the near edge and the far edge of the frame, while the
+    // real target-plane circle grows linearly with distance. Convert the SAME
+    // total spread (breath / move / bloom are all inside it, untouched) the
+    // way the authority lays it out in `launchLocalRound`: linear radius
+    // tan(spread)×muzzle→aim, projected at the aim point's depth
+    // (focal px ÷ depth = px per metre there). Third-person keeps the old
+    // angular projection — there the screen centre IS the aim direction.
+    const radiusPx = tdView && xhairDbg.td.on
+      ? topDownRingPx(spread) * reticleTuning.displayGain
+      : spread * reticlePxPerRad * reticleTuning.displayGain;
     // ticks travel with the radius so a tight shot is a compact plus, not a
     // fixed-size crosshair that swallows the ring
     const tickPx = Math.min(7, Math.max(2.5, 1.6 + radiusPx * 0.38));
-    crosshairEl.style.setProperty('--gap', `${radiusPx.toFixed(2)}px`);
-    crosshairEl.style.setProperty('--tick', `${tickPx.toFixed(2)}px`);
+    if (Math.abs(radiusPx - gapShown) > 0.02) {
+      gapShown = radiusPx;
+      crosshairEl.style.setProperty('--gap', `${radiusPx.toFixed(2)}px`);
+    }
+    if (Math.abs(tickPx - tickShown) > 0.02) {
+      tickShown = tickPx;
+      crosshairEl.style.setProperty('--tick', `${tickPx.toFixed(2)}px`);
+    }
     // P316 (owner: "散布圈没有了…底部顶点为轴心外扩"): the ring's BOTTOM VERTEX is
     // pinned to the aim point and the circle grows UPWARD out of it, which reads
     // as muzzle climb. Consequences, accepted by the owner: the cone is centred
     // on the aim ray, so during bloom the lower half of the group sits outside
     // the circle's bottom edge. Idle/walk rings stay sub-pixel and are faded,
-    // so the anchor is only ever seen on a grown circle.
-    crosshairEl.style.setProperty('--base', '0px');
+    // so the anchor is only ever seen on a grown circle. (--base itself is set
+    // once, where the element is looked up — it is a constant.)
     // P321 (owner: "呼吸还是想用准星圈放大缩小模拟") — breathing is on the RADIUS
     // channel again: `spread` above already carries `breathFactor` from
     // aimRadius(), so the circle itself inhales/exhales (±22 %, 4 s) while the
@@ -1051,10 +1454,11 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     const floorPx = reticleTuning.minRingPx;
     const fadePx = Math.max(1e-3, floorPx * 0.3);
     const ringFade = Math.max(0, Math.min(1, (radiusPx - (floorPx - fadePx)) / fadePx));
-    crosshairEl.style.setProperty(
-      '--ring-a',
-      ringFade > 0 ? (reticleTuning.ringAlpha * ringFade).toFixed(3) : '0',
-    );
+    const ringA = ringFade > 0 ? reticleTuning.ringAlpha * ringFade : 0;
+    if (Math.abs(ringA - ringShown) > 0.004) {
+      ringShown = ringA;
+      crosshairEl.style.setProperty('--ring-a', ringA.toFixed(3));
+    }
     if (xhairDbg) {
       xhairDbg.gap = radiusPx;
       xhairDbg.spread = spread;
@@ -1064,12 +1468,147 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       xhairDbg.burst = me.burst;
       xhairDbg.dist = crosshairDist;
     }
-    if (statsEl) statsEl.textContent = `${Math.round(engine.stats.fps)} fps`;
+    if (statsEl) {
+      const fpsNow = Math.round(engine.stats.fps);
+      if (fpsNow !== fpsShown) {
+        fpsShown = fpsNow;
+        statsEl.textContent = `${fpsNow} fps`;
+      }
+    }
+  };
+
+  // ------------------------------------------------------- P392 top-down aim
+  /**
+   * Cursor → world → `yaw`/`pitch`.
+   *
+   * Runs BEFORE everything that reads the aim (holster probe, convergence,
+   * trigger, uplink), so from here on the frame is the same third-person frame
+   * with different angles: the cone, the launch solve and the authority's own
+   * `viewPoint` all keep working unchanged.
+   *
+   * The angles are solved from the SHOULDER, not the body centre, because that
+   * is where the sight line starts once the boom is subtracted.
+   */
+  const solveTopDownAim = (dt: number): void => {
+    const box = frameBox();
+    // The cursor is stored in window pixels; the picture is a centred 16:9 box.
+    const fx = Math.max(0, Math.min(box.width, controls.cursor.x - box.barX));
+    const fy = Math.max(0, Math.min(box.height, controls.cursor.y - box.barY));
+    const ndcX = (fx / box.width) * 2 - 1;
+    const ndcY = 1 - (fy / box.height) * 2;
+    const aspect = box.width / Math.max(1, box.height);
+    // P417 (owner: "准星距离玩家越远，相机会跟随过去，并且稍微抬高相机高度"):
+    // PASS 1 says how far the picture should trail, and it must be measured on
+    // the UNPANNED rig — the pan moves the camera, which moves where this same
+    // pixel lands, so measuring the trail off the panned view feeds back into
+    // itself and walks to the cap. Terrain only (coarse step, short range): the
+    // trail is a distance, not a body hit.
+    topDownRig(me.x, me.y, me.z, tdRig);
+    topDownRay(ndcX, ndcY, aspect, tdRay);
+    if (topDownSettings.panFollow > 1e-4 && topDownSettings.panMaxM > 1e-3) {
+      const panT = rayGround(
+        tdRig.cx, tdRig.cy, tdRig.cz, tdRay[0], tdRay[1], tdRay[2], tdPanProbeRange(), 1.5,
+      );
+      stepTopDownPan(
+        me.x, me.z,
+        tdRig.cx + tdRay[0] * panT,
+        tdRig.cz + tdRay[2] * panT,
+        dt,
+      );
+    } else {
+      // Trail switched off: no march, just ease whatever is left back to zero.
+      stepTopDownPan(me.x, me.z, me.x, me.z, dt);
+    }
+    clampPanToFrame(topDownPan, me.x, me.y, me.z, aspect);
+    // PASS 2 is the panned rig: the same cursor pixel, traced from where the
+    // camera ACTUALLY is, so the aim point stays under the mouse (and the
+    // crosshair therefore does not drift away from it while the camera moves).
+    topDownRig(me.x, me.y, me.z, tdRig, topDownPan.x, topDownPan.z, topDownPan.lift);
+    topDownRay(ndcX, ndcY, aspect, tdRay);
+    // Terrain first: a body may only win if it is NEARER than the ground behind
+    // it. 0.6 m march — the ray is steep, so a fine step costs almost nothing.
+    const groundT = rayGround(
+      tdRig.cx, tdRig.cy, tdRig.cz, tdRay[0], tdRay[1], tdRay[2], TD_RAY_RANGE, 0.6,
+    );
+    topDownHover(
+      tdRig.cx, tdRig.cy, tdRig.cz, tdRay[0], tdRay[1], tdRay[2], groundT,
+      net.mobs.values(), tdHover,
+    );
+    // Keep the aim point off the boots: under ~1.2 m the solved pitch runs into
+    // the 60° depression clamp and the crosshair would stop following the mouse.
+    let { x: tx, y: ty, z: tz } = tdHover;
+    const dx = tx - me.x;
+    const dz = tz - me.z;
+    const flat = Math.hypot(dx, dz);
+    if (flat < topDownSettings.aimMin) {
+      if (flat > 1e-3) {
+        const k = topDownSettings.aimMin / flat;
+        tx = me.x + dx * k;
+        tz = me.z + dz * k;
+      } else {
+        // Directly under the body: push along the last aim heading so the view
+        // does not snap to an arbitrary world direction.
+        tx = me.x - Math.sin(controls.yaw) * topDownSettings.aimMin;
+        tz = me.z - Math.cos(controls.yaw) * topDownSettings.aimMin;
+      }
+    }
+    aimAt(me.x, me.y, me.z, tx, ty, tz, tdAngles);
+    controls.yaw = tdAngles.yaw;
+    controls.pitch = Math.max(
+      -elevationLimitRad(),
+      Math.min(depressionLimitRad(), tdAngles.pitch),
+    );
+    Object.assign(xhairDbg.td, {
+      on: true, hovering: tdHover.hit, target: tdHover.target, snap: tdHover.snap,
+      tx, ty, tz, yaw: controls.yaw, pitch: controls.pitch,
+      panX: topDownPan.x, panZ: topDownPan.z, panLift: topDownPan.lift,
+      panT: Math.hypot(topDownPan.x, topDownPan.z) / Math.max(1e-3, topDownSettings.panMaxM),
+      // P417c: the affordance the frame clamp left us, 0..1 of `panMaxM`.
+      panLimit: topDownPan.limit,
+    });
   };
 
   // ---------------------------------------------------------------- update
   const update = (dt: number): void => {
     controls.update(dt);
+
+    // P392: the top-down view owns the camera pose, the body facing, the trigger
+    // gates and the aim. `tdAim` is the subset that also needs the cursor: a
+    // probe (or `setPose`) that writes yaw/pitch directly keeps them until the
+    // player moves the mouse again.
+    const tdView = topDownSettings.enabled && !freeCam && !editFrozen;
+    // P393e: right-button ADS inside the top-down view morphs into the
+    // third-person ADS boom and its control logic (pointer lock + look deltas);
+    // release morphs back. The input layer sees the EFFECTIVE mode through
+    // `controls.topDown`, so its mode-flip edge drives the lock, the mouse
+    // paths and the overlay with no new flags there.
+    const tdAdsActive = tdView && controls.aiming;
+    controls.topDown = tdView && !tdAdsActive;
+    // P393h: the mode master, ADS included — inside ADS `topDown` is false (the
+    // camera is the third-person boom), yet the right button must still read as
+    // the top-down click-toggle rather than a hold.
+    controls.tdMode = tdView;
+    // Leaving the top-down view (panel switch, god mode, editor) must drop the
+    // morph factor: it is only eased while `tdView` is on, so a stale 0.8 would
+    // survive the whole detour and re-enter the view parked near the ADS boom.
+    if (!tdView) tdAdsBlend = 0;
+    // P417: leaving the view drops the trail — re-entering must start centred on
+    // the body rather than parking the camera wherever the last cursor left it.
+    if (!tdView) resetTopDownPan();
+    // P393f: on release re-arm the cursor pin (bottom of update re-derives the
+    // cursor from the preserved aim); the td solve stays off until the morph
+    // settles, so yaw/pitch keep the ADS values during the way back.
+    // P393i: NOT when the sprint broke the ADS. The pin projects the ADS aim
+    // point onto the screen, which parks the cursor (and the crosshair) at the
+    // frame edge for the whole ~0.7 s ease-out — and the player is running,
+    // i.e. steering with exactly that crosshair. A sprint cancel keeps the
+    // mouse where it was before the weapon came up.
+    if (!tdView) tdAimPinPending = false;
+    else if (tdAdsWas && !tdAdsActive && !controls.sprint) tdAimPinPending = true;
+    if (tdAdsActive) tdAimPinPending = false;
+    const tdAim = tdView && controls.cursorActive && !tdAdsActive && tdAdsBlend < TD_MORPH_SETTLE;
+    if (tdAim) solveTopDownAim(dt);
+    else xhairDbg.td.on = false;
 
     // P314d (owner: "连射后不会恢复散布精度？") — the quick-fire counter only
     // ever went UP on this side: every local shot added to `me.burst` and
@@ -1093,7 +1632,11 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     const switching = switchLeft > 0;
 
     // Holster gate: same probe and the same 0.09 s smoothing as the original.
-    if (meAlive && !switching) {
+    // P392: skipped in the top-down view. The probe follows the SIGHT RAY, and
+    // there the sight ray is aimed at the ground wherever the cursor sits — so
+    // pointing at your own feet would stow the weapon. The overhead camera is
+    // never hugging a wall, so there is nothing to holster for.
+    if (meAlive && !switching && !tdView) {
       const clipBoom = controls.aiming && !wallHolstered ? 3.3 : CAMERA_DISTANCE;
       const clipDist = weaponClipDistance(me.x, me.y, me.z, controls.yaw, controls.pitch, clipBoom, HOLSTER_CLIP_OUT);
       wallHolstered = stepHolsterGate(holsterGate, clipDist, dt);
@@ -1107,7 +1650,15 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     const yaw = controls.yaw;
     if (controls.orbiting && !wasOrbiting) orbitMoveYaw = poseYaw;
     wasOrbiting = controls.orbiting;
-    const moveYaw = controls.orbiting ? orbitMoveYaw : yaw;
+    // P392: movement is CAMERA-relative in the top-down view (W walks up the
+    // screen), not aim-relative — the aim now follows a cursor that can sit
+    // anywhere, and aim-relative input would turn "run forward" into "sidestep"
+    // the moment the mouse moves.
+    // P393g: only while the OVERHEAD rig owns the camera. In the ADS morph the
+    // camera turns with the mouse, so W must follow `yaw` like the third-person
+    // mode; keyed off `tdView` it kept walking up the fixed overhead screen and
+    // made a forward run into a side-step as soon as the player turned.
+    const moveYaw = controls.topDown ? topDownMoveYaw() : controls.orbiting ? orbitMoveYaw : yaw;
     const fx = -Math.sin(moveYaw);
     const fz = -Math.cos(moveYaw);
     const rx = Math.cos(moveYaw);
@@ -1116,7 +1667,12 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     const mz = rz * controls.move.x + fz * controls.move.y;
 
     const faceErr = Math.abs(wrapPi(yaw - poseYaw));
-    const fireFaceReady = faceErr <= faceGateRad;
+    // P392: both posture gates are third-person hand-feel stops — the body has to
+    // catch up with a camera that turned. Top-down aims with a cursor on a body
+    // that is already facing it, and a fast flick across the field would spend a
+    // few frames unable to shoot for no reason a player can see. The authority's
+    // elevation window still applies (it is the same `pitch` value).
+    const fireFaceReady = tdView || faceErr <= faceGateRad;
     xhairDbg.faceDeg = (faceErr * 180) / Math.PI;
     xhairDbg.faceOk = fireFaceReady;
     // P336: same gate on the vertical axis. The body's actual aim pitch is the
@@ -1125,14 +1681,9 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     const spineMax = spinePitchMaxRad();
     const bodyPitch = Math.max(-spineMax, Math.min(spineMax, controls.pitch));
     const pitchErr = Math.abs(controls.pitch - bodyPitch);
-    const firePitchReady = pitchErr <= pitchGateRad;
+    const firePitchReady = tdView || pitchErr <= pitchGateRad;
     xhairDbg.pitchDeg = (pitchErr * 180) / Math.PI;
     xhairDbg.pitchOk = firePitchReady;
-    const wantStance = (aimHeld || controls.fire || faceAimHold > 0)
-      && meAlive && !controls.sprint && !switching && !wallHolstered;
-    raiseT = Math.max(0, Math.min(1,
-      raiseT + (wantStance ? dt / raiseReady : -dt / RAISE_DROP)));
-    const fireRaiseReady = raiseT >= 1;
 
     // Editor god-mode: the body is frozen — no input pass, no integration, no
     // prediction. Sending a zeroed uplink instead would still let the
@@ -1153,6 +1704,58 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     if (meAlive && moveInput) {
       stepPlayer(me, moveInput, dt, mobs.blockersNear(me.x, me.z, mobBlockers));
     }
+
+    // Speed / gait for the frame. Hoisted above the sight-ray cast because the
+    // "crosshair on a body" pose (P406) needs both: a sprinting body never
+    // shouldered the rifle, and the hold must decay while it does.
+    const mySpeed = Math.hypot(me.vx, me.vz);
+    const sprinting = controls.sprint && mySpeed > 0.4;
+    const myRenderY = me.y;
+
+    // P401: same sight-line origin the shot will use (see CURSOR_SIGHT_BOOM) —
+    // the drawn range/cone term must describe the round's own line.
+    const sightBoom = controls.topDown
+      ? CURSOR_SIGHT_BOOM
+      : aimHeld ? 3.3 : CAMERA_DISTANCE;
+    const crosshair = viewPoint(me.x, myRenderY, me.z, yaw, controls.pitch,
+      sightBoom, refreshTargets());
+    // P314: the reticle and the authority must consume the SAME range term
+    crosshairDist = crosshair.dist;
+    aimPoint(crosshair, torchAimArr);
+    torchAim.set(torchAimArr[0], torchAimArr[1], torchAimArr[2]);
+
+    // P406 (owner: "俯视模式以及第三人称模式下，准星指向敌人时，应该切换成
+    // 举枪瞄准动画"): a rifle that is pointed at a body is shouldered, whether the
+    // player asked for ADS or not. Two sources, one flag:
+    //  • cursor view — the same lock the reticle ring shows (`target` hard pick
+    //    or `snap` past the ring's own 0.35 threshold);
+    //  • third person — the centre line's own body hit. Mob ids live above
+    //    `ENEMY_ID_BASE`, so `net.mobs.has` cannot mistake a teammate for one.
+    const tdLocked = tdAim && (tdHover.target !== 0 || tdHover.snap >= 0.35);
+    const rayMob = crosshair.target !== 0 && net.mobs.has(crosshair.target);
+    if (meAlive && !sprinting && !wallHolstered && !switching && (tdLocked || rayMob)) {
+      aimOnEnemyHold = AIM_ON_ENEMY_HOLD;
+    } else {
+      aimOnEnemyHold = Math.max(0, aimOnEnemyHold - dt);
+    }
+    // Weapon up: the aim clip, the facing lock and the torso pitch layer all key
+    // off ONE boolean, so a raised gun can never bend without the clip that
+    // matches it (P403's gate still closes the moment the hold expires).
+    const aimOnEnemy = aimOnEnemyHold > 0;
+    xhairDbg.aimPose = aimOnEnemy ? 1 : 0;
+    xhairDbg.aimMob = rayMob ? crosshair.target : 0;
+
+    // P392: in top-down the gun is up by default — there is nothing to holster
+    // for, and the pose reads as "shooting stance" because that is what the mode
+    // is for. P406: the same applies whenever the crosshair is on a body in the
+    // third person — the rifle on screen is already shouldered, so the trigger
+    // must not have to wait for a raise that visually already happened.
+    const wantStance = (aimHeld || controls.fire || faceAimHold > 0 || aimOnEnemy
+      || (tdView && meAlive))
+      && meAlive && !controls.sprint && !switching && !wallHolstered;
+    raiseT = Math.max(0, Math.min(1,
+      raiseT + (wantStance ? dt / raiseReady : -dt / RAISE_DROP)));
+    const fireRaiseReady = raiseT >= 1;
 
     if (controls.torchToggle) {
       controls.torchToggle = false;
@@ -1244,6 +1847,14 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
         reload: !frozen && (controls.reload || (controls.fire && magServer <= 0)) && meAlive && !switching,
         aiming: !frozen && aimHeld && meAlive && !switching,
         torch: torchOn,
+        // P401: cursor-solved aim. The authority must build the sight line from
+        // the shoulder for these shots (CURSOR_SIGHT_BOOM), or a steep cursor
+        // aim puts the fictional boom camera inside the hill behind the body.
+        td: controls.topDown,
+        // P406: "the rifle is shouldered because the crosshair is on a body".
+        // Cosmetic on the wire: the authority echoes it into the snapshot so
+        // teammates see the same aim clip, but it never gates fire/spread.
+        aimPose: !frozen && aimOnEnemy,
       });
       pendingShots = 0;
     }
@@ -1319,12 +1930,17 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     // pose hanging on faceAimHold alone.
     faceAimHold = Math.max(0, faceAimHold - dt);
     if (controls.sprint) faceAimHold = 0;
-    const mySpeed = Math.hypot(me.vx, me.vz);
-    const sprinting = controls.sprint && mySpeed > 0.4;
-    const stanceAim = (aimHeld || controls.fire || faceAimHold > 0) && meAlive && !wallHolstered;
+    // P406: `aimOnEnemy` is the third way into "weapon up" — the crosshair is
+    // resting on a body, so the rifle is shouldered even in the hip carry.
+    const stanceAim = (aimHeld || controls.fire || faceAimHold > 0 || aimOnEnemy)
+      && meAlive && !wallHolstered;
     const coverCrab = wallHolstered && controls.aiming;
     let want: number | null = null;
     if (sprinting) want = Math.atan2(-me.vx, -me.vz);
+    // P392: the body always faces the crosshair in top-down — the crosshair is
+    // the cursor, and a body that keeps its old facing while the cursor sweeps
+    // across the field reads as broken instead of as "not aiming".
+    else if (tdView && meAlive) want = yaw;
     else if (controls.orbiting) want = stanceAim ? yaw : null;
     else if (stanceAim || coverCrab) want = yaw;
     else if (mySpeed > 0.4) want = Math.atan2(-me.vx, -me.vz);
@@ -1338,18 +1954,24 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     meAvatar.setAiming(stanceAim);
     // P325: the spine bends to the camera pitch in the hip carry too — the
     // tactical stance is only a subset of "weapon ready".
-    meAvatar.setAimPitch(meAlive && !sprinting && !wallHolstered);
-    meAvatar.setLowCarry(lowCarryForce ?? (wallHolstered && meAlive));
+    // P403: but it is gated to WEAPON UP. A lowered carry must not puppet the
+    // torso to the crosshair: the body reads as a person walking with the gun
+    // down, not as a torso twisted to look at the horizon the mouse points at.
+    // `triggerHeld` (not `firing`) is the predicate on purpose — the trigger
+    // raises the torso even while the cooldown withholds a round.
+    pitchGateHold = aimHeld || triggerHeld || aimOnEnemy
+      ? PITCH_GATE_HOLD
+      : Math.max(0, pitchGateHold - dt);
+    meAvatar.setAimPitch(meAlive && !sprinting && !wallHolstered
+      && (aimHeld || aimOnEnemy || pitchGateHold > 0));
+    // P414 (user call): the stowed-walk state (P238/P239) is shelved — walking
+    // with the rifle at the thigh is off, so the automatic wall-holster trigger
+    // is bypassed. The rig code and the F1 force stay in place so the state can
+    // be brought back without re-deriving the layered upper body.
+    meAvatar.setLowCarry(lowCarryForce === true);
     document.body.classList.toggle('aiming', aimHeld && meAlive);
     document.body.classList.toggle('orbiting', controls.orbiting && meAlive);
 
-    const myRenderY = me.y;
-    const crosshair = viewPoint(me.x, myRenderY, me.z, yaw, controls.pitch,
-      aimHeld ? 3.3 : CAMERA_DISTANCE, refreshTargets());
-    // P314: the reticle and the authority must consume the SAME range term
-    crosshairDist = crosshair.dist;
-    aimPoint(crosshair, torchAimArr);
-    torchAim.set(torchAimArr[0], torchAimArr[1], torchAimArr[2]);
     // Death pose rides the same path as terrafront (main.ts setDead): without
     // it a dead body keeps its last alive stance forever.
     meAvatar.setDead(!meAlive);
@@ -1530,6 +2152,38 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     ripples.tick(renderer, dt);
     splash.update(renderer, camera, dt);
 
+    // P394: one occlusion frame for BOTH populations (remotes below, mobs at
+    // the sync). `controls.topDown` is the effective mode: inside the ADS morph
+    // the camera is third person again, so everything is drawn normally and the
+    // models cannot pop in as the player scopes in.
+    const occOn = controls.topDown;
+    if (occOn) {
+      occ.begin(camera, me.x, me.y + occlusionSettings.eye, me.z,
+        camera.position.x, camera.position.y, camera.position.z);
+    } else if (occ.release()) {
+      // Only on the frame the view was left: the write itself is cheap, but the
+      // loop touches every slot and remote.
+      mobs.resetOcclusion();
+      for (const r of remotes.values()) {
+        r.avatar.setOcclusion(1);
+        r.avatar.setXray(0);
+      }
+    }
+
+    // P395/P411: translucent occluders. Same effective mode as the body culler —
+    // inside the ADS morph the camera is third person again, so the crowns come
+    // back solid instead of popping the moment the player scopes in. The gain is
+    // eased so entering/leaving the mode fades over ~0.2 s.
+    // P411 replaced the "dissolve to nothing" cut with a translucent one: what
+    // the camera→player line pierces keeps `canopySettings.alpha` of its pixels
+    // (a dithered veil — instanced vegetation has no draw order, so a real
+    // alpha would sort-break). The x-ray silhouettes are shelved.
+    setCanopyFocus(me.x, me.y + occlusionSettings.eye, me.z);
+    setCanopyAlpha(canopySettings.alpha);
+    canopyGainSmooth += (((occOn && canopySettings.enabled) ? 1 : 0) - canopyGainSmooth) * (1 - Math.exp(-dt * 9));
+    if (canopyGainSmooth < 0.002) canopyGainSmooth = 0;
+    setCanopyGain(canopyGainOverride >= 0 ? canopyGainOverride : canopyGainSmooth);
+
     // Remote players and authority-owned mobs. Faithful terrafront main.ts
     // port (P260): the simplified first-pass sync dropped the death pose, the
     // swap gesture, torch glare, real travel speed and the yaw smoothing, so
@@ -1559,7 +2213,8 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       const speed = Math.hypot(mvx, mvz) / Math.max(dt, 0.001);
       const moving = target.alive && speed > 0.4;
       const travelYaw = Math.atan2(-mvx, -mvz);
-      const want: number | null = target.aiming ? target.yaw : (moving ? travelYaw : null);
+      const want: number | null = (target.aiming || target.aimPose)
+        ? target.yaw : (moving ? travelYaw : null);
       if (want !== null) {
         let dy = want - remote.yaw;
         while (dy > Math.PI) dy -= Math.PI * 2;
@@ -1572,13 +2227,21 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       // P146: the snapshot echoes everyone's torch level; dead bodies go dark
       // inside the avatar (applyTorch), so this is just the flag handoff.
       remote.avatar.setTorch(target.torch && target.alive);
-      remote.avatar.setAiming(target.aiming && target.alive);
+      // P406: the pose bit as well as the true ADS level — a teammate whose
+      // crosshair rests on a body is shouldered too, even in the hip carry.
+      remote.avatar.setAiming((target.aiming || target.aimPose) && target.alive);
       // P325: the authority's own "weapon ready" bit, so a teammate in the hip
       // carry bends exactly like the local avatar does.
       remote.avatar.setAimPitch(target.pitchFollow && target.alive);
       const moveRel = moving ? wrapPi(travelYaw - remote.yaw) : 0;
       remote.avatar.setPose(remote.x, remote.y, remote.z,
         remote.yaw, speed, dt, target.pitch, moveRel);
+      if (occOn) {
+        remote.avatar.setOcclusion(occ.factor(id, remote.x, remote.y, remote.z, dt));
+        // P410: a teammate the player can see but whose overhead view is under
+        // canopy reads as a cyan silhouette, not a vanished model.
+        remote.avatar.setXray(target.alive ? occ.xrayOf(id) : 0);
+      }
       remote.avatar.updateTorchGlare(camera, dt);
 
       // P351/P354: a teammate wading leaves the same wake as the local body.
@@ -1614,7 +2277,30 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     }
     // P360: the whole mob population is one instanced draw. Interpolation and
     // slot reuse live in `EnemyFleet`, so this is the only mob call per frame.
+    // P394: while the overhead rig owns the camera, a body the PLAYER has no
+    // sight line to (terrain, trunk, rock, building in between) is collapsed.
+    // The verdict is written before the sync so it lands in this frame's
+    // instance attributes; both loops below share one per-frame test budget.
+    if (occOn) {
+      for (const m of net.mobs.values()) {
+        mobs.setOcclusion(m.id, occ.factor(m.id, m.x, m.y, m.z, dt));
+        // P410: the owner's rule — the outline is only for bodies the PLAYER's
+        // own position can see; the verdict above is that gate. Corpses stay
+        // normal so a canopy doesn't keep a red ring burning on a kill.
+        mobs.setXray(m.id, m.alive ? occ.xrayOf(m.id) : 0);
+      }
+    }
+    // P410: the local body as well — standing under a crown in the overhead
+    // view must not blind the player to his own position. The slot id is
+    // outside both the mob and the player id spaces.
+    if (occOn) {
+      occ.factor(-1, me.x, me.y, me.z, dt);
+      meAvatar.setXray(meAlive ? occ.xrayOf(-1) : 0);
+    } else {
+      meAvatar.setXray(0);
+    }
     mobs.sync(net.mobs, dt);
+    ragdolls.update(dt);
     if (hitOverlay.on) {
       const eye = engine.camera.position;
       hitOverlay.update(mobs.debugSlots(), performance.now() / 1000, eye.x, eye.z,
@@ -1638,15 +2324,148 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     // boom writes the camera here, tiles/forests/grass (which run between the
     // two) always solve their LOD around the BODY, never the flying camera.
     if (!freeCam) {
+    // Boundary mist + torch shaft key off the BODY, never the camera, so they
+    // are written once for both view modes (P278b / P343).
+    if (engine.post) {
+      engine.post.focusRadius = Math.max(Math.abs(me.x), Math.abs(me.z));
+      // P343: the local torch's shaft is a screen-space term in the composite
+      // now (see PostStack.setTorchBeam). Same apex / axis / half-angle / throw
+      // the SpotLight carries, so shaft and pool cannot drift apart.
+      const tb = torchBeamWorld;
+      // P346: coaxial suppression is a per-PIXEL gate again, inside the shader
+      // (terrafront P206b — see PostStack.torchBeamNode `axisView`). P344/P345
+      // read ONE angle per frame here, on the theory that every ray reaching the
+      // cone already sits inside its half-angle; that is false for a chase camera
+      // 3-5 m behind the apex, and a single frame-wide angle is why the fade read
+      // as a snap rather than a fade. Only the blend knob crosses the boundary
+      // now, so the QA row `torch.axisFade` still does something.
+      engine.post.setTorchBeam?.(
+        tb.ax, tb.ay, tb.az, tb.dx, tb.dy, tb.dz,
+        tb.tan, tb.len, tb.color, tb.on ? tb.gain : 0,
+        torchAxisFade,
+      );
+    }
+    // P393e: the morph factor eases toward the mode the right button selects
+    // (~0.23 s to 90 %); the camera block below blends the two poses with a
+    // smoothstep on it. fov is excluded from the blend — both branches ease it
+    // at the same rate, so the chained eases read as one continuous move.
+    const tdAdsRaw = tdView && controls.aiming;
+    // P397 (owner: "俯视模式进入 ads 要自动拉平俯仰"): the overhead view aims the
+    // cursor's ground point, so `pitch` is tens of degrees DOWNWISE when the
+    // player presses the right button. Entering the over-the-shoulder ADS with
+    // that value stares at the grass. Bleed exactly the amount that was
+    // inherited, over ~0.2 s, SUBTRACTING it from whatever the mouse wrote this
+    // frame — so the player can raise the view mid-blend instead of fighting a
+    // locked pitch, and mouse look that crosses level cancels the rest.
+    //
+    // P404 (owner: "锁定了敌人时，进入 ads 后的俯仰按敌人相对高低调整"):
+    // a LOCKED entry is the exception — there the pitch is not a ground
+    // depression, it is the angle `aimAt` solved from the SHOULDER through that
+    // body's chest. The ADS boom lies ON the same ray (shoulder − aim·d) and the
+    // camera looks along `aim`, so keeping the angle puts the screen-centred
+    // crosshair on the enemy even when it stands uphill or down in a ditch.
+    // Levelling it there was the bug: the reticle stayed locked in top-down but
+    // ADS stared over (or under) the body. Solve once more against the RENDER
+    // height — the camera anchor uses `myRenderY` while the cursor solve used
+    // `me.y`, and a few centimetres of interpolation is visible at 3 m.
+    if (tdAdsRaw && !tdAdsWas) {
+      const locked = topDownSettings.adsLockPitch
+        && (tdHover.target !== 0 || tdHover.snap >= 0.35);
+      const clampPitch = (v: number): number => Math.max(
+        -elevationLimitRad(), Math.min(depressionLimitRad(), v),
+      );
+      if (locked) {
+        // P406b (owner: "偏移参数不要用角度偏移，而是该敌人胸口的位移高度"):
+        // the panel's knob is a HEIGHT DISPLACEMENT on that body's chest, metres.
+        // Re-solve the angle against the moved chest instead of adding degrees —
+        // a degree bias buys a different amount of body at every range (2° is
+        // 3 cm at 1 m, 40 cm at 12 m), while "0.3 m above the chest" is the same
+        // body part everywhere.
+        aimAt(me.x, myRenderY, me.z, tdHover.x,
+          tdHover.y + topDownSettings.adsChestOffsetM, tdHover.z, tdAngles);
+        adsPitchGoal = clampPitch(tdAngles.pitch);
+      } else {
+        // Unlocked: there is no chest to offset, so the knob cannot apply —
+        // this path keeps levelling out (P397).
+        adsPitchGoal = clampPitch(0);
+      }
+      adsPitchDrop = adsPitchGoal - controls.pitch;
+    }
+    tdAdsWas = tdAdsRaw;
+    if (!tdAdsRaw) {
+      adsPitchDrop = 0;
+      adsPitchGoal = 0;
+    } else if (adsPitchDrop !== 0) {
+      const remain = adsPitchGoal - controls.pitch;
+      // Converged, or the mouse crossed the goal mid-blend: stop steering.
+      const done = Math.abs(remain) < 1e-3
+        || Math.sign(remain) !== Math.sign(adsPitchDrop);
+      if (done) adsPitchDrop = 0;
+      else {
+        controls.pitch += remain * (1 - Math.exp(-dt * 12));
+        adsPitchDrop = adsPitchGoal - controls.pitch;
+      }
+    }
+    // Entry edge: the boom's own distance must start where the ADS camera will
+    // sit. Left at the rig's 20 m, the smoothed pull-in dollies ~17 m in the
+    // first 90 ms and the morph reads as a whip rather than a move.
+    if (tdAdsRaw && tdAdsBlend < 1e-3) camDistSmooth = cameraSettings.adsBoom;
+    tdAdsBlend += ((tdAdsRaw ? 1 : 0) - tdAdsBlend) * (1 - Math.exp(-dt * 10));
+    if (tdAdsBlend < 1e-3) tdAdsBlend = 0;
+    else if (tdAdsBlend > 0.999) tdAdsBlend = 1;
+    if (tdView) {
+      // P392 fixed overhead rig: no boom, no terrain pull-in along the boom, no
+      // bob, no recoil — a top-down view that shakes would move the crosshair
+      // against the world for no gameplay reason. The fov eases (P393e) at the
+      // same rate the boom uses, so the return morph lands without a cut.
+      topDownRig(me.x, myRenderY, me.z, tdRig, topDownPan.x, topDownPan.z, topDownPan.lift);
+      const camY = Math.max(tdRig.cy, renderGround(tdRig.cx, tdRig.cz) + 0.8);
+      camera.position.set(tdRig.cx, camY, tdRig.cz);
+      // P397: the overhead view owns fov OUTRIGHT — ADS wants `cam.adsFov`,
+      // everything else wants the rig's `td.fov`. This used to be gated on
+      // `tdAdsBlend <= 0`, which let the third-person boom block below push fov
+      // to `cam.fov` (56) through the whole release morph; only afterwards did
+      // this branch pull it back to `td.fov` (40). With the saved baseline that
+      // read as a zoom-out-then-in right after letting go of the button.
+      const tdFovGoal = aimHeld ? cameraSettings.adsFov : topDownSettings.fov;
+      if (Math.abs(camera.fov - tdFovGoal) > 1e-3) {
+        camera.fov += (tdFovGoal - camera.fov) * (1 - Math.exp(-dt * 12));
+        camera.updateProjectionMatrix();
+      }
+      lookAt.set(tdRig.tx, tdRig.ty, tdRig.tz);
+      camera.lookAt(lookAt);
+      camera.updateMatrixWorld();
+      // Capture the rig pose for the morph blend before the boom overwrites it.
+      tdPosePos.copy(camera.position);
+      tdPoseQuat.copy(camera.quaternion);
+      if (tdAdsBlend <= 0) {
+        // Park both motion layers: the third-person view must not inherit a kick
+        // or a bob phase from a burst that happened in the other mode. Only at
+        // rest — during the morph the boom branch owns shake/bob/dist.
+        camShake.x = 0; camShake.y = 0; camShake.z = 0;
+        camShake.vx = 0; camShake.vy = 0; camShake.vz = 0;
+        camShake.roll = 0; camShake.rollV = 0; camShake.fov = 0;
+        camBob.x = 0; camBob.y = 0; camBob.roll = 0;
+        camDistSmooth = topDownSettings.dist;
+        bobPhase = meAvatar.legCycles;
+        sprintWeight = 0;
+      }
+    }
+    if (!tdView || tdAdsBlend > 0) {
     const camSpeed = mySpeed;
     const sprintMix = Math.min(1, Math.max(0, (camSpeed - PLAYER_SPEED) / (PLAYER_SPEED * (SPRINT_MULT - 1))));
     const sprintEase = sprintMix * sprintMix * (3 - 2 * sprintMix);
     sprintWeight += (sprintEase - sprintWeight) * (1 - Math.exp(-dt * 9));
     const boom = aimHeld ? cameraSettings.adsBoom : cameraSettings.hipBoom + SPRINT_PULL * sprintWeight;
-    const fovGoal = (aimHeld ? cameraSettings.adsFov : cameraSettings.fov + cameraSettings.sprintFov * sprintWeight) + camShake.fov;
-    if (Math.abs(camera.fov - fovGoal) > 0.01) {
-      camera.fov += (fovGoal - camera.fov) * (1 - Math.exp(-dt * 12));
-      camera.updateProjectionMatrix();
+    // P397: fov belongs to the third-person view only when the top-down rig is
+    // NOT in charge (see the rig branch above) — otherwise the morph/release
+    // would be pulled toward `cam.fov` while the rig pulls it back.
+    if (!tdView) {
+      const fovGoal = (aimHeld ? cameraSettings.adsFov : cameraSettings.fov + cameraSettings.sprintFov * sprintWeight) + camShake.fov;
+      if (Math.abs(camera.fov - fovGoal) > 0.01) {
+        camera.fov += (fovGoal - camera.fov) * (1 - Math.exp(-dt * 12));
+        camera.updateProjectionMatrix();
+      }
     }
     const orbitYaw = yaw + controls.orbitYaw;
     const orbitPitch = Math.max(-1.35, Math.min(1.3, controls.pitch + controls.orbitPitch));
@@ -1678,25 +2497,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     // P297: the bound is the ±PLAY_HALF square, so the number is Chebyshev
     // distance (max of |x|,|z|) — a radius would fire the fog 792 m early on
     // the diagonals.
-    if (engine.post) {
-      engine.post.focusRadius = Math.max(Math.abs(me.x), Math.abs(me.z));
-      // P343: the local torch's shaft is a screen-space term in the composite
-      // now (see PostStack.setTorchBeam). Same apex / axis / half-angle / throw
-      // the SpotLight carries, so shaft and pool cannot drift apart.
-      const tb = torchBeamWorld;
-      // P346: coaxial suppression is a per-PIXEL gate again, inside the shader
-      // (terrafront P206b — see PostStack.torchBeamNode `axisView`). P344/P345
-      // read ONE angle per frame here, on the theory that every ray reaching the
-      // cone already sits inside its half-angle; that is false for a chase camera
-      // 3-5 m behind the apex, and a single frame-wide angle is why the fade read
-      // as a snap rather than a fade. Only the blend knob crosses the boundary
-      // now, so the QA row `torch.axisFade` still does something.
-      engine.post.setTorchBeam?.(
-        tb.ax, tb.ay, tb.az, tb.dx, tb.dy, tb.dz,
-        tb.tan, tb.len, tb.color, tb.on ? tb.gain : 0,
-        torchAxisFade,
-      );
-    }
+    // (written above, before the view-mode branch)
     camGoal.set(camX, camY, camZ);
     const gdx = camGoal.x - camAnchor[0];
     const gdy = camGoal.y - camAnchor[1];
@@ -1729,6 +2530,18 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     const camRoll = camShake.roll + camBob.roll;
     if (camRoll) camera.rotateZ(camRoll);
     camera.updateMatrixWorld();
+    }
+    if (tdView && tdAdsBlend > 0) {
+      // P393e morph: the boom block above wrote its pose into the camera;
+      // blend it against the captured rig pose with a smoothstep on the eased
+      // factor. At blend 1 this is exactly the third-person ADS camera.
+      const k = tdAdsBlend * tdAdsBlend * (3 - 2 * tdAdsBlend);
+      tdAdsPos.copy(camera.position);
+      tdAdsQuat.copy(camera.quaternion);
+      camera.position.lerpVectors(tdPosePos, tdAdsPos, k);
+      camera.quaternion.copy(tdPoseQuat).slerp(tdAdsQuat, k);
+      camera.updateMatrixWorld();
+    }
     } else if (engine.post) {
       // Boundary mist follows the flying camera, not the parked body.
       // P297: square bound → Chebyshev distance, same as the grounded branch.
@@ -1742,7 +2555,93 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     // sounds that were fired earlier in this same frame.
     audio.update(camera);
 
-    hudTick(dt);
+    // P393f: the ADS aim must survive the way back. While the morph runs (and
+    // on the settle frame) the cursor is re-derived from the aim the third-
+    // person sight line was holding, so the crosshair rides that bearing back
+    // into the overhead view instead of snapping to wherever the mouse sat
+    // before the ADS.
+    // P393g (owner: "ADS 瞄准的位置可能远超俯视角的视野范围 … 仅保留方向，把准星
+    // 拉回视野边缘"): the ADS sight line can reach far past the overhead frame —
+    // a long shot up the hill projects outside the picture, so a cursor clamped
+    // to the screen left the aim wherever the edge ray happened to hit. The
+    // reach is capped at the frame instead: the direction survives, only the
+    // distance shrinks, and the crosshair comes home to the visible edge.
+    if (tdAimPinPending && tdView) {
+      const box = frameBox();
+      // Keep 6 px of picture inside the border so the follow-up td solve still
+      // reads a cursor strictly INSIDE the picture (its own clamp is the box).
+      const edge = 1 - (2 * 6) / Math.max(64, Math.min(box.width, box.height));
+      const proj = (x: number, y: number, z: number): void => {
+        tdPinTmp.set(x, y, z).project(camera);
+      };
+      const visible = (): boolean => tdPinTmp.z <= 1
+        && Math.abs(tdPinTmp.x) <= edge && Math.abs(tdPinTmp.y) <= edge;
+      let px = torchAim.x;
+      let py = torchAim.y;
+      let pz = torchAim.z;
+      let pinT = 1;
+      // P393j: pin the BEARING, never the pixel. The td solve fires from the
+      // CAMERA, the ADS shot came from the MUZZLE — so a pixel copied from the
+      // aim point only round-trips through the overhead ray when that point
+      // sits ON the ground. An aim that ended on a chest, in mid-air, or past
+      // the picture carries the camera↔muzzle parallax with it (measured up to
+      // 24° of yaw). Walking the aim's horizontal bearing out from the body
+      // along the ground and letting the camera ray resolve THAT point makes
+      // the heading exact by construction; only the reach (and the pitch, which
+      // must land on the ground) changes — which is what "只保留方向" means.
+      const dx = torchAim.x - me.x;
+      const dz = torchAim.z - me.z;
+      const flat = Math.hypot(dx, dz);
+      if (flat > 1e-3) {
+        const ux = dx / flat;
+        const uz = dz / flat;
+        const aimMin = topDownSettings.aimMin;
+        const at = (r: number): boolean => {
+          const gx = me.x + ux * r;
+          const gz = me.z + uz * r;
+          proj(gx, renderGround(gx, gz), gz);
+          return visible();
+        };
+        // `aimMin` is the closest the solve ever puts the point; `flat` is the
+        // aim's own reach. Inside at `flat` → keep that distance (the shot's
+        // own ground), otherwise bisect for the farthest reach inside the pic.
+        const reach = Math.max(aimMin, flat);
+        if (at(reach)) {
+          px = me.x + ux * reach;
+          pz = me.z + uz * reach;
+          py = renderGround(px, pz);
+          pinT = Math.min(1, reach / Math.max(1e-3, flat));
+        } else if (at(aimMin)) {
+          let lo = aimMin;
+          let hi = reach;
+          for (let i = 0; i < 18; i++) {
+            const mid = (lo + hi) * 0.5;
+            if (at(mid)) lo = mid; else hi = mid;
+          }
+          px = me.x + ux * lo;
+          pz = me.z + uz * lo;
+          py = renderGround(px, pz);
+          pinT = Math.min(1, lo / Math.max(1e-3, flat));
+        }
+        // Still off-picture at the near end (camera mid-morph): leave the raw
+        // point — the next frames settle and the walk succeeds.
+      }
+      proj(px, py, pz);
+      // Behind the camera → the projection mirrors; leave the cursor alone.
+      if (tdPinTmp.z <= 1) {
+        xhairDbg.td.pinT = pinT;
+        controls.cursor.x = Math.max(0, Math.min(innerWidth,
+          (tdPinTmp.x * 0.5 + 0.5) * box.width + box.barX));
+        controls.cursor.y = Math.max(0, Math.min(innerHeight,
+          (1 - (tdPinTmp.y * 0.5 + 0.5)) * box.height + box.barY));
+        controls.cursorActive = true;
+      }
+      if (tdAdsBlend < TD_MORPH_SETTLE) tdAimPinPending = false;
+    }
+    // P393e: the HUD switches to the third-person layout once the morph is
+    // past halfway — crosshair back to the screen centre (the OS pointer is
+    // hidden by the lock anyway) and the ring onto the angular projection.
+    hudTick(dt, tdView && tdAdsBlend < 0.5);
   };
 
   const game: TerrafrontGame = {
@@ -1780,6 +2679,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
         poseYaw = y;
       }
       if (pitch !== undefined) controls.pitch = pitch;
+      // P392: a scripted pose owns the aim from here. In the top-down view the
+      // cursor solve runs every frame and would overwrite the angles a probe
+      // just set; clearing `cursorActive` suspends it until the mouse moves.
+      if (y !== undefined || pitch !== undefined) controls.cursorActive = false;
       truthSmoothX = me.x;
       truthSmoothZ = me.z;
     },
@@ -1800,11 +2703,24 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     },
     lowCarry: (on) => {
       if (typeof on === 'boolean') lowCarryForce = on;
-      return lowCarryForce ?? wallHolstered;
+      // P414: the automatic wall-holster carry is shelved, so the reported
+      // state is the F1 force only — the HUD must not claim a stowed rifle the
+      // rig is not drawing.
+      return lowCarryForce === true;
     },
     hitboxes: (on) => {
       if (typeof on === 'boolean') hitOverlay.setEnabled(on);
       return hitOverlay.on;
+    },
+    // P392: mode switch. Turning it OFF hands the mouse back to the third-person
+    // look; turning it ON drops the stale cursor so the crosshair re-centres on
+    // the next mouse move instead of jumping from wherever it was left.
+    topdown: (on) => {
+      if (typeof on === 'boolean' && on !== topDownSettings.enabled) {
+        setTopDownEnabled(on);
+        controls.cursorActive = false;
+      }
+      return topDownSettings.enabled;
     },
     // P291 — first-swap stutter. P277 preloads the GLBs, but three/WebGPU still
     // builds a render + shadow pipeline the FIRST time a gun's node materials
@@ -1833,8 +2749,14 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     // ten rounds, then none. Cycle the pool behind the boot overlay and
     // expire the warm-up puffs before the player gets control.
     warmupFx: async () => {
-      const p = new Vector3(0, terrainHeight(0, 0) + 0.2, 0);
-      for (let i = 0; i < 20; i++) tracers.impact(p, false, 0);
+      const from = new Vector3();
+      const dir = new Vector3();
+      camera.getWorldDirection(dir);
+      // P406: dust AND blood, from one list — `Tracers.warm` drains both pools.
+      // It used to be 20 ground impacts here, which silently skipped the blood
+      // pool and made the first shotgun hit compile 27 materials in one frame.
+      const at = new Vector3().copy(camera.position).addScaledVector(dir, 3);
+      tracers.warm(at);
       // P300: impact() only ever draws the spark card. The streak card, the nose
       // bead and the muzzle star/jet are separate materials that first draw on
       // the first REAL shot — the program watch caught 2 lazy compiles mid-fire
@@ -1842,9 +2764,6 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       // two things the player sees when they pull the trigger. Launch one round
       // twelve metres out and dry-fire once, then let both expire under the
       // boot overlay.
-      const from = new Vector3();
-      const dir = new Vector3();
-      camera.getWorldDirection(dir);
       from.copy(camera.position).addScaledVector(dir, 12);
       tracers.launch(from, dir, 300, 0, true);
       meAvatar.triggerFire(0.1);
@@ -1926,7 +2845,18 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     spinePitchMaxDeg: () => Math.round(readSpinePitchMaxDeg()),
     setSpinePitchMaxDeg: (deg) => { applySpinePitchMaxDeg(deg); },
     refs: { engine, controls, net, me, meAvatar, tracers, bulletHoles, remotes, mobs, debug: debugApi, reticle: reticleTuning,
-      xhair: xhairDbg },
+      xhair: xhairDbg,
+      /** P392: live top-down framing + the mode switch, for probes. */
+      topDown: topDownSettings,
+      /** P404: the ADS-entry pitch state, so a probe can tell "the entry never
+       *  fired" from "it fired but the lock pinned the angle". */
+      adsView: () => ({
+        blend: tdAdsBlend, goal: adsPitchGoal, drop: adsPitchDrop,
+        aiming: controls.aiming, topDown: controls.topDown,
+      }),
+      /** P397: the third-person fov/boom keys, so probes can assert the fov
+       *  handover between the overhead rig and the ADS cone. */
+      camSettings: cameraSettings },
   };
 
   engine.onUpdate((dt) => game.update(dt));

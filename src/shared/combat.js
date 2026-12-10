@@ -148,6 +148,45 @@ export function setMuzzleOffset(right, fwd, up) {
   return muzzleOffset;
 }
 
+/**
+ * P401: inside this range a round leaves the SHOULDER, not the rifle crown.
+ *
+ * Owner: "丧尸贴身玩家时…开火总是 miss". Measured cause: the skinned crown sits
+ * 0.75–1.3 m in front of the body (arms + barrel) while body collision holds a
+ * zombie at ~0.75 m, so a hugging target is level with or BEHIND the muzzle.
+ * `muzzle → aimPoint` then points backwards (measured: the chest sat −1.3 m
+ * along that axis) and the round leaves away from the reticle — the crosshair
+ * says "locked", the body takes no damage. Both ends must agree or the client's
+ * tracers and the authority's rounds disagree.
+ *
+ * At this distance the parallax the crown exists to cancel is a few
+ * millimetres, so the shoulder is both more correct and stable. Threshold is
+ * the crown reach plus a margin, NOT the 0.75 m offset: the bound pose reaches
+ * further than the fixed offset it was tuned against.
+ */
+export const CLOSE_LAUNCH_DIST = 1.6;
+
+/**
+ * P401: boom used for a sight line solved from the CURSOR (the top-down rig).
+ *
+ * The top-down camera sits ~14 m up, so the third-person camera point
+ * (shoulder − 6.4 m along the aim) is a fiction. With the 30–45° depression the
+ * cursor solve produces, that fictional point lands inside the slope BEHIND the
+ * player; `viewPoint` then hits terrain within its first metre and the
+ * convergence point becomes "the ground next to the target" instead of the body
+ * under the crosshair — the authority fires at that ground and every point-blank
+ * shot misses while the client's reticle sits on a chest. Measured on a slope:
+ * `viewTarget = 0`, aim 2.5 m short of a 0.8 m target.
+ *
+ * A boom of ~0 starts the sight line at the shoulder, which is the exact line
+ * `aimAt` solved, so aim / reticle / launch agree again. Both ends must use it:
+ * the client sends `td` on the input packet and the authority picks the same
+ * boom. Kept small but non-zero so `gap` stays a real distance.
+ */
+export const CURSOR_SIGHT_BOOM = 0.02;
+
+
+
 /** Stacked body spheres, `y` is above the feet. Last one is the head. */
 export const HIT_TIERS = [
   { y: 0.52, r: 0.36, head: false }, // hips / thighs

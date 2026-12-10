@@ -24,9 +24,17 @@
  */
 
 import { clampToWorld, ISLAND_RADIUS, terrainHeight, waterLevel } from './terrain.js';
-import { PLAYER_BODY_RADIUS } from './playerHitbox.js';
+import { MOB_BODY_RADIUS, PLAYER_BODY_RADIUS } from './playerHitbox.js';
 import { slopeDegAt, SLOPE_SLIDE_MIN_DEG } from './movement.js';
 import { resolveObstacles } from './obstacles.js';
+// P405: the sprint speed is the measured stride of the clip THIS id drew, and
+// the clip choice lives in the motion registry — so the gameplay numbers read
+// from it. This import is a cycle (motions.js imports the id helpers from
+// here), which is safe ONLY because neither module touches the other's
+// bindings at evaluation time: everything below runs inside functions, and
+// ESM/bundlers give function declarations their value during instantiation.
+// If you ever add a top-level `MOTIONS[...]` read here, break the cycle first.
+import { enemySprintSpeed } from './motions.js';
 
 export const ENEMY_KIND = 1;
 /**
@@ -46,68 +54,127 @@ export const ENEMY_BODY_COUNT = 3;
  * the authority's capsule file are indexed by pool index, NOT by these numbers
  * (HBC6); a role only says which pool a mob draws from.
  *
- * P390 (owner: "慢走动画应该用 zombie_walk_slow，快走才用 zombie_walk_mid"):
- * `run` is back as a real role — but it selects a DIFFERENT clip, not the same
- * clip at a different clock. The pool has three walk cycles and they do not
- * travel the same distance per stride (measured on the 1.97 m woman:
- * walk_slow 0.80, walk_mid 1.14, walk_mid2 1.00 m/s), so the two gaits are two
- * clips and the playback rate stays near 1. P389 removed the slot because there
- * was only one usable cycle; that is no longer true.
- */
-export const ENEMY_CLIP_ORDER = ['idle', 'walk', 'run', 'attack', 'death'];
-export const ENEMY_CLIP = { idle: 0, walk: 1, run: 2, attack: 3, death: 4 };
-/**
- * Slow-gait speed, m/s. P390: DERIVED from the clip, not from a feeling. The
- * slow cycle is a 4 s dragging shamble whose feet travel 0.44 m/s (man) /
- * 0.13 m/s (the 0.69 m woman, before her 2.4x draw scale) / 0.80 m/s (the
- * 1.97 m woman). Driving 1.15 m/s with it asks for a 2.7x-3.7x clock — the
- * small woman was pinned on the 3.2 clamp and skated. At 0.75 m/s every body
- * lands at 1.1x-2.4x, which is a shamble that still reads as one.
+ * P404 (owner: "冲刺等我换一个动画再加入，现在改成只保留慢走和标准速度，移动
+ * 速度要匹配动画步幅"): the sprint gait is GONE from the roles. It never had an
+ * animation of its own — the authority drove 2.4 m/s off the walk cycles, whose
+ * own feet travel 0.84–0.98 m/s, so the body was either skating or the clock
+ * was wound to 2.6x. What is left is two speeds, and each one is a MEASURED
+ * stride at rate 1:
  *
- * 0.75 also makes the gait ladder meaningful: a slow mob can never catch a
- * player walking at 1.8, so a crowd only closes distance when some of its
- * bodies sprint (see `enemyCanSprint`).
+ *   walk    (慢走)     walk_slow          0.42 / 0.31 / 0.69 m/s  (man / A / B)
+ *   stride  (标准速度) walk_mid, walk_mid2 0.92 / 0.91 / 0.98  and 0.84 / 0.96 / 0.86
+ *
+ * `ENEMY_SPEED` / `ENEMY_STRIDE_SPEED` below are the MEDIANS of those rows, and
+ * the client's per-mob rate = speed/(ground*scale) lands at 0.61–1.35 (walk)
+ * and 0.94–1.10 (stride) — i.e. every body plants its feet without the clock
+ * being wound. A future sprint needs its own GLB, its own stride row, and its
+ * own entry here; until then there is nothing to add.
  */
-export const ENEMY_SPEED = 0.75;
+export const ENEMY_CLIP_ORDER = ['idle', 'walk', 'stride', 'sprint', 'attack', 'death'];
+export const ENEMY_CLIP = { idle: 0, walk: 1, stride: 2, sprint: 3, attack: 4, death: 5 };
 /**
- * P387 (owner: "两种丧尸除了有走还有跑的动作"): a mob breaks into a run once the
- * player is inside this radius. Outside it, walking keeps the old kiting feel
- * for a player crossing the island; inside it, the run is what makes a crowd
- * feel like it is closing in.
+ * 慢走, m/s — the `walk` pool (`zombie_walk_slow`) at rate 1, median of the
+ * three bodies. The 4 s dragging shamble only carries its own feet 0.44 m of
+ * bind space per second, so this is what "slow" actually is; the previous 0.75
+ * was a number picked for feel and had to clock the small woman 2.4x to honour
+ * it. All three bodies now sit inside 0.61x–1.35x, which no one reads as a
+ * different cadence.
+ *
+ * It also settles the ladder: neither gait can catch a player walking at 1.8,
+ * so distance is closed by a crowd's numbers, not by any one body's speed.
+ */
+export const ENEMY_SPEED = 0.42;
+/**
+ * 标准速度, m/s — the `stride` pool (`walk_mid` / `walk_mid2`) at rate 1,
+ * median of the six measured rows. Those two cycles are authored at a normal
+ * human walking pace and every body travels 0.84–0.98 m/s with them, so ONE
+ * tier speed is enough here; the per-body rate only trims 6-10 %.
+ */
+export const ENEMY_STRIDE_SPEED = 0.91;
+/**
+ * P405 (owner 补了 `zombie_running_1/2.glb`): the sprint tier is BACK, now with
+ * real animations. The speed is not a constant — it is the measured stride of
+ * the clip THIS mob drew, at rate 1 (`enemySprintSpeed` in motions.js; running1
+ * travels 3.5–3.8 m/s, running2 1.95–2.2 m/s, so one shared number would put
+ * whichever clip lost the draw at a 0.7x or 1.5x clock). Everything about the
+ * tier is still stride-matched: the clock sits at 1 and the feet land where the
+ * body goes.
+ *
+ * Player walks 1.8 / sprints 4: only `running2` bodies can be walked away from
+ * at a stroll, `running1` bodies force a sprint — which is the pressure a horde
+ * is supposed to apply, gated behind `enemyCanSprint` (P419: 32 % of ids) and
+ * the `ENEMY_RUN_RANGE` trigger so the island is not full of marathon runners.
  */
 export const ENEMY_RUN_RANGE = 12;
 /**
- * Run speed, m/s, driven by the `run` pool clips (walk_mid / walk_mid2). The
- * player walks 1.8 and sprints 4, so a sprinting mob closes on a walking player
- * and can still be outrun.
+ * Speed above which the CLIENT plays the `sprint` clip, m/s. Both ends share
+ * it: the authority steps at the sprint stride, the client reads the wire
+ * speed. 1.5 sits between the fastest standard-walk state (0.91) and the
+ * slowest sprint body (running2 woman_a at her short height roll, 1.89).
  */
-export const ENEMY_RUN_SPEED = 2.4;
+export const ENEMY_SPRINT_MIN = 1.5;
 /**
- * Gait hysteresis, m/s. A single threshold flaps: the authority's speed is the
- * CLAMPED top speed, but the client sees the MEASURED speed of a body that is
- * being pushed sideways by its neighbours, so a mob at exactly the threshold
- * flips clip on alternate frames — the P388 failure, 12,000 switches in 12 s.
- * Enter high, leave low.
+ * P408 (owner: "少部分丧尸一开始就默认会冲刺"): share of bodies that are born
+ * in the sprint tier. Independent of `enemyIsQuick` (salt 7) — rolling these out
+ * of the quick pool only would make them 45% x 12% = 5% of the horde. Salt 8
+ * keeps the roll uncorrelated with body, height and clip draws.
+ *
+ * "Born sprinting" means the body NEVER waits for `ENEMY_RUN_RANGE`: from its
+ * first tick it steps at the measured stride of the running clip it drew,
+ * whether the target is 6 m or 60 m away. It still needs a target (the 55 m
+ * aggro radius) to actually chase — and it still walks back to its spawn if
+ * there is nobody in range, so the island does not drain into one corner.
  */
-export const ENEMY_RUN_ENTER_SPEED = 1.45;
-export const ENEMY_RUN_EXIT_SPEED = 1.15;
-/** Gait state machine shared by the client (from measured speed) and the
- *  authority (from its own top speed) so the two cannot pick different clips. */
-export function nextRunGait(running, speed) {
-  return running ? speed > ENEMY_RUN_EXIT_SPEED : speed > ENEMY_RUN_ENTER_SPEED;
+export const ENEMY_BORN_SPRINT_SHARE = 0.12;
+export function enemyBornSprinting(id) {
+  // `idNoise`'s salts are a modular ADD of one hash (h = base*A + salt*B), so
+  // neighbouring salts are NOT independent rolls. Using salt 8 on the bare id
+  // put ALL 12% of born sprinters into the same running1 clip and excluded
+  // every quickGait body — a horde of identical 3.7 m/s runners. XOR into a
+  // different input space first; that breaks the affine relation.
+  return idNoise((id | 0) ^ 0x5bd1e995, 8) < ENEMY_BORN_SPRINT_SHARE;
 }
 /**
- * P390 (owner: "不是每个丧尸都会激活快走"): only some bodies ever sprint. A
- * crowd where every member can accelerate reads as one creature with one mood;
- * a mix of shamblers and runners is what makes a horde legible at a distance.
+ * P404 (owner: "不是每个丧尸都会激活快走", kept from P390): a body's gait is a
+ * PROPERTY OF THE BODY, not of the moment. Some shamble, some walk at a normal
+ * pace; a crowd where every member moves at one speed reads as one creature
+ * with one mood. Because nothing switches at runtime there is no hysteresis, no
+ * latch state and no gait flag on the wire — the authority steps at the tier
+ * speed and the client gets that same number in `spd`.
  *
  * Deterministic in the id (a reconnect or a second client must not re-roll it)
- * and salted away from the body / height / clip rolls, so "can sprint" is not
+ * and salted away from the body / height / clip rolls, so the gait is not
  * correlated with being tall or having a particular idle.
  */
-export function enemyCanSprint(id) {
+export function enemyIsQuick(id) {
   return idNoise(id, 7) < 0.45;
 }
+/**
+ * P419: sprinting is now a SECOND roll, separate from the walk gait. Before
+ * this, every `quickGait` body (45 %) accelerated inside `ENEMY_RUN_RANGE`, so
+ * nearly half the horde ran at the player — "slightly fewer runners" cannot be
+ * expressed by shrinking `quickGait` without also turning standard walkers into
+ * shamblers. This keeps the walk split untouched and gates only the sprint.
+ *
+ * Salt 9 + XOR: `idNoise` salts are a modular add of one hash, so adjacent
+ * salts are affine, not independent. XOR first (same trick as born-sprint).
+ */
+export const ENEMY_SPRINT_SHARE = 0.32;
+export function enemyCanSprint(id) {
+  return idNoise((id | 0) ^ 0x27d4eb2d, 9) < ENEMY_SPRINT_SHARE;
+}
+/** Top speed of this body's gait, m/s. Used by `stepEnemy` and by anything that
+ *  needs the tier speed without a mob in hand. */
+export function enemyGaitSpeed(quick) {
+  return quick ? ENEMY_STRIDE_SPEED : ENEMY_SPEED;
+}
+/**
+ * Speed below which a body is standing, m/s — the one threshold the authority
+ * (clip choice) and the client (walk vs idle) share. It sits between the
+ * quietest moving state (the 0.55x walk-home drift of the slow tier, 0.23) and
+ * the jitter of a body held still by its neighbours.
+ */
+export const ENEMY_MOVE_EPSILON = 0.18;
 /**
  * P388b (owner: "应该是丧尸的转身速度太灵敏（特别是跟踪/攻击玩家时），看上去就
  * 鬼畜了"): the authority used to write `e.yaw = atan2(...)` outright every tick.
@@ -121,6 +188,28 @@ export function enemyCanSprint(id) {
  * up with a strafing player at 4 m, slow enough that the mesh cannot vibrate.
  */
 export const ENEMY_TURN_RATE = 3.6;
+
+/** P420 — where a corpse ends up lying.
+ *
+ *  The death clips are authored face-down along the body's own forward axis, so
+ *  before this every corpse on the island fell in exactly the direction it
+ *  happened to be charging: a 60-body wipe read as a parade of identical bodies.
+ *  A corpse now rolls up to ±70° off its charge vector as it goes down
+ *  (`idNoise(id, 11)`, so a reconnect cannot re-roll the pose and no two ids in
+ *  a pile share it). Past 70° the fall starts reading as "spun on the spot"
+ *  rather than "went down", which is why the spread is capped and not a full
+ *  turn: the body is dying where it stood, it is not a ragdoll yet in the far
+ *  tier (`ragdoll.ts` owns the near one).
+ *
+ *  Both numbers are client-only: the authority's yaw is untouched, because a
+ *  corpse no longer participates in steering, collision or the claw test — it is
+ *  skipped by `if (e.dead) continue` before any of that. */
+export const ENEMY_FALL_YAW_SPREAD = 1.22;
+/** Seconds the corpse takes to settle onto its final heading. Tuned against the
+ *  death clips' own pitch-over (~1.6-2.2 s): a shorter roll snaps the body
+ *  sideways mid-fall, a longer one leaves it visibly twisting after it landed. */
+export const ENEMY_FALL_SECONDS = 1.1;
+
 /** Shortest signed angle from `cur` to `target`, radians in (-π, π]. */
 export function wrapAngle(a) {
   while (a > Math.PI) a -= Math.PI * 2;
@@ -385,6 +474,26 @@ export const ENEMY_ATTACK_RANGE = 1.15;
  */
 export const ENEMY_ATTACK_HIT_RANGE = 1.45;
 /**
+ * P419: forward lunge while a swing is committed. The body used to be planted
+ * for the whole clip, so a player who simply kept walking backwards outran the
+ * hit frame every time: the wind-up is 0.58–1.09 s (32 % of 1.8–3.4 s clips)
+ * and 1.8 m/s of backpedal is 1–2 m of separation. The lunge closes at
+ * `ENEMY_ATTACK_LUNGE_SPEED` along the direction locked at wind-up, capped at
+ * `ENEMY_ATTACK_LUNGE_MAX` metres and stopped at body contact. A sprint still
+ * outruns it; a strafe still dodges it because the direction is committed.
+ */
+export const ENEMY_ATTACK_LUNGE_SPEED = 2.4;
+export const ENEMY_ATTACK_LUNGE_MAX = 1.8;
+/**
+ * P419: active frames around the scheduled contact. A single-tick test at the
+ * hit frame was binary: the player either happened to be inside 1.45 m on that
+ * exact 33 ms or the whole swing whiffed. Retesting for 0.12 s (≈4 ticks)
+ * catches a body that is already moving through the claw, without reopening
+ * the old "hit anywhere in the wind-up" hole — a player who left the pocket
+ * early is still out of range when the window opens.
+ */
+export const ENEMY_ATTACK_HIT_GRACE = 0.12;
+/**
  * P391: the same contact range, but expressed the way the test now runs —
  * from the MOB'S CENTRE to the PLAYER'S SURFACE. `clawConnects` subtracts the
  * body radius, so passing 1.45 there would reach 1.80 m centre-to-centre and
@@ -464,8 +573,14 @@ export const ENEMY_ATTACK_JITTER = 0.6;
 export const ENEMY_ATTACK_CONCURRENT = 3;
 /**
  * Keep mobs from stacking into one super-zombie (the upstream Z3D repulse).
+ *
+ * P419 (owner: "围攻时玩家会被堵住无法逃脱"): 1.6 -> 1.2. The old ring left
+ * 1.6 m between neighbours, and a player needs 2 x 0.75 m to pass between two
+ * bodies — every gap was a legal doorway. At 1.2 the same gap is 0.3 m short,
+ * so a closed ring is actually closed. Still 0.4 m of air between two 0.4 m
+ * bodies, so the horde does not turn into one overlapping mesh.
  */
-export const ENEMY_SEPARATION = 1.6;
+export const ENEMY_SEPARATION = 1.2;
 export const ENEMY_SEPARATION_FORCE = 1.4;
 /**
  * P360b: per-victim claw throttle, seconds. `ENEMY_ATTACK_CONCURRENT` alone is
@@ -485,6 +600,15 @@ export const ENEMY_HIT_INTERVAL = 0.75;
  */
 export const ENEMY_SPAWN_INNER = Math.round(ISLAND_RADIUS * 0.08);
 export const ENEMY_SPAWN_OUTER = Math.round(ISLAND_RADIUS * 0.98);
+/**
+ * P409: the one-time opening population is spread over the CENTRE of the map,
+ * not the whole play disc — the old full-disc ring left the middle empty and
+ * the shoreline crowded. 12%..68% of the island radius is a broad central band
+ * (~67..380 m on the default world): far enough that a spawn never lands in
+ * the player's face, close enough that a short walk finds the horde.
+ */
+export const ENEMY_INITIAL_INNER = Math.round(ISLAND_RADIUS * 0.12);
+export const ENEMY_INITIAL_OUTER = Math.round(ISLAND_RADIUS * 0.68);
 /** Standing population the spawner refills towards, corpses included. */
 export const ENEMY_MAX_TOTAL = 1024;
 /**
@@ -499,12 +623,36 @@ export const ENEMY_MID_RADIUS = 340;
 export const ENEMY_NEAR_STRIDE = 1;
 export const ENEMY_MID_STRIDE = 3;
 export const ENEMY_FAR_STRIDE = 8;
-/** Corpses fade out after this many seconds. P360: 6 -> 2.5, a 100-mob wipe at
- *  6 s left 100 extra bodies in the near tier, which is 100 more matrices and
- *  100 more snapshot rows for no visual gain. */
-export const ENEMY_CORPSE_SECONDS = 2.5;
+/** Corpses fade out after this many seconds.
+ *
+ *  P360: 6 -> 2.5, a 100-mob wipe at 6 s left 100 extra bodies in the near tier.
+ *  P420 (owner: "先做 C，尸体停留 15 秒"): back up to 15 s. The near tier no
+ *  longer cares — a corpse is skipped by `if (e.dead) continue` before it can
+ *  enter the tier lists, so 15 s costs NOTHING per tick, only snapshot rows and
+ *  a client pool slot. At a 2-4 kills/s pace that is ~30-60 bodies on screen,
+ *  which is exactly the population the ragdoll pass (near) + procedural fall
+ *  (far) are budgeted for. */
+export const ENEMY_CORPSE_SECONDS = 15;
 /** How close a wave may spawn to a living player. */
 export const ENEMY_SPAWN_CLEARANCE = 45;
+/**
+ * P399: leash. Before this every body retargeted the nearest living player no
+ * matter how far away that was, so the whole 1024-strong population slowly
+ * collapsed into ONE blob parked wherever the last player had stood. The next
+ * player spawned hundreds of metres from that blob and met nothing for minutes
+ * ("开始游戏没怎么遇到丧尸"). Bodies now only take up a chase inside
+ * `ENEMY_AGGRO_RADIUS` — or for `ENEMY_AGGRO_SECONDS` after being shot — and
+ * otherwise drift back to the patch they spawned on, which keeps the population
+ * spread over the island the way it was scattered.
+ */
+export const ENEMY_AGGRO_RADIUS = 55;
+/** A body that takes damage keeps the chase this long, even if the shooter runs
+ *  out of the radius — otherwise a long-range hit reads as if it never landed. */
+export const ENEMY_AGGRO_SECONDS = 8;
+/** Radius of the patch a body belongs to. Inside it, with no target, it stands. */
+export const ENEMY_HOME_RADIUS = 15;
+/** Walk-home speed as a fraction of `ENEMY_SPEED` — a drift, not a march. */
+export const ENEMY_HOME_SPEED = 0.55;
 
 export function makeEnemy(id, x, z, tick = 0) {
   // P389: one in three ids per body. Deterministic from the id so a
@@ -520,15 +668,34 @@ export function makeEnemy(id, x, z, tick = 0) {
     vx: 0,
     vz: 0,
     yaw: 0,
+    /** P399: the patch this body belongs to. Its spawn point, and where it
+     *  walks back to once no player is inside `ENEMY_AGGRO_RADIUS`. */
+    hx: x,
+    hz: z,
+    /** P399: tick until which a body that was shot keeps chasing regardless. */
+    aggroUntil: 0,
+    /** P409: hearing is a SEPARATE leash override — the gunshot, not a hit,
+     *  decides who this body chases. Kept apart from aggroUntil so a later hit
+     *  cannot silently retarget a listener onto the nearest player. */
+    hearUntil: 0,
+    hearTo: null,
     hp: ENEMY_HP,
     /** P386: per-body drawn-size multiplier relative to this variant's bind
      *  height (1 = authored T-pose size). Derived from the id, so the client
      *  rolls the identical number without a wire field, and the hit capsules
      *  (which are baked in bind space) use it on the authority side. */
     bodyScale: enemyBodyScale(id),
-    /** P390: whether this body ever takes the fast gait. Derived from the id,
-     *  so the client and the authority agree without a wire field. */
+    /** P390/P404: this body's permanent gait — 45 % of ids walk the standard
+     *  `stride` pool, the rest shamble on `walk`. Derived from the id, so the
+     *  client picks the same clip without a wire field; the speed it produces
+     *  does travel, as `spd`. */
+    quickGait: enemyIsQuick(id),
+    /** P419: this body may enter the sprint tier inside ENEMY_RUN_RANGE. Its
+     *  own roll (32 %), so "fewer runners" no longer means "fewer walkers". */
     canSprint: enemyCanSprint(id),
+    /** P408: born-and-stays sprinting (12% of ids). Permanent, id-derived —
+     *  no wire flag; the client sees it only as `spd` above ENEMY_SPRINT_MIN. */
+    bornSprint: enemyBornSprinting(id),
     /** P362: body-part hitboxes travel with the authority body, so a client
      *  cannot choose its own headshot geometry. */
     // P389: fallback tiers are per RIG FAMILY (both women share the same bone
@@ -542,6 +709,12 @@ export function makeEnemy(id, x, z, tick = 0) {
      *  but it may not walk, and it may not start another swing until this
      *  passes. Mirrors the client attack clip duration. */
     attackUntil: 0,
+    /** P419: the committed forward dir and the distance already covered during
+     *  this swing's lunge. Direction is locked at wind-up, exactly like yaw. */
+    attackLungeX: 0,
+    attackLungeZ: 0,
+    attackLungeUntil: 0,
+    attackLunged: 0,
     spawnTick: tick,
     /** P360: staggered far/mid simulation phase, so the 8-tick tier does not
      *  move the entire population on the same tick. */
@@ -554,12 +727,15 @@ export function makeEnemy(id, x, z, tick = 0) {
  * Returns null when this draw cannot honour the constraints — the caller simply
  * skips the spawn, no fallback into the player's face.
  */
-export function sampleEnemySpawn(players, radiusFn = Math.random) {
+export function sampleEnemySpawn(
+  players, radiusFn = Math.random,
+  inner = ENEMY_SPAWN_INNER, outer = ENEMY_SPAWN_OUTER,
+) {
   for (let i = 0; i < 12; i++) {
     const a = radiusFn() * Math.PI * 2;
     // sqrt keeps the samples area-uniform; a linear radius piles every mob into
-    // the middle of the island.
-    const r = Math.sqrt(radiusFn()) * (ENEMY_SPAWN_OUTER - ENEMY_SPAWN_INNER) + ENEMY_SPAWN_INNER;
+    // the middle of the band.
+    const r = Math.sqrt(radiusFn()) * (outer - inner) + inner;
     const x = Math.cos(a) * r;
     const z = Math.sin(a) * r;
     if (terrainHeight(x, z) < waterLevel(x, z) + 0.6) continue; // not in the water
@@ -593,14 +769,18 @@ export function stepEnemy(e, target, neighbors, dt, solid = true) {
   // P387: distance to the player also picks the gait. `speed` is the top speed
   // this tick is allowed to reach; the separation force below only redirects,
   // so a runner still has to be pushed toward the target by this term.
-  // P390: only a mob that rolled `canSprint` may take the fast gait — the rest
-  // are shamblers for life, which is what makes a horde read as individuals.
-  let speed = ENEMY_SPEED;
+  // P404: walk/stride is a per-body property (`enemyIsQuick`), not a reaction
+  // to distance. P405: the sprint tier is the one distance reaction left, and
+  // only a quickGait body has it — its speed is the drawn clip's own stride.
+  let speed = enemyGaitSpeed(e.quickGait);
   if (target && !target.dead) {
     const dx = target.x - e.x;
     const dz = target.z - e.z;
     const d = Math.hypot(dx, dz) || 1;
-    if (e.canSprint && d < ENEMY_RUN_RANGE) speed = ENEMY_RUN_SPEED;
+    // P408: a born sprinter ignores the 12 m trigger entirely — it is already
+    // running when the player first sees it. P419: everyone else needs BOTH
+    // the sprint roll and ENEMY_RUN_RANGE; quickGait only sets the walk clip.
+    if (e.bornSprint || (e.canSprint && d < ENEMY_RUN_RANGE)) speed = enemySprintSpeed(e.id);
     // Stop a hair short of the body so the attack range is reachable without
     // the two capsules occupying the same point. P390: `ENEMY_ATTACK_RANGE` is
     // 1.15 now, so the old `* 0.8` stop line (0.92 m) would park two bodies
@@ -614,6 +794,22 @@ export function stepEnemy(e, target, neighbors, dt, solid = true) {
     // this same number, so a player who circles a mob cannot make it vibrate.
     const bearing = mx || mz ? Math.atan2(-mx, -mz) : Math.atan2(-dx, -dz);
     e.yaw = turnToward(e.yaw || 0, bearing, ENEMY_TURN_RATE * dt);
+  } else if (e.hx !== undefined) {
+    // P399: no target (nobody inside the aggro radius) — walk back to the patch
+    // this body spawned on, at a drift. Mobs piled up by an earlier chase spread
+    // themselves out again instead of camping one spot forever.
+    const hx = e.hx - e.x;
+    const hz = e.hz - e.z;
+    const hd = Math.hypot(hx, hz);
+    if (hd > ENEMY_HOME_RADIUS) {
+      mx = hx / hd;
+      mz = hz / hd;
+      // P408: a born sprinter keeps its gait on the way home too — multiplying
+      // the stride by HOME_SPEED would drop it under ENEMY_SPRINT_MIN and make
+      // the client flip to the walking clip mid-stride.
+      speed = e.bornSprint ? enemySprintSpeed(e.id) : enemyGaitSpeed(e.quickGait) * ENEMY_HOME_SPEED;
+      e.yaw = turnToward(e.yaw || 0, Math.atan2(-mx, -mz), ENEMY_TURN_RATE * dt);
+    }
   }
   if (neighbors) {
     let sx = 0;
@@ -648,6 +844,44 @@ export function stepEnemy(e, target, neighbors, dt, solid = true) {
     e.z = oz;
   }
   e.y = terrainHeight(e.x, e.z);
+  return e;
+}
+
+/**
+ * P419: one tick of the committed attack lunge. Called INSTEAD of `stepEnemy`
+ * while the mob is inside its swing lock (the body may not steer during the
+ * clip). It walks along the direction frozen at wind-up, stops one body radius
+ * short of the victim, and counts the metres actually travelled so a wall or a
+ * crowd cannot turn a 1.8 m lunge into an unlimited slide.
+ *
+ * The anim is in-place; the translation is the "step in" the old planted swing
+ * was missing. A sprint still outruns 2.4 m/s, and a sidestep leaves the
+ * committed line — those are the two dodges this deliberately keeps.
+ */
+export function lungeEnemy(e, target, dt) {
+  if (e.dead || !target || target.dead) return e;
+  const left = ENEMY_ATTACK_LUNGE_MAX - (e.attackLunged || 0);
+  if (left <= 1e-6) return e;
+  const stop = PLAYER_BODY_RADIUS + MOB_BODY_RADIUS + 0.02;
+  const dx = target.x - e.x;
+  const dz = target.z - e.z;
+  const d = Math.hypot(dx, dz);
+  if (d <= stop) return e;
+  const step = Math.min(ENEMY_ATTACK_LUNGE_SPEED * dt, left, d - stop);
+  if (step <= 1e-6) return e;
+  const [cx, cz] = clampToWorld(
+    e.x + (e.attackLungeX || 0) * step,
+    e.z + (e.attackLungeZ || 0) * step, 10);
+  const [ox, oz] = resolveObstacles(cx, cz, MOB_BODY_RADIUS);
+  const moved = Math.hypot(ox - e.x, oz - e.z);
+  e.x = ox;
+  e.z = oz;
+  e.y = terrainHeight(ox, oz);
+  e.attackLunged = (e.attackLunged || 0) + moved;
+  // The swing is a body action, not locomotion: no residual velocity, or the
+  // next normal `stepEnemy` would inherit the lunge as a shove.
+  e.vx = 0;
+  e.vz = 0;
   return e;
 }
 

@@ -70,7 +70,9 @@ function inspect(path) {
 function guessSlot(name) {
   const n = name.toLowerCase();
   if (n.includes('idle')) return 'idle';
-  if (n.includes('walk') || n.includes('run')) return 'run';
+  if (n.includes('slow')) return 'walk'; // 慢走
+  if (n.includes('walk')) return 'stride'; // 标准速度
+  if (n.includes('run') || n.includes('sprint')) return 'sprint'; // needs a tier in enemies.js
   if (n.includes('attack') || n.includes('scratch') || n.includes('kick')) return 'attack';
   if (n.includes('death') || n.includes('dying')) return 'death';
   if (n.includes('scream')) return 'null';

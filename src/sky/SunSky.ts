@@ -22,7 +22,7 @@
  * probes): jump the clock and bake everything now.
  */
 
-import { Color, CubeCamera, HalfFloatType, HemisphereLight, Scene, Vector3 } from 'three';
+import { CubeCamera, HalfFloatType, HemisphereLight, Scene, Vector3 } from 'three';
 import { DirectionalLight } from 'three';
 import { positionWorldDirection } from 'three/tsl';
 import { CubeRenderTarget, type Renderer } from 'three/webgpu';

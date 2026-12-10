@@ -1,6 +1,17 @@
 import { Object3D, ShadowNode } from 'three/webgpu';
 import type { Light, LightShadow } from 'three/webgpu';
 
+// P432 leak telemetry: `own` minus `disown` across ALL instances. A constant
+// value means every rebuilt weapon's meshes left the skip sets; a growing one
+// means removed meshes are still registered (and pin their material clones).
+let shadowLiveTotal = 0;
+function shadowLiveSync(delta: number): void {
+  shadowLiveTotal += delta;
+  const w = globalThis as unknown as { __tf?: Record<string, unknown> };
+  w.__tf = w.__tf ?? {};
+  w.__tf.selfShadowLive = shadowLiveTotal;
+}
+
 /**
  * P210b: a per-light shadow node that skips a fixed set of objects — used by
  * each avatar's chest torch so the holder never appears in their own shadow
@@ -44,7 +55,16 @@ export class SelfShadowNode extends ShadowNode {
 
   /** Register one of the holder's meshes (idempotent). */
   own(object: Object3D): void {
+    const was = this.skip.has(object);
     this.skip.add(object);
+    if (!was) shadowLiveSync(1);
+  }
+
+  /** P432: counterpart of own() — a rebuilt weapon's meshes must leave the
+   *  skip set, or the set pins every dead gun (and its material clones)
+   *  alive forever: own() had no remove path and swaps accumulated. */
+  disown(object: Object3D): void {
+    if (this.skip.delete(object)) shadowLiveSync(-1);
   }
 
   /**

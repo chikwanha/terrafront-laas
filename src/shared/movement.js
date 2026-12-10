@@ -5,17 +5,56 @@
  */
 import { clampToWorld, terrainHeight, waterLevel } from './terrain.js';
 import { PLAYER_RADIUS, resolveObstacles } from './obstacles.js';
-import { blockOutOfMobs } from './playerHitbox.js';
+import { blockOutOfMobs, sweepBlockMobs } from './playerHitbox.js';
 
 /**
- * Top ground speed with the move stick fully pushed, m/s. Went 2 -> 3 for the
- * jog gait (P125) and back to 2 when the jog was shelved (P127): the plain
- * walk clip is authored at 1.13 m/s and 3 m/s asked 2.79x of it, a scurry of
- * ~4 steps/s. At 2 the same clip plays 1.77x — brisk, still readable. The
- * sprint multiplier absorbs the change so the sprint stays at 4 m/s.
+ * Top ground speed with the move stick fully pushed, m/s.
+ *
+ * P416 (user call): plain locomotion went back to the tactical walk clip
+ * `rifle aiming walking_fit` (the `Walk Forward_fit` retarget read badly), and
+ * that clip is authored at 1.00 m/s. 1.8 is the pace the rest of the game was
+ * balanced around and it plays the clip at 1.8x — 2.6 steps/s, brisk but with
+ * the planted foot still landing where the ground passes (the stride constant
+ * is what prevents skating, not the speed). SPRINT_MULT is back to 3 in the same
+ * change so the sprint top speed stays exactly where it always was (5.4 m/s):
+ * walk and sprint are 1.8 / 5.4.
+ *
+ * History: 2 -> 3 for the jog gait (P125), back to 2 when the jog was shelved
+ * (P127), then 1.8, then 2.4 while the walk clip was a 2.4 m/s stride (P414),
+ * now 1.8 again with the tactical clip at 1.0.
  */
 export const PLAYER_SPEED = 1.8;
 export const SPRINT_MULT = 3;
+/**
+ * P392: retreat costs half the pace (user call: "玩家后退速度减慢一半").
+ *
+ * Backpedal is already a separate stride clip on the client (`BACK_STRIDE`), so
+ * this is a movement-number change, not an animation one: `stepPlayer` scales the
+ * top speed by the FORWARD component of the move input, and the gait picks the
+ * back clip from the measured speed as before — at 0.9 m/s that clip plays at
+ * 0.81x, above its 0.8 floor, so the feet still land where the ground passes.
+ *
+ * The factor ramps linearly with the dot product instead of switching on at
+ * "pure backwards", so a diagonal (S+A) is taxed by its backward share (0.65)
+ * and a pure side-step is not taxed at all — no speed step at any heading, and
+ * no way for the ramp to disagree between prediction and authority, since both
+ * read the same `input.mx/mz/yaw`.
+ *
+ * P417 (owner: "玩家后退时移动速度减半的设定暂时取消"): shelved — the factor is
+ * back to 1, the whole mechanism is left in place so re-enabling is one number.
+ * The gait side needs nothing: with no tax, a backpedal walks at PLAYER_SPEED
+ * and the walk clip plays at its own rate exactly like any other heading.
+ */
+export const BACKPEDAL_FACTOR = 1;
+/** 1 when moving forward/sideways, BACKPEDAL_FACTOR straight back. */
+export function backpedalFactor(mx, mz, yaw) {
+  const len = Math.hypot(mx, mz);
+  if (!(len > 1e-6)) return 1;
+  // forwardOf(yaw) is (-sin, -cos); dot > 0 means the stick points forward.
+  const fdot = (-Math.sin(yaw) * mx - Math.cos(yaw) * mz) / len;
+  const back = Math.max(0, -fdot);
+  return 1 + (BACKPEDAL_FACTOR - 1) * back;
+}
 /**
  * Top speed while aiming down sights, m/s (P158, user call): ADS walking is a
  * deliberate crouch-step, capped at 1 m/s — about 55% of the walk. This is the
@@ -35,10 +74,10 @@ export const SPRINT_MULT = 3;
 export const AIM_SPEED = 1;
 /**
  * Top speed while holding the trigger (hip fire), m/s. No longer covers ADS —
- * P158 gave aiming its own, tighter AIM_SPEED cap above. Equal to PLAYER_SPEED
- * right now, so the clamp is a no-op — it is kept because the two numbers move
- * independently: raise the walk again and the rifle-up cap immediately bites
- * (it kept 3 -> 2 honest while it lasted).
+ * P158 gave aiming its own, tighter AIM_SPEED cap above. Tracked PLAYER_SPEED
+ * through every walk-speed change (P414 1.8 -> 2.4, P416 back to 1.8) so hip
+ * fire still costs nothing: the clamp stays a no-op, and the two constants still
+ * move independently if a hip-fire tax is ever wanted.
  *
  * The clamp lives in `stepPlayer`, so the client's prediction and the server's
  * authority apply it identically. It keys off INPUT flags, never off
@@ -455,6 +494,23 @@ export function stepPlayer(p, input, dt, blockers = null) {
     mz /= len;
   }
 
+  // P392: backpedal tax. Keyed off the input vector and the aim yaw, both of
+  // which travel in the same packet, so prediction and authority always agree;
+  // it multiplies the top speed (so the ADS / rifle-up caps still win, they are
+  // upper bounds) and leaves the slope curve below untouched.
+  //
+  // P405: sprint is exempt while neither aiming nor firing. The tax measures
+  // "stepping backwards relative to the aim yaw", but a sprinting body faces
+  // its TRAVEL direction (same rule the remote avatars use), so sprinting away
+  // from the crosshair (S held, camera swung around) reads as pure backpedal
+  // against the yaw and was halved 5.4 -> 2.7 m/s. Aiming / firing still tax:
+  // with those held the body IS in the shoot-and-step stance the tax was
+  // written for, sprint flag or not.
+  const backMul = (input.sprint && !input.aiming && !input.fire)
+    ? 1
+    : backpedalFactor(input.mx || 0, input.mz || 0,
+      typeof input.yaw === 'number' ? input.yaw : p.yaw);
+
   // P227: sample the ground BEFORE moving. gx/gz is the steepest-ascent
   // direction, its length is tan(slope), and the dot with the move input is
   // the signed climb rate — the heightfield equivalent of Rapier's normal.
@@ -471,7 +527,7 @@ export function stepPlayer(p, input, dt, blockers = null) {
   const slopeMul = climb >= 0
     ? 1 + (SLOPE_UP_FACTOR - 1) * tSlope
     : 1 + (SLOPE_DOWN_FACTOR - 1) * tSlope;
-  const walkSpeed = speed * slopeMul;
+  const walkSpeed = speed * slopeMul * backMul;
 
   // Rapier `is_wall && climbing && !climbing_intent`: the face cannot be
   // climbed, so delete the uphill part of the input and keep only the
@@ -576,11 +632,21 @@ export function stepPlayer(p, input, dt, blockers = null) {
     p.vz + (mz * walkSpeed + slideVz - p.vz) * k,
   );
 
+  // P419: sweep the MOVE against live mobs before it is committed. The old
+  // push-out only looked at the endpoint, so a step that crossed a body (or a
+  // gap narrower than two body radii) could land on the far side and escape a
+  // surround. This clamps at the first contact and slides along it, so a closed
+  // ring stays closed while a single body is still walked around smoothly.
+  let sx = step.x;
+  let sz = step.z;
+  if (blockers && blockers.length) {
+    [sx, sz] = sweepBlockMobs(p.x, p.z, step.x, step.z, p.y, blockers);
+  }
   // P142: trunks and rocks block the body. Position-only push-out — the
   // velocity keeps pointing into the obstacle, so the next tick's push-out
   // makes the body SLIDE along the trunk instead of sticking to it. Both the
   // server's authority and the client's prediction run this identical code.
-  const [ox, oz] = resolveObstacles(step.x, step.z, PLAYER_RADIUS);
+  const [ox, oz] = resolveObstacles(sx, sz, PLAYER_RADIUS);
   // P391: living mobs are solid too. Same position-only push-out as the trunks
   // above, so the body slides along a zombie instead of sticking to it, and the
   // same code runs on the server and in the client's prediction — otherwise the

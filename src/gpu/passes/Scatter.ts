@@ -41,6 +41,7 @@ import {
   vec3,
   vec4,
 } from 'three/tsl';
+import { setCanopyCpu } from '../../world/CanopyCpu';
 import type { WorldSeed } from '../../core/Seed';
 import type { Heightfield } from '../../world/Heightfield';
 import { LAKE_LEVEL, RELIEF_SCALE, TREELINE, WORLD_SIZE } from '../../world/WorldConst';
@@ -361,6 +362,45 @@ export async function buildCanopyMap(
   })().compute(Math.max(trees.count, 1));
   splatK.setName('canopySplat');
   await renderer.computeAsync(splatK);
+
+  // P410: CPU mirror of the same field. The top-down x-ray asks the identical
+  // question the lighting does ("is this sight line under canopy?") on the CPU,
+  // so one boot-time readback (4 MB) beats a per-frame async round trip.
+  // Same 3×3 blur + normalisation as packK below, so the two fields agree.
+  const accumAttr = (accum as unknown as { value: unknown }).value;
+  const ab = await renderer.getArrayBufferAsync(
+    accumAttr as Parameters<Renderer['getArrayBufferAsync']>[0],
+  );
+  const raw = new Uint32Array(ab);
+  {
+    const n = CANOPY_RES;
+    const out = new Float32Array(n * n);
+    const cl = (v: number) => (v < 0 ? 0 : v > n - 1 ? n - 1 : v);
+    // separable 3×3 box blur (same field packK builds on the GPU), as a
+    // rolling pair of rows: ~6 reads/texel instead of 9.
+    let hA = new Uint32Array(n);
+    let hB = new Uint32Array(n);
+    let hC = new Uint32Array(n);
+    const horiz = (dst: Uint32Array, y: number): void => {
+      const base = y * n;
+      for (let x = 0; x < n; x++) {
+        dst[x] = raw[base + cl(x - 1)] + raw[base + x] + raw[base + cl(x + 1)];
+      }
+    };
+    horiz(hA, 0);
+    horiz(hB, 0);
+    for (let y = 0; y < n; y++) {
+      horiz(hC, cl(y + 1));
+      const base = y * n;
+      for (let x = 0; x < n; x++) {
+        const v = Math.min(1, (hA[x] + hB[x] + hC[x]) / (9 * 255) / 1.6);
+        out[base + x] = Math.pow(v, 0.75);
+      }
+      const t = hA; hA = hB; hB = hC; hC = t;
+    }
+    setCanopyCpu(n, out);
+  }
+
 
   const tex = new StorageTexture(CANOPY_RES, CANOPY_RES);
   tex.generateMipmaps = false;

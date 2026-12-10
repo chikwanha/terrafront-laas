@@ -204,7 +204,11 @@ async function bakeVariant(cfg, motions) {
     if (!src) throw new Error(`motion "${key}" was not loaded`);
     const links = linkRig(target, src, cfg.rig);
     const entry = { key, src, links, sampler: makeSampler(target, src, links), ground: 0 };
-    if (MOTIONS[key].slot === 'walk') {
+    // P404/P405: every locomotion slot carries a measured ground speed. The
+    // `stride` clips used to be the sprint pool and their HBC6 row held 0,
+    // which is why the authority clocked them at rate 1 while the body moved
+    // 2.4 m/s — the skating this table exists to prevent.
+    if (MOTIONS[key].slot === 'walk' || MOTIONS[key].slot === 'stride' || MOTIONS[key].slot === 'sprint') {
       entry.ground = measureGroundSpeed(src, target, links, entry.sampler).speed;
     }
     return entry;

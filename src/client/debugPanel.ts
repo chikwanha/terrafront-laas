@@ -11,7 +11,7 @@ import type { Engine } from '../core/Engine';
 import { frameBox } from '../core/frame';
 import type { TerrafrontGame } from '../game/TerrafrontGame';
 import {
-  MUZZLE_FWD, MUZZLE_RIGHT, MUZZLE_UP, muzzleOffset, setMuzzleOffset,
+  muzzleOffset, setMuzzleOffset,
   setShoulderOffset, shoulderOffset,
 } from '../shared/combat.js';
 import {
@@ -21,19 +21,29 @@ import {
   setHoldScale, setMovePerMs, setMoveExponent, setMoveVertical, setZeroRange, sustainedMoa, weaponTuning, zeroRange,
 } from '../shared/weapons.js';
 import { resetReticleTuning, reticleTuning } from '../game/reticle';
-import { cameraSettings, DEFAULT_CAMERA, resetCameraSettings } from '../shared/camera.js';
+import { resetTopDownSettings, topDownSettings } from './topDown.js';
+import { occlusionSettings, xraySettings } from './occlusion.js';
+import { syncEnemyXrayUniforms } from './enemyFleet.js';
+import { canopyKnobs, setCanopyKnobs, canopySettings, setCanopyAlpha } from '../render/VegInstance.js';import { cameraSettings, DEFAULT_CAMERA, resetCameraSettings } from '../shared/camera.js';
 import {
-  resetTorchMount, setTorchAdaptTest, setTorchAxisFade, torchAngle, torchAxisFade,
+  setTorchAdaptTest, setTorchAxisFade, torchAngle, torchAxisFade,
   torchBeamGain, torchDustGain, torchFlareDayFloor,
   torchIntensity, torchMount, torchRange, touchTorchMount,
 } from './player.js';
 import {
-  resetWeaponRig, rigFor, touchWeaponRig, WEAPON_RIG_DEFAULTS,
+  resetWeaponRig, rigFor, touchWeaponRig,
   WEAPON_TYPES, type WeaponRigType,
 } from './weaponRig.js';
 import { windU } from '../render/Wind.js';
 import { setVegLodScale } from '../render/VegInstance.js';
 import { audio } from './audio.js';
+import {
+  MOB_BODY_RADIUS, MOB_BODY_RADIUS_DEFAULT, PLAYER_BODY_RADIUS, setMobBodyRadius,
+} from '../shared/playerHitbox.js';
+import {
+  GUN_HEARING_DEFAULT, HEARING_HOLD_DEFAULT, gunHearing, hearingHold,
+  resetHearing, setGunHearing, setHearingHold,
+} from '../shared/hearing.js';
 
 export interface DebugPanelApi {
   setVisible(v: boolean): void;
@@ -98,10 +108,11 @@ export function initDebugPanel(
       base: number; max: number; n95: number;
       delay: number; rate: number; reset: number; cone: number;
     } | null): void;
+    sendMobRadius(v: number): void;
+    sendHearing(v: { shotgun: number; smg: number; carbine: number; rifle: number; hold: number }): void;
     sendTime(p: { h?: number; s?: number; lat?: number; d?: number }): void;
     onTime?: (m: { h: number; s?: number; lat?: number; d?: number }) => void;
   };
-  const me = game.refs.me as { x: number; y: number; z: number };
 
   // Mirror the authoritative clock without replacing the game's own handler.
   let clockHour = 10.5;
@@ -147,6 +158,186 @@ export function initDebugPanel(
     key: 'fly.speed', label: '飞行速度 (m/s)', min: 1, max: 300, step: 1, persist: false,
     get: () => freeFly?.speed ?? 40,
     set: (v) => { if (freeFly) freeFly.speed = v; },
+  });
+
+  // --- top-down view (P392) --------------------------------------------------
+  // The camera distance and angle of the fixed overhead rig. These are framing
+  // preferences, so they persist like `cam.*`; the mode switch itself is a
+  // checkpoint below (localStorage + `?td=0`), not a number.
+  add({
+    key: 'td.dist', label: '相机距离 (m)', min: 4, max: 40, step: 0.5,
+    get: () => topDownSettings.dist,
+    set: (v) => { topDownSettings.dist = v; },
+  });
+  add({
+    key: 'td.pitch', label: '俯角 (°)', min: 15, max: 89, step: 1,
+    get: () => topDownSettings.pitchDeg,
+    set: (v) => { topDownSettings.pitchDeg = v; },
+  });
+  add({
+    key: 'td.fov', label: '视野 (°)', min: 25, max: 85, step: 1,
+    get: () => topDownSettings.fov,
+    set: (v) => { topDownSettings.fov = v; },
+  });
+  add({
+    key: 'td.yaw', label: '朝向 (°)', min: -180, max: 180, step: 1,
+    get: () => topDownSettings.yawDeg,
+    set: (v) => { topDownSettings.yawDeg = v; },
+  });
+  add({
+    key: 'td.aimMin', label: '准星最近 (m)', min: 0.5, max: 6, step: 0.1,
+    get: () => topDownSettings.aimMin,
+    set: (v) => { topDownSettings.aimMin = v; },
+  });
+  // P417 (owner: "准星距离玩家越远，相机会跟随过去，并且稍微抬高相机高度"):
+  // the trail. Strength × the aim's distance past the dead zone, capped, and the
+  // height gain at full trail. All four are feel knobs, not measurements.
+  add({
+    key: 'td.panFollow', label: '牵引强度', min: 0, max: 4, step: 0.05,
+    get: () => topDownSettings.panFollow,
+    set: (v) => { topDownSettings.panFollow = v; },
+  });
+  add({
+    key: 'td.panStart', label: '起跟距离 (m)', min: 0, max: 40, step: 0.5,
+    get: () => topDownSettings.panStartM,
+    set: (v) => { topDownSettings.panStartM = v; },
+  });
+  add({
+    key: 'td.panMax', label: '最大平移 (m)', min: 0, max: 60, step: 0.5,
+    get: () => topDownSettings.panMaxM,
+    set: (v) => { topDownSettings.panMaxM = v; },
+  });
+  add({
+    key: 'td.panLift', label: '牵引抬升 (m)', min: 0, max: 30, step: 0.1,
+    get: () => topDownSettings.panLiftM,
+    set: (v) => { topDownSettings.panLiftM = v; },
+  });
+  add({
+    key: 'td.panRate', label: '跟随速率', min: 1, max: 40, step: 0.5,
+    get: () => topDownSettings.panRate,
+    set: (v) => { topDownSettings.panRate = v; },
+  });
+  // P396: the aim magnetism. `hover` is the radius where the aim point IS the
+  // chest; `snap` is the outer edge of the blend band. Raising `snap` alone
+  // widens the pull; setting it equal to `hover` turns the blend off.
+  add({
+    key: 'td.hoverRad', label: '躯干吸附半径 (m)', min: 0.1, max: 3, step: 0.05,
+    get: () => topDownSettings.hoverRadius,
+    set: (v) => {
+      topDownSettings.hoverRadius = v;
+      topDownSettings.snapRadius = Math.max(topDownSettings.snapRadius, v);
+    },
+  });
+  add({
+    key: 'td.snapRad', label: '吸附外沿 (m)', min: 0.1, max: 8, step: 0.1,
+    get: () => topDownSettings.snapRadius,
+    set: (v) => { topDownSettings.snapRadius = Math.max(v, topDownSettings.hoverRadius); },
+  });
+  // P406b: height offset of the locked entry's aim point from the body's chest,
+  // METRES (+ = above the chest, − = lower, ~−1.0 = the feet). A displacement
+  // instead of a degree bias, so the same number means the same body part at
+  // every range. Only the locked entry uses it; a free cursor still levels.
+  add({
+    key: 'td.adsChestOff', label: 'ADS 进镜瞄准高度偏移 (m)', min: -1.2, max: 1.2, step: 0.05,
+    get: () => topDownSettings.adsChestOffsetM,
+    set: (v) => { topDownSettings.adsChestOffsetM = v; },
+  });
+  // P394: the occlusion gate's feel knobs. `budget` stays code-side (it is a
+  // performance guard, not a taste), the two timers are what the owner tunes.
+  add({
+    key: 'td.occFade', label: '遮挡淡出 (s)', min: 0.02, max: 0.6, step: 0.01,
+    get: () => occlusionSettings.fade,
+    set: (v) => { occlusionSettings.fade = v; },
+  });
+  add({
+    key: 'td.occHold', label: '遮挡判定保持 (s)', min: 0.02, max: 0.6, step: 0.01,
+    get: () => occlusionSettings.hold,
+    set: (v) => { occlusionSettings.hold = v; },
+  });
+  // P395/P411: translucent occluders — how far around the sight line the
+  // crowns/trunks fade, and how much of them survives the cut.
+  // `inner` is the fully-see-through radius, `outer` where they are solid
+  // again; both are metres, measured at the crown surface to the camera→player
+  // line.
+  add({
+    key: 'td.canopyAlpha', label: '遮挡物保留不透明度', min: 0, max: 1, step: 0.02,
+    get: () => canopySettings.alpha,
+    set: (v) => { canopySettings.alpha = v; setCanopyAlpha(v); },
+  });
+  add({
+    key: 'td.canopyIn', label: '冠层净空 (m)', min: 0, max: 20, step: 0.5,
+    get: () => canopyKnobs().inner,
+    set: (v) => setCanopyKnobs(v, Math.max(canopyKnobs().outer, v + 0.5)),
+  });
+  add({
+    key: 'td.canopyOut', label: '冠层恢复距离 (m)', min: 1, max: 40, step: 0.5,
+    get: () => canopyKnobs().outer,
+    set: (v) => setCanopyKnobs(Math.min(canopyKnobs().inner, v - 0.5), v),
+  });
+  // P398: understory (shrub/fern) self-bubble. Shrubs no longer follow the
+  // camera sight line — only the crowns hugging the player dissolve, out to
+  // this clearance. 0 = shrubs never fade (they then hide the player body).
+  add({
+    key: 'td.canopySelf', label: '灌木自身净空 (m)', min: 0, max: 12, step: 0.1,
+    get: () => canopyKnobs().self,
+    set: (v) => setCanopyKnobs(canopyKnobs().inner, canopyKnobs().outer, v),
+  });
+
+  // --- top-down x-ray silhouettes (P410) --------------------------------------
+  // A body the player can SEE whose overhead view is under canopy draws as a
+  // highlighted silhouette instead of vanishing into the leaves.
+  add({
+    key: 'xray.width', label: '轮廓厚度 (m)', min: 0.01, max: 0.2, step: 0.01,
+    get: () => xraySettings.width,
+    set: (v) => { xraySettings.width = v; syncEnemyXrayUniforms(); },
+  });
+  add({
+    key: 'xray.fill', label: '轮廓填充不透明度', min: 0.05, max: 0.8, step: 0.05,
+    get: () => xraySettings.fill,
+    set: (v) => { xraySettings.fill = v; syncEnemyXrayUniforms(); },
+  });
+  add({
+    key: 'xray.coverage', label: '冠层判定阈值', min: 0.1, max: 0.9, step: 0.05,
+    get: () => xraySettings.coverage,
+    set: (v) => { xraySettings.coverage = v; },
+  });
+  add({
+    key: 'xray.range', label: '轮廓距离 (m)', min: 10, max: 90, step: 5,
+    get: () => xraySettings.range,
+    set: (v) => { xraySettings.range = v; },
+  });
+
+  // --- player / mob body collision (P418) ------------------------------------
+  // The single knob the owner asked for: how close the player can walk to a
+  // live zombie. Stop distance = PLAYER_BODY_RADIUS + this value, so 0.4 keeps
+  // the authored 0.75 m. It must reach the authority: `blockOutOfMobs` runs on
+  // both ends and a client-only change would rubber-band back every tick.
+  // Claw reach is intentionally NOT derived from this — it stays at centre
+  // distance 1.45 m, so tuning body collision cannot silently buff the claw.
+  add({
+    key: 'mob.radius', label: '丧尸碰撞半径 (m)', min: 0.05, max: 1.2, step: 0.01,
+    get: () => MOB_BODY_RADIUS,
+    set: (v) => { setMobBodyRadius(v); net.sendMobRadius(MOB_BODY_RADIUS); },
+  });
+
+  // --- zombie hearing (P409) --------------------------------------------------
+  // Radii follow real gunshot reports (12 ga < 9 mm SMG < 5.56 carbine < 7.62
+  // rifle), scaled down to the ~1.1 km map. AI runs on the authority, so every
+  // edit is mirrored; the payload is replayed after a reconnect.
+  const pushHearing = () => net.sendHearing({ ...gunHearing, hold: hearingHold });
+  for (const [gun, label] of [
+    ['shotgun', '霰弹枪'], ['smg', '冲锋枪'], ['carbine', '卡宾枪'], ['rifle', '步枪'],
+  ] as const) {
+    add({
+      key: `hear.${gun}`, label: `${label}枪声吸引半径 (m)`, min: 20, max: 600, step: 5,
+      get: () => gunHearing[gun],
+      set: (v) => { setGunHearing(gun, v); pushHearing(); },
+    });
+  }
+  add({
+    key: 'hear.hold', label: '听到后追击时长 (s)', min: 1, max: 40, step: 0.5,
+    get: () => hearingHold,
+    set: (v) => { setHearingHold(v); pushHearing(); },
   });
 
   // --- ballistics / mount ----------------------------------------------------
@@ -334,6 +525,9 @@ export function initDebugPanel(
       exposureSoftK: { value: number };
       exposureAdapt: { value: number };
       exposureComp: { value: number };
+      /** P413 QA gains: 1 = as authored, 0 = layer off (same-frame A/B) */
+      aoGain?: { value: number };
+      sscsGain?: { value: number };
     };
     /** P308: the JS-side auto-exposure curve, driven at 4 Hz by TerrainScene */
     exposureTuning?: {
@@ -675,6 +869,24 @@ export function initDebugPanel(
         <input type="range" data-key="fly.speed" min="1" max="300" step="1" value="40">
         <span class="val" data-val="fly.speed"></span></div>
       <label class="hint">鼠标转向需先点击画面锁定指针；F1 面板打开时飞行按键暂停。</label></div>
+    <div class="grp"><h3>俯视角射击（P392）</h3>
+      <label><input type="checkbox" id="qa-topdown"> 俯视角模式（准星跟鼠标，指到丧尸自动瞄躯干）</label>
+      <label><input type="checkbox" id="qa-occlusion"> 遮挡剔除（树/石/建筑/地形挡住的不渲染）</label>
+      <label><input type="checkbox" id="qa-xray"> 透视轮廓（已弃置：冠层/树干挡住时角色亮剪影，仅留作对照）</label>
+      <label><input type="checkbox" id="qa-canopy-fade"> 遮挡半透明（俯视下相机→玩家视线上的树冠/树干变半透明）</label>
+      <label><input type="checkbox" id="qa-td-ads-lock"> ADS 锁定进镜（锁定敌人时按它的高低取俯仰，未锁定才拉平）</label>
+      ${bindings.filter((b) => b.key.startsWith('td.') || b.key.startsWith('xray.')).map(rowHtml).join('')}
+      <button class="btn" data-act="td-reset">复位俯视角</button>
+      <label class="hint">相机固定空中俯视，距离/俯角/朝向只改取景。准星是<b>动态位移</b>：鼠标停在画面哪里，准星就落到那个世界点；指到丧尸时吸附到它胸口。开火散布、归零、服务器校验全部沿用第三人称那套。上帝模式（G / 自由飞行）会接管相机，本模式暂停。</label>
+      <label class="hint"><b>牵引相机（P417）</b>：准星离人越远，相机越往准星方向平移并略微升高，玩家始终留在画面里。<b>牵引强度</b>0 = 完全关掉（旧行为）；<b>起跟距离</b>是开始牵引的死区；<b>最大平移</b>是上限；<b>牵引抬升</b>是满牵引时相机多高；<b>跟随速率</b>越大跟得越硬。</label></div>
+    <div class="grp"><h3>玩家 / 丧尸碰撞</h3>
+      ${bindings.filter((b) => b.key === 'mob.radius').map(rowHtml).join('')}
+      <button class="btn" data-act="mob-reset">复位半径 0.4</button>
+      <label class="hint">停下距离 = 玩家半径 ${PLAYER_BODY_RADIUS.toFixed(2)} + 此值（默认 0.4 → 0.75 m）。只改体碰，不影响爪击的 1.45 m 中心距。前后端同步、自动存档。</label></div>
+    <div class="grp"><h3>丧尸听觉（枪声）</h3>
+      ${bindings.filter((b) => b.key.startsWith('hear.')).map(rowHtml).join('')}
+      <button class="btn" data-act="hear-reset">复位真实枪声参数</button>
+      <label class="hint">默认按真实枪声由近到远：霰弹 ${GUN_HEARING_DEFAULT.shotgun} / 冲锋 ${GUN_HEARING_DEFAULT.smg} / 卡宾 ${GUN_HEARING_DEFAULT.carbine} / 步枪 ${GUN_HEARING_DEFAULT.rifle} m，听到后追 ${HEARING_HOLD_DEFAULT} s。圈内丧尸会直奔开枪者（不只最近的人）。半径 20–600 m，前后端同步。</label></div>
     <div class="grp"><h3>弹道 / 挂点</h3>${bindings.filter((b) => b.key.startsWith('wp.') || b.key.startsWith('muzzle.') || b.key.includes('shoulder')).map(rowHtml).join('')}
       <label><input type="checkbox" id="qa-tracers"> 全部曳光弹（每发都画曳光）</label></div>
     <div class="grp"><h3>散布 MOA（按武器）</h3>
@@ -697,7 +909,8 @@ export function initDebugPanel(
       <label class="hint">0 = 干净；改动 1 s 后自动保存</label></div>
     <div class="grp"><h3>地形</h3>${bindings.filter((b) => b.key.startsWith('terrain.')).map(rowHtml).join('')}</div>
     <div class="grp"><h3>LAAS 渲染 / 音频（仅本次会话）</h3>${bindings.filter((b) => b.persist === false && b.key !== 'res.scale').map(rowHtml).join('')}
-      <label><input type="checkbox" id="qa-grade-lock"> 锁定调色（不被时钟覆盖）</label></div>
+      <label><input type="checkbox" id="qa-grade-lock"> 锁定调色（不被时钟覆盖）</label>
+      <label><input type="checkbox" id="qa-sscs"> 屏幕空间接触阴影（关掉＝贴脚那圈暗部消失，低太阳更干净）</label></div>
     <div class="grp"><h3>枪模挂点</h3>
       <select id="qa-weapon">${WEAPON_TYPES.map((w) => `<option value="${w}">${w}</option>`).join('')}</select>
       ${bindings.filter((b) => b.key.startsWith('weapon.')).map(rowHtml).join('')}
@@ -755,6 +968,53 @@ export function initDebugPanel(
     msg.textContent = hitbox.checked ? '命中盒：开（头红 / 胸蓝 / 四肢黄，命中闪白）' : '命中盒：关';
   });
   const godFly = panel.querySelector('#qa-godfly') as HTMLInputElement;
+  // P392: the top-down switch. Default ON (owner's request), remembered per
+  // machine; `?td=0|1` overrides it for a single page.
+  const tdBox = panel.querySelector('#qa-topdown') as HTMLInputElement;
+  tdBox.checked = game.topdown();
+  // P394: occlusion gate. Read by the culler every frame, so it is a live A/B.
+  const occBox = panel.querySelector('#qa-occlusion') as HTMLInputElement;
+  occBox.checked = occlusionSettings.enabled;
+  occBox.addEventListener('change', () => {
+    occlusionSettings.enabled = occBox.checked;
+    msg.textContent = occBox.checked
+      ? '遮挡剔除：开（挡住的不画，松手/开镜自动恢复）'
+      : '遮挡剔除：关（所有模型照常渲染）';
+  });
+  // P410: x-ray silhouettes — SHELVED in P411 (owner switched to translucent
+  // occluders). The checkbox stays for a live A/B against the old behaviour;
+  // default is off and nothing is built while it is.
+  const xrayBox = panel.querySelector('#qa-xray') as HTMLInputElement;
+  xrayBox.checked = xraySettings.enabled;
+  xrayBox.addEventListener('change', () => {
+    xraySettings.enabled = xrayBox.checked;
+    syncEnemyXrayUniforms();
+    msg.textContent = xrayBox.checked
+      ? '透视轮廓：开（已弃置的方案，仅作对照）'
+      : '透视轮廓：关（当前方案：遮挡物半透明）';
+  });
+  // P411: the translucent cut — crowns and trunks on the camera→player line
+  // keep only `canopySettings.alpha` of their pixels, so the player body reads
+  // through them without the trees vanishing.
+  const cfBox = panel.querySelector('#qa-canopy-fade') as HTMLInputElement;
+  cfBox.checked = canopySettings.enabled;
+  cfBox.addEventListener('change', () => {
+    canopySettings.enabled = cfBox.checked;
+    setCanopyAlpha(canopySettings.alpha);
+    msg.textContent = cfBox.checked
+      ? '遮挡半透明：开（俯视时挡在相机与玩家之间的树冠/树干变半透明）'
+      : '遮挡半透明：关（树冠/树干保持实体）';
+  });
+  // P404: locked ADS entry keeps the body's elevation. Session-only (default
+  // ON), so it needs no persistence — a reload restores the wanted behaviour.
+  const adsLockBox = panel.querySelector('#qa-td-ads-lock') as HTMLInputElement;
+  adsLockBox.checked = topDownSettings.adsLockPitch;
+  adsLockBox.addEventListener('change', () => {
+    topDownSettings.adsLockPitch = adsLockBox.checked;
+    msg.textContent = adsLockBox.checked
+      ? 'ADS 锁定进镜：开（锁定时按敌人高低取俯仰，空地才拉平）'
+      : 'ADS 锁定进镜：关（进镜一律拉平俯仰）';
+  });
   const weaponSel = panel.querySelector('#qa-weapon') as HTMLSelectElement;
   // P332: the spread dropdown. Rows for the other three guns stay in the DOM
   // (hidden) so `rangeOf`/`syncValues`/the autosave keep working unchanged.
@@ -855,6 +1115,19 @@ export function initDebugPanel(
     if (gradeLock.checked) laas.post.refreshGrade();
   });
 
+  // P413: the contact-shadow march is the one post term that can print a pale
+  // band beside the feet at a low sun, so the owner gets a switch instead of a
+  // console one-liner. Session-only (same rule as the other LAAS render knobs).
+  const sscsBox = panel.querySelector('#qa-sscs') as HTMLInputElement;
+  sscsBox.checked = (laas?.post?.sscsGain?.value ?? 1) > 0.5;
+  sscsBox.addEventListener('change', () => {
+    if (!laas?.post?.sscsGain) return;
+    laas.post.sscsGain.value = sscsBox.checked ? 1 : 0;
+    msg.textContent = sscsBox.checked
+      ? '屏幕空间接触阴影：开（脚下贴地暗部由它补）'
+      : '屏幕空间接触阴影：关（贴脚暗部消失，只剩太阳阴影 + AO）';
+  });
+
   const setVisible = (v: boolean): void => {
     visible = v;
     panel.classList.toggle('hidden', !v);
@@ -871,6 +1144,7 @@ export function initDebugPanel(
       }
       syncValues();
       gradeLock.checked = laas?.post?.gradeLocked === true;
+      sscsBox.checked = (laas?.post?.sscsGain?.value ?? 1) > 0.5;
     }
   };
   tab.addEventListener('click', () => setVisible(true));
@@ -897,6 +1171,21 @@ export function initDebugPanel(
   act('cam-reset', () => { resetCameraSettings(); msg.textContent = '相机已复位'; });
   act('rig-reset', () => { resetWeaponRig(weaponType); touchWeaponRig(weaponType); msg.textContent = `${weaponType} 挂点已复位`; });
   act('xh-reset', () => { resetReticleTuning(); msg.textContent = '准星圈显示参数已复位'; });
+  act('td-reset', () => { resetTopDownSettings(); msg.textContent = '俯视角取景参数已复位（模式开关不动）'; });
+  // P418: reset BOTH ends and the saved snapshot — a local-only reset would be
+  // re-applied by boot restore on the next reload (the P196 trap).
+  act('mob-reset', async () => {
+    setMobBodyRadius(MOB_BODY_RADIUS_DEFAULT);
+    net.sendMobRadius(MOB_BODY_RADIUS_DEFAULT);
+    await save();
+    msg.textContent = '丧尸碰撞半径已复位到 0.4 m（前后端一致）';
+  });
+  act('hear-reset', async () => {
+    resetHearing();
+    pushHearing();
+    await save();
+    msg.textContent = '丧尸听觉已复位到真实枪声参数（前后端一致）';
+  });
   // P330: back to the code ladder — clears every per-gun override locally AND on
   // the authority (a reset that only touched this client would leave the server
   // firing the tuned cone, so the reticle would lie again).
@@ -928,6 +1217,12 @@ export function initDebugPanel(
     msg.textContent = godFly.checked
       ? '上帝模式已开：WASD / Space / Ctrl 飞行，Shift×4，点击画面锁定鼠标'
       : '上帝模式已关：相机交还角色';
+  });
+  tdBox.addEventListener('change', () => {
+    tdBox.checked = game.topdown(tdBox.checked);
+    msg.textContent = tdBox.checked
+      ? '俯视角：开（鼠标移动出准星，指到丧尸自动瞄躯干）'
+      : '俯视角：关（回到第三人称）';
   });
 
   const collect = (): Record<string, number> => {

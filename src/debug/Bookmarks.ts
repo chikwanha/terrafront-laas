@@ -52,13 +52,6 @@ export function installBookmarks(
   hooks: LaasHooks,
   params: LaasParams,
 ): void {
-  const apply = (i: number): void => {
-    const b = BOOKMARKS[i];
-    if (!b) return;
-    hooks.setPose?.({ p: [b.x, poseY(hf, b), b.z], yaw: b.yaw, pitch: b.pitch });
-    hooks.setTimeOfDay?.(b.tod);
-  };
-
   // 1-9 / F bookmarks & flythrough hotkeys removed in the derivative:
   // Digit1-4 are Terrafront weapon slots and F is unused by the game.
 

@@ -48,6 +48,7 @@ import {
   Matrix4,
   Object3D,
   Quaternion,
+  SkinnedMesh,
   SphereGeometry,
   SpotLight,
   Texture,
@@ -61,6 +62,7 @@ import {
   OneMinusSrcAlphaFactor,
   ConeGeometry,
   MeshBasicNodeMaterial,
+  BackSide,
   VectorKeyframeTrack,
   type AnimationAction,
   type Camera,
@@ -68,9 +70,10 @@ import {
   Material,
 } from 'three/webgpu';
 import { LensflareElement, LensflareMesh } from 'three/addons/objects/LensflareMesh.js';
-import { acos, clamp, dot, exp, float, fract, mix, modelViewMatrix, normalize, positionLocal, positionView, positionWorld, pow, sin, smoothstep, sqrt, tan, uniform, vec3, vec4 } from 'three/tsl';
+import { acos, clamp, dot, exp, float, fract, mix, modelViewMatrix, normalize, positionLocal, positionView, positionWorld, pow, sin, smoothstep, tan, uniform, vec3, vec4 } from 'three/tsl';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { clone as cloneSkeleton } from 'three/addons/utils/SkeletonUtils.js';
+import { xraySettings } from './occlusion.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { PLAYER_SPEED, RESPAWN_SECONDS, spinePitchMaxRad } from '../shared/movement.js';
 import {
@@ -136,8 +139,10 @@ const ANIM_URL = '/models/soldier_v2/anim.glb';
 const ANIM_BACK_URL = '/models/soldier_v2/anim_back.glb';
 /** Optional side-step clips (scripts/prep_strafe.mjs); absent = twist-only. */
 const ANIM_STRAFE_URL = '/models/soldier_v2/anim_strafe.glb';
-/** Optional plain walk (scripts/prep_rifle_walk.mjs); absent = the aiming walk. */
-const ANIM_WALK_URL = '/models/soldier_v2/anim_walk.glb';
+/** P416: `anim_walk.glb`（`Walk Forward_fit` / 更早的 `Walk With Rifle_fit`）不再加载。
+ *  普通走与战术走共用 `anim.glb` 里的 `rifle aiming walking_fit`，多拉一份 88 KB 的
+ *  替代走路动画没有意义。文件留在磁盘上（git 跟踪），换回来只需恢复这一个 loadAsync
+ *  和 CLIPS.walk 的名字。 */
 /**
  * Animated weapon swap (P171). One single-clip GLB re-exported from ActionForge,
  * already retargeted onto this rig, in place, animation only: "Rifle Pull Out" —
@@ -163,20 +168,19 @@ const ANIM_SWITCH_IN_URL = '/models/soldier_v2/anim_switch_in.glb';
  * `min`/`max` only guard the ends of the ramp. Below `min` the cycle stops
  * reading as a step (the body is still accelerating out of idle); above `max`
  * the cadence stops reading as human, which is where a walk-authority clip
- * under a sprint has to give up and slide (see FIRE_TIME_MAX).
+ * under a sprint has to give up and slide (see RUN_TIME_MAX).
  */
 const strideRate = (speed: number, stride: number, min: number, max: number) =>
   Math.min(max, Math.max(min, speed / stride));
 
-/** Ground speed `Rifle Walk_fit`'s stride implies (m/s), measured by
- *  scripts/verify_stride_match.mjs. Least-squares slope of the planted toe
- *  through its stance window: the toe rolls heel-to-toe, so a 1.5 cm contact
- *  band samples only the fastest part of that roll and reads ~45% high.
+/** 普通行走没有自己的 stride 常数了（P416）。
  *
- *  This used to be comment-only, with `min(1.5, 0.75 + ratio * 0.6)` driving the
- *  clip: at the game's 2 m/s walk that gave 1.35x, i.e. a 0.5 m/s skate under
- *  every step — the same bug the sprint had, just quieter. */
-const WALK_STRIDE = 1.13;
+ *  用户叫停了 `Walk Forward_fit`（ActionForge 从 Mixamo FBX 转的那条），普通行走改回
+ *  举枪走的 `rifle aiming walking_fit`（1.367 s，实测 1.00 m/s），于是普通走与战术走是
+ *  **同一个 clip、同一个 action**：步幅一律走 `AIM_WALK_STRIDE`，两档之间根本没有
+ *  clip 切换 —— 之前 walk <-> aimWalk 的姿态差（垂手放枪 vs 举枪贴腮）与 seek 残差
+ *  一起消失，那正是"过渡跳变"的根源。`anim_walk.glb` 留在磁盘上作为备份资产，不再加载。
+ */
 /**
  * Below this speed (m/s) the walk is replaced by the stand. It used to be a
  * fraction of PLAYER_SPEED (0.3 -> 0.6 m/s), which is where the complaint
@@ -192,46 +196,40 @@ const WALK_STRIDE = 1.13;
  */
 const IDLE_SPEED = 0.25;
 /** Walk playback clamps. The floor is the idle gate over the stride (0.25 /
- *  1.13 = 0.22), so even a barely-pushed stick walks at the ground speed it is
- *  asking for instead of skating.
+ *  1.00 = 0.25), so even a barely-pushed stick walks at the ground speed it is
+ *  asking for instead of skating; anything lower only bites at the very bottom
+ *  of the band.
  *
- *  The ceiling has to reach the TOP of the walk band, because the jog was
- *  shelved (P127): the walk carries everything up to the sprint handover
- *  (ratio 1.05 -> 2.1 m/s / 1.13 = 1.86). Clamping lower would make the last
- *  stretch of the stick a skate, which is the exact failure the whole
- *  strideRate scheme exists to prevent. 1.86x is a brisk stride, not the
- *  scurry the 3 m/s walk produced — one reason the speed is back at 2. */
-const WALK_TIME_MIN = 0.22;
-const WALK_TIME_MAX = 2.2;
-/** Same for `rifle aiming walking_fit`, which only carries the tactical stance
- *  (ADS or the post-shot window). Shorter stride than the plain walk: the rifle
- *  is up, so the steps are. */
+ *  The ceiling has to reach the TOP of the walk band, which is the sprint
+ *  handover (RUN_HANDOVER 1.5 -> 2.7 m/s / 1.00 = 2.7) rather than the stick's
+ *  own top speed — the slope curve can push a walker past PLAYER_SPEED.
+ *  Clamping lower would make that stretch a skate, the exact failure the whole
+ *  strideRate scheme exists to prevent. 2.9 leaves headroom. */
+const WALK_TIME_MIN = 0.25;
+const WALK_TIME_MAX = 2.9;
+/** Ground speed `rifle aiming walking_fit`'s stride implies (m/s). Measured on
+ *  both ankles, 1 cm contact band, 720 samples per cycle: 0.99 (L) / 1.00 (R),
+ *  toes 1.01-1.02 — the cleanest table in the rig.
+ *
+ *  P416: this is now THE walk stride, not just the tactical one. Plain
+ *  locomotion plays the same clip (see the note where `WALK_STRIDE` used to be),
+ *  so walk, tactical walk and the moving-fire legs all share one number, one
+ *  rate formula and one phase. PLAYER_SPEED dropped to 1.8 in the same change —
+ *  the clip is authored at 1.00, and 1.8 plays it at 1.8x, a brisk 2.6 steps/s
+ *  without skating. Moving fire still borrows these legs outright. */
 const AIM_WALK_STRIDE = 1.0;
-/** Ground speed `Firing Rifle_fit`'s stride implies (m/s): a 1 s cycle with a
- *  0.88 m step. Moving fire borrows this clip, so its feet have to be retimed by
- *  the ground speed like everything else — it used to play at a flat 1.0, which
- *  skated 0.46 m/s at a walk and 2.9 m/s at a sprint.
- *
- *  The cap is the one deliberate compromise left. The clip is a WALK and a
- *  sprint is 4.4 m/s = 2.8x of it; past ~2x the cadence (4 steps/s) already
- *  reads as a scramble, so the sprint lets the feet slide ~1.2 m/s rather than
- *  spinning the whole body into a blur. A run-and-gun sprint clip is the real
- *  fix, and it costs one more STRIDE constant here. */
-const FIRE_STRIDE = 1.58;
-const FIRE_TIME_MIN = 0.9;
-const FIRE_TIME_MAX = 2.0;
 /** Ground speed `sprint forward_fit`'s stride implies at timeScale 1 (m/s):
  *  a 0.50 s cycle, measured by scripts/verify_run_stride.mjs as the median
  *  backwards travel of the foot over its *contact* frames (a sprint has flight
  *  phases, so "the lower toe" also samples the swinging leg and reads ~4% low).
- *  The game sprints at PLAYER_SPEED * SPRINT_MULT = 4.4 m/s, so the clip has to
- *  play at ~0.62. The old hand-tuned ramp capped it at 1.15, which dragged the
+ *  The game sprints at PLAYER_SPEED * SPRINT_MULT = 5.4 m/s, so the clip has to
+ *  play at ~0.76. The old hand-tuned ramp capped it at 1.15, which dragged the
  *  planted foot backwards at 3.7 m/s under a 4.4 m/s body — the sprint read as
  *  a treadmill. Playback is derived from the measured stride instead. */
 const RUN_STRIDE = 7.08;
 /** Sprint playback clamps. Below 0.55 the cycle stops reading as a run while
  *  the body accelerates through the walk->run handover; 1.6 is above anything
- *  the current movement code can ask for (4.4 / 7.08 = 0.62). */
+ *  the current movement code can ask for (5.4 / 7.08 = 0.76). */
 const RUN_TIME_MIN = 0.55;
 const RUN_TIME_MAX = 1.6;
 /** `anim_reloadwalk.glb` (scripts/prep_reload_walk.mjs, the walk_Reload.fbx
@@ -245,6 +243,12 @@ const RUN_TIME_MAX = 1.6;
 const MODEL_SCALE = 0.01;
 /** Metres -> model units, for the weapon GLBs and the hips track. */
 const M_TO_UNITS = 1 / MODEL_SCALE;
+/**
+ * P410: the players' x-ray silhouette — a cyan ghost (enemies run warm red in
+ * enemyFleet), the two colours reading instantly as "friendly / hostile".
+ */
+const AVATAR_XRAY_COLOR = '#4fd1ff';
+const AVATAR_XRAY_SHELL_ALPHA = 0.9;
 /** The rig faces +Z; forwardOf() points -Z, so turn it 180°. */
 const MODEL_YAW = Math.PI;
 /** Feet already sit at y ≈ 0 in the exported rig. */
@@ -252,13 +256,6 @@ const MODEL_GROUND_OFFSET = 0;
 /** Team colour is applied as a mild wash over the base-colour texture. */
 const TINT_MIX = 0.62;
 const FADE = 0.16;
-/**
- * Blend into a stand. P122 made this 0.3 s to cover a slow (brake 5/s) coast;
- * P122b raised the brake to 9/s so the coast is over in ~0.2 s, and the user
- * read the old combination as slow motion — the fade now matches the other
- * gait-change length plus a whisker, and the stop reads crisp again.
- */
-const STOP_FADE = 0.18;
 /**
  * Idle <-> tactical stance. Kept as its own knob because the trigger gate in
  * TerrafrontGame measures exactly this: `raiseT` reaches 1 the instant the
@@ -384,6 +381,24 @@ const STRAFE_STRIDE_R = 0.76;
 const STRAFE_TIME_MAX = 1.9;
 /** Above this fraction of PLAYER_SPEED the walking reload replaces the stand. */
 const RELOAD_MOVE_RATIO = 0.03;
+/**
+ * Walk -> sprint clip handover, as a multiple of PLAYER_SPEED.
+ *
+ * This used to be 1.05, i.e. "anything above a walk". That only worked while
+ * the walk clip sat well under the body speed (1.13 m/s clip under a 1.8 m/s
+ * body): the slope curve multiplies the top speed by up to
+ * `SLOPE_DOWN_FACTOR`, so a downhill walker reached ratio ~1.4 and played the
+ * sprint clip — the old sprint stride then clamped at its 0.55 floor and
+ * skated. Then, while the walk clip was authored AT the body speed (P414/P415),
+ * 1.05 sat inside the everyday band (flat = 1.0, any grade = up to 1.4) and the
+ * clip flipped walk <-> sprint every few frames, so it went to 1.35.
+ *
+ * P416: the walk clip is 1.00 m/s under a 1.8 m/s body again, and the sprint is
+ * PLAYER_SPEED * 3.0. 1.5 keeps the whole slope-gained walk band on the walk
+ * clip (ratio tops out at 1.4, rate 2.52 < WALK_TIME_MAX 2.9) and hands over
+ * halfway to the sprint, where the sprint clip's own 7.08 m/s stride is right.
+ */
+const RUN_HANDOVER = 1.5;
 /** Cross-fade for the upper-body reload layer, in seconds. Short: it sits on
  *  top of a running walk, so any longer reads as the arms lagging the body. */
 const UPPER_FADE = 0.12;
@@ -464,10 +479,15 @@ const CLIPS = {
   /** 角色自带的持枪待机（与 aim/walk 同一套 ActionForge 动画，站姿一致）。 */
   idle: 'Rifle Idle_fit',
   aim: 'rifle aiming idle_fit',
-  /** 战术姿态（瞄准）的走：只在开火后的窗口里借用，见 main.ts 的 faceAimHold。 */
+  /**
+   * 战术姿态（举枪）的走。P416 起它也是普通行走的 clip：用户在看过
+   * `Walk Forward_fit` 的效果后要求退回这条动画，而普通走与战术走共用同一个 clip
+   * 之后，两档之间不再有任何 clip 切换，也就没有过渡跳变（见文件顶部 WALK_STRIDE 处的
+   * 注释）。`anim_walk.glb` 留在磁盘上作备份，不再加载。
+   */
   aimWalk: 'rifle aiming walking_fit',
-  /** 普通行走进阶：`anim_walk.glb`（scripts/prep_rifle_walk.mjs 抬过地面）。 */
-  walk: 'Rifle Walk_fit',
+  /** 普通行走：与 aimWalk 同一条 clip（P416），walk/aimWalk 解析到同一个 action。 */
+  walk: 'rifle aiming walking_fit',
   run: 'sprint forward_fit',
   /** Short recoil-only kick (0.27 s), used while standing still. */
   fire: 'firing rifle_fit',
@@ -579,20 +599,17 @@ export function preloadAvatarModel(): Promise<void> {
     new GLTFLoader().loadAsync(ANIM_STRAFE_URL).catch(() => null),
     // And the plain walk: missing file = the aiming walk doubles as locomotion
     // (which is what it did before, so the fallback is the old behaviour).
-    new GLTFLoader().loadAsync(ANIM_WALK_URL).catch(() => null),
+    // P416: not requested any more — the aiming walk IS the plain walk now.
     // Animated weapon swap (P171/P177); absent = the old instant mesh swap.
     new GLTFLoader().loadAsync(ANIM_SWITCH_IN_URL).catch(() => null),
   ])
-    .then(([model, anim, back, strafe, walk, switchIn]) => {
+    .then(([model, anim, back, strafe, switchIn]) => {
       const clips = prepareClips(anim.animations);
       if (!clips.length) console.warn('[avatar] anim.glb 没有可用 clip');
       if (back) clips.push(...prepareClips(back.animations));
       else console.warn('[avatar] anim_back.glb 缺失，倒退仍用扭转方案');
       if (strafe) clips.push(...prepareClips(strafe.animations));
       else console.warn('[avatar] anim_strafe.glb 缺失，侧移仍用扭转方案');
-      // Pushed last so `pick()` resolves `Rifle Walk_fit` to this copy.
-      if (walk) clips.push(...prepareClips(walk.animations));
-      else console.warn('[avatar] anim_walk.glb 缺失，行走回退到瞄准走');
       // P171/P177: trimmed at the end of its travel (the source is cyclic), then
       // mirrored in time to become the put-away. Both phases are the same length,
       // so the shared timings below are a single number.
@@ -719,7 +736,12 @@ interface Rig {
   aimWalk: AnimationAction;
   run: AnimationAction;
   fire: AnimationAction;
-  fireMove: AnimationAction;
+  /** P415: the moving-fire cycle with pelvis+legs stripped. Played over the
+   *  tactical walk's legs, so a held trigger never changes the cadence — the
+   *  whole-body cycle strides 1.58 m/s against the aiming walk's 1.00. The
+   *  whole-body action is no longer built at all; `fireMove` survives only as
+   *  the clip this layer is cut from. */
+  fireUpper: AnimationAction | null;
   reload: AnimationAction;
   death: AnimationAction;
   /** Retargeted backpedal; null when anim_back.glb did not load. */
@@ -1416,6 +1438,11 @@ function whitenGlareTexture(tex: Texture, src: CanvasImageSource & { width: numb
 export class Avatar {
   readonly group = new Group();
   private readonly body = new Group();
+  /** P394: last top-down occlusion factor written to `body.scale`. */
+  private occFade = 1;
+  // P410: x-ray silhouette twins (built lazily on first flagged frame — most
+  // avatars are never under canopy, so most never pay for them).
+  private xrayTwins: { mesh: SkinnedMesh | Mesh; alpha: { value: number }; shell: boolean }[] | null = null;
   private readonly tint: Color;
   private rig: Rig | null = null;
   /**
@@ -1563,7 +1590,8 @@ export class Avatar {
   /** P239: which side of the idle/walk gate the carry is on (own hysteresis). */
   private lowWalking = false;
   private lowUpperAction: AnimationAction | null = null;
-  /** True on frames the swap owns the body (mirrors reloadActive). */
+  /** True on frames the swap owns the body. Read by the twist gate below:
+   *  the swap changes the base clip, so the twist must snap like a reload's. */
   private switchActive = false;
   /** P176: the gun is hidden around the swap boundary (empty-handed beat). Kept
    *  as state because buildWeapon() can run from a late template load and would
@@ -1594,6 +1622,10 @@ export class Avatar {
   private reloadUpperOn = false;
   /** The layer for the current reload was already started (see animate). */
   private upperStarted = false;
+  /** P415: true while the moving-fire torso rides the tactical walk's legs,
+   *  and whether that layer has been started for this trigger pull. */
+  private fireUpperOn = false;
+  private fireUpperStarted = false;
   /** Which clip currently owns the legs ({backpedal}{reload}{side}); a change
    *  means the twist target jumps and has to be snapped, not eased (P113). */
   private clipOwner = '';
@@ -1630,6 +1662,102 @@ export class Avatar {
   /** Tactical stance: ADS, or the post-shot window main.ts feeds in. Picks the
    *  aiming idle/walk over the plain idle/Rifle Walk. */
   setAiming(active: boolean) { this.aiming = active; }
+
+  /**
+   * P394: top-down occlusion factor, 1 = normal, 0 = collapsed. Scales the BODY
+   * group rather than toggling `group.visible`, so it cannot fight `setVisible`
+   * (death hold, spawn flicker) and the attached torch keeps its place while the
+   * silhouette shrinks away.
+   */
+  setOcclusion(f: number): void {
+    const k = f <= 0 ? 0 : f >= 1 ? 1 : f;
+    if (this.occFade === k) return;
+    this.occFade = k;
+    this.body.scale.setScalar(k);
+  }
+
+  /**
+   * P410: top-down x-ray factor, 0..1. Twins (inflated back-face shell + flat
+   * fill, both depth-test-off) are built on the first flagged frame and bound
+   * to the SAME skeleton, so the outline rides every pose for free. The local
+   * units are centimetres (MODEL_SCALE 0.01), so the shell push is width × 100.
+   */
+  setXray(f: number): void {
+    const k = f <= 0 ? 0 : f >= 1 ? 1 : f;
+    if (k <= 0.001) {
+      if (this.xrayTwins) for (const t of this.xrayTwins) t.mesh.visible = false;
+      return;
+    }
+    if (!this.xrayTwins) {
+      if (!this.built) return;
+      this.buildXrayTwins();
+      if (!this.xrayTwins) return;
+    }
+    for (const t of this.xrayTwins) {
+      t.alpha.value = k * (t.shell ? AVATAR_XRAY_SHELL_ALPHA : xraySettings.fill);
+      t.mesh.visible = true;
+    }
+  }
+
+  private buildXrayTwins(): void {
+    const twins: { mesh: SkinnedMesh | Mesh; alpha: { value: number }; shell: boolean }[] = [];
+    const sources: SkinnedMesh[] = [];
+    this.body.traverse((o) => {
+      const m = o as SkinnedMesh;
+      // Skinned body parts ONLY. Plain meshes under the body are effects (the
+      // torch beam cone, muzzle star, flare sprites) — inflating a beam twin
+      // paints a ten-metre cone over the forest.
+      if (m.isSkinnedMesh && m.geometry && m.material) sources.push(m);
+    });
+    const push = (src: SkinnedMesh, shell: boolean): void => {
+      const mat = new MeshBasicNodeMaterial();
+      mat.color.set(AVATAR_XRAY_COLOR);
+      mat.transparent = true;
+      mat.depthTest = false;
+      mat.depthWrite = false;
+      mat.fog = false;
+      mat.side = shell ? BackSide : FrontSide;
+      const alpha = uniform(0) as unknown as { value: number };
+      mat.opacityNode = alpha as any;
+      let twin: SkinnedMesh | Mesh;
+      if (shell) {
+        // Radial inflate about the body's mid-height point — the SAME trick the
+        // enemy fleet uses, and deliberately NOT a normal push: the skinned
+        // normal exploded into a giant blob here (bind-space normals do not
+        // match the posed surface), while a relative inflate is scale-free.
+        // The centre comes from the bind-pose bounding box, so the GLB's local
+        // unit (this rig is metres despite MODEL_SCALE's cm comment) cannot
+        // put the pivot in the sky again.
+        if (!src.geometry.boundingBox) src.geometry.computeBoundingBox();
+        const topY = src.geometry.boundingBox?.max.y ?? 1.8;
+        const c = vec3(0, topY * 0.5, 0) as any;
+        const k = 1 + xraySettings.width;
+        mat.positionNode = c.add(positionLocal.sub(c).mul(k)) as any;
+      }
+      const sk = src;
+      {
+        const t: SkinnedMesh = new SkinnedMesh(sk.geometry, mat);
+        t.bind(sk.skeleton, sk.bindMatrix);
+        t.bindMode = sk.bindMode;
+        twin = t;
+      }
+      twin.position.copy(src.position);
+      twin.quaternion.copy(src.quaternion);
+      twin.scale.copy(src.scale);
+      twin.frustumCulled = false;
+      twin.castShadow = false;
+      twin.receiveShadow = false;
+      twin.visible = false;
+      twin.renderOrder = shell ? 32 : 33;
+      (src.parent ?? this.body).add(twin);
+      twins.push({ mesh: twin, alpha, shell });
+    };
+    for (const src of sources) {
+      push(src, true);
+      push(src, false);
+    }
+    this.xrayTwins = twins;
+  }
 
   /**
    * P325 (owner: "腰射也要按归零做上半身俯仰") — the upper-body pitch layer used
@@ -2482,6 +2610,7 @@ export class Avatar {
       // eased. Easing it would spin the legs through half a turn on every
       // switch.
       const owner = `${this.backpedal ? 1 : 0}${this.reloadActive ? 1 : 0}`
+        + `${this.switchActive ? 1 : 0}`
         + `${this.strafing ? (this.strafeDir > 0 ? 'L' : 'R') : '0'}`;
       const switched = owner !== this.clipOwner;
       this.clipOwner = owner;
@@ -2667,7 +2796,9 @@ export class Avatar {
     const walk = pick(CLIPS.walk) ?? aimWalk;
     const run = pick(CLIPS.run) ?? walk;
     const fire = pick(CLIPS.fire) ?? aim;
-    const fireMove = pick(CLIPS.fireMove) ?? fire;
+    // P415: only the CLIP is wanted — the moving fire rides the aiming walk's
+    // legs, so the whole-body action would never be played.
+    const fireMoveClip = pick(CLIPS.fireMove)?.getClip() ?? fire.getClip();
     const reload = pick(CLIPS.reload) ?? aim;
     const death = pick(CLIPS.death) ?? idle;
     const back = pick(CLIPS.back);
@@ -2682,9 +2813,6 @@ export class Avatar {
     }
     fire.setLoop(LoopOnce, 1);
     fire.clampWhenFinished = true;
-    // The moving-fire cycle is a whole stride, so it loops for as long as the
-    // trigger is held instead of freezing on its last frame.
-    fireMove.setLoop(LoopRepeat, Infinity);
 
     // Walking reload = two layers with disjoint bone sets (P114). three.js
     // BLENDS every action that writes a property (weighted average, not "last
@@ -2698,9 +2826,16 @@ export class Avatar {
       return out.tracks.length ? mixer.clipAction(out) : null;
     };
     const reloadUpper = layerClip(reload.getClip(), false);
-    const walkLegs = layerClip(walk.getClip(), true) ?? walk;
-    const runLegs = layerClip(run.getClip(), true) ?? run;
+    // P416: plain walk IS the aiming walk now, so its legs half has to be the
+    // SAME action, not a second cut of the same clip. Two layerClips would give
+    // two actions with identical tracks but independent phases — every layered
+    // state (reload, swap, stowed carry) would cross-fade between two copies
+    // caught mid-stride at different times, which is a new pop of its own.
     const aimWalkLegs = layerClip(aimWalk.getClip(), true) ?? aimWalk;
+    const walkLegs = walk.getClip() === aimWalk.getClip()
+      ? aimWalkLegs
+      : (layerClip(walk.getClip(), true) ?? walk);
+    const runLegs = layerClip(run.getClip(), true) ?? run;
     const strafeLegsL = strafeL ? layerClip(strafeL.getClip(), true) : null;
     const strafeLegsR = strafeR ? layerClip(strafeR.getClip(), true) : null;
     // The retreat needs the same treatment: without a legs half a reload while
@@ -2741,6 +2876,11 @@ export class Avatar {
     // Looping, not frozen: the idle's own breathing keeps the arms alive while
     // the legs walk (a single-key pose goes rigid mid-stride).
     const lowCarryUpper = layerClip(idle.getClip(), false);
+    // P415: the moving-fire torso on its own, so it can ride the aiming walk's
+    // legs (see the shooting branch in animate). Looping: the cycle keeps the
+    // recoil alive for as long as the trigger is held.
+    const fireUpper = layerClip(fireMoveClip, false);
+    if (fireUpper) fireUpper.setLoop(LoopRepeat, Infinity);
 
     // P204: build the stride-gait signature for every clip the state machine
     // can step mid-stride (the walk family, sprint, the moving-fire cycle and
@@ -2775,7 +2915,10 @@ export class Avatar {
       probe.uncacheClip(clip);
       return table;
     };
-    for (const a of [walk, walkLegs, aimWalk, aimWalkLegs, run, runLegs, fireMove]) {
+    // P416: `walk` and `aimWalk` are literally the same action now, and so are
+    // their legs halves — the Set drops the duplicates instead of rebuilding an
+    // identical table (the map is keyed by clip anyway).
+    for (const a of new Set([walk, walkLegs, aimWalk, aimWalkLegs, run, runLegs])) {
       const table = buildStrideTable(a);
       if (table) this.strideTables.set(a.getClip(), table);
     }
@@ -2794,7 +2937,6 @@ export class Avatar {
       aimWalk: aimWalk ?? idle,
       run: run ?? idle,
       fire: fire ?? idle,
-      fireMove: fireMove ?? idle,
       reload: reload ?? idle,
       death: death ?? idle,
       back,
@@ -2810,6 +2952,7 @@ export class Avatar {
       switchOut: switchOutUpper,
       switchIn: switchInUpper,
       lowUpper: lowCarryUpper,
+      fireUpper,
       idleLegs,
       active: idle,
       hand: findHand(root),
@@ -2885,24 +3028,21 @@ export class Avatar {
     }
     // The legs have to match the stance the body is in, or the upper layer
     // would ride a lowered carry that suddenly aims.
-    if (speed / PLAYER_SPEED >= 1.05) {
+    if (speed / PLAYER_SPEED >= RUN_HANDOVER) {
       return {
         action: rig.runLegs,
         timeScale: strideRate(speed, RUN_STRIDE, RUN_TIME_MIN, RUN_TIME_MAX),
         yaw: 0,
       };
     }
-    return this.aiming
-      ? {
-        action: rig.aimWalkLegs,
-        timeScale: strideRate(speed, AIM_WALK_STRIDE, WALK_TIME_MIN, WALK_TIME_MAX),
-        yaw: 0,
-      }
-      : {
-        action: rig.walkLegs,
-        timeScale: strideRate(speed, WALK_STRIDE, WALK_TIME_MIN, WALK_TIME_MAX),
-        yaw: 0,
-      };
+    // P416: the tactical walk and the plain walk are one clip (and one legs
+    // action), so the stance no longer selects anything here — a single branch,
+    // one stride, no swap for the upper layer to ride across.
+    return {
+      action: rig.walkLegs,
+      timeScale: strideRate(speed, AIM_WALK_STRIDE, WALK_TIME_MIN, WALK_TIME_MAX),
+      yaw: 0,
+    };
   }
 
   /**
@@ -2916,11 +3056,14 @@ export class Avatar {
    * reset behaviour.
    *
    * This is what fixed the single-shot footwork jitter: every click swapped
-   * fireMove <-> aimWalk twice (shootHold opens and closes), and each swap
-   * reset the incoming clip to time 0 — mid-stride, the feet jumped. The
+   * the fire cycle <-> aimWalk twice (shootHold opens and closes), and each
+   * swap reset the incoming clip to time 0 — mid-stride, the feet jumped. The
    * residual mismatch at the matched moment is the intrinsic pose gap between
    * the two clips (worst ~12 cm, spread flat over the loop), which the swap's
-   * cross-fade absorbs; a reset() gap reached ~58 cm.
+   * cross-fade absorbs; a reset() gap reached ~58 cm. P415 removed that swap
+   * entirely (moving fire now treads `aimWalkLegs` itself, so the clips are the
+   * same and the phase just carries), but the mechanism still guards
+   * walk <-> aimWalk and the sprint handovers.
    */
   private strideCarryTime(from: AnimationAction, next: AnimationAction): number | null {
     const fromT = this.strideTables.get(from.getClip());
@@ -2958,6 +3101,7 @@ export class Avatar {
     let fade = FADE;
     this.reloadActive = false;
     this.reloadUpperOn = false;
+    this.fireUpperOn = false;
     this.switchActive = false;
     // P175: the swap clock ticks BEFORE the base is chosen. Before, it ran after
     // the choice: the frame that ended the gesture still picked the legs-only
@@ -2998,17 +3142,18 @@ export class Avatar {
 
     /**
      * The bare forward gait and the playback rate its stride asks for: sprint
-     * above PLAYER_SPEED, otherwise the tactical (aiming) walk or the plain one.
-     * The layered variants (reload, weapon swap) take their legs from `legBase`
-     * instead, which applies the same rates to the pelvis+legs half (P171).
+     * above the handover, otherwise the walk — and since P416 the tactical walk
+     * and the plain walk are the same clip, so the aiming flag no longer picks
+     * between them (that swap is what used to pop: 垂手放枪 vs 举枪贴腮 in one
+     * 0.12 s fade). The layered variants (reload, weapon swap) take their legs
+     * from `legBase` instead, which applies the same rates to the pelvis+legs
+     * half (P171).
      */
     const forwardGait = (): [AnimationAction, number] => {
-      if (ratio >= 1.05) {
+      if (ratio >= RUN_HANDOVER) {
         return [rig.run, strideRate(speed, RUN_STRIDE, RUN_TIME_MIN, RUN_TIME_MAX)];
       }
-      return this.aiming
-        ? [rig.aimWalk, strideRate(speed, AIM_WALK_STRIDE, WALK_TIME_MIN, WALK_TIME_MAX)]
-        : [rig.walk, strideRate(speed, WALK_STRIDE, WALK_TIME_MIN, WALK_TIME_MAX)];
+      return [rig.walk, strideRate(speed, AIM_WALK_STRIDE, WALK_TIME_MIN, WALK_TIME_MAX)];
     };
 
     if (this.dead) {
@@ -3090,12 +3235,21 @@ export class Avatar {
       timeScale = strideRate(speed, stride, 0.8, STRAFE_TIME_MAX);
       this.baseYaw = this.strafeDir * STRAFE_YAW;
     } else if (shooting) {
-      // Moving and firing uses the full-body Firing Rifle cycle (it has the
-      // footwork); the short recoil kick is only for a planted shooter, and a
-      // planted shooter has no stride to match, so it keeps its natural rate.
-      const moving = ratio > MOVE_FIRE_RATIO;
-      next = moving ? rig.fireMove : rig.fire;
-      if (moving) timeScale = strideRate(speed, FIRE_STRIDE, FIRE_TIME_MIN, FIRE_TIME_MAX);
+      // Moving and firing (P415): the arms and torso come from the Firing Rifle
+      // cycle, the legs from the SAME action the aiming walk uses. Playing the
+      // cycle whole-body gave it its own cadence — it strides 1.58 m/s against
+      // the aiming walk's 1.00 — so holding the trigger mid-stride visibly
+      // changed the step rate, and the swap also had to seek between two
+      // footworks. Now the legs are literally `aimWalkLegs`: same clip, same
+      // rate, same phase, no seek. The short recoil kick stays for a planted
+      // shooter, which has no stride to match.
+      if (ratio > MOVE_FIRE_RATIO) {
+        next = rig.aimWalkLegs;
+        timeScale = strideRate(speed, AIM_WALK_STRIDE, WALK_TIME_MIN, WALK_TIME_MAX);
+        this.fireUpperOn = true;
+      } else {
+        next = rig.fire;
+      }
       fade = FIRE_FADE;
     } else if (speed < IDLE_SPEED) {
       // Standing: the aim clip in the tactical stance, the rifle idle otherwise.
@@ -3151,10 +3305,11 @@ export class Avatar {
         || (from === rig.idleLegs && next === rig.idle);
       next.reset().setEffectiveTimeScale(timeScale);
       if (sameStride) next.time = from.time % next.getClip().duration;
-      // P204: stride clips (walk family, run, the moving-fire cycle and their
-      // leg halves) seek to the matching gait pose instead of time 0, so a
-      // single shot while moving — which swaps fireMove <-> aimWalk twice per
-      // click — never snaps the feet mid-stride.
+      // P204: stride clips (walk family, run and their leg halves) seek to the
+      // matching gait pose instead of time 0, so a stance swap (walk <-> the
+      // tactical walk, the sprint handover) never snaps the feet mid-stride.
+      // P415: moving fire rides `aimWalkLegs` — literally the aiming walk's own
+      // legs — so the trigger no longer joins this path at all.
       else {
         const carry = this.strideCarryTime(from, next);
         if (carry !== null) next.time = carry;
@@ -3196,7 +3351,10 @@ export class Avatar {
     // P238: the stowed carry is the third layered upper (after reload and the
     // swap). Same contract: it owns spine/arms/head, the base owns the legs.
     // A swap in flight wins — the swap layer is already animating those arms.
-    const low = this.lowCarry && !this.dead && !this.switchOn ? rig.lowUpper : null;
+    // P415: the moving-fire torso owns the same bones, so the stowed carry
+    // stands down while it is on — two uppers writing one arm would blend to
+    // half weight, which is how the swap conflict reads too.
+    const low = this.lowCarry && !this.dead && !this.switchOn && !this.fireUpperOn ? rig.lowUpper : null;
     if (this.lowUpperAction && this.lowUpperAction !== low) {
       this.lowUpperAction.fadeOut(LOW_CARRY_FADE);
       this.lowUpperAction = null;
@@ -3204,6 +3362,23 @@ export class Avatar {
     if (low && this.lowUpperAction !== low) {
       this.lowUpperAction = low;
       low.reset().fadeIn(LOW_CARRY_FADE).play();
+    }
+
+    // P415: the moving-fire torso. Fourth layered upper, same contract as the
+    // other three — it owns spine/arms/head while the base owns pelvis+legs.
+    // Started once per trigger pull (`reset()` every frame would pin the cycle
+    // to frame 0) and faded out the frame the trigger window closes.
+    const fireUp = rig.fireUpper;
+    if (fireUp) {
+      if (this.fireUpperOn) {
+        if (!this.fireUpperStarted) {
+          this.fireUpperStarted = true;
+          fireUp.reset().fadeIn(FIRE_FADE).play();
+        }
+      } else if (this.fireUpperStarted) {
+        this.fireUpperStarted = false;
+        fireUp.fadeOut(FIRE_FADE);
+      }
     }
 
     const upper = rig.reloadUpper;
@@ -3428,7 +3603,25 @@ export class Avatar {
   }
 
   private buildWeapon(type: string) {
-    if (this.weaponAnchor) this.weaponAnchor.parent?.remove(this.weaponAnchor);
+    // P432: a swap used to strand the previous gun. The removed anchor's
+    // per-avatar material clones were dropped with no dispose() — GPU state
+    // then waits on GC finalisation — and, worse, SelfShadowNode.skip kept
+    // every removed gun mesh alive forever (own() had no counterpart), so
+    // the clones could not even BE collected. Geometries are NOT disposed:
+    // Mesh.clone shares the template's buffers, and material.dispose()
+    // never frees textures, so the shared template assets stay intact.
+    if (this.weaponAnchor) {
+      this.weaponAnchor.parent?.remove(this.weaponAnchor);
+      this.weaponAnchor.traverse((o) => {
+        const mesh = o as Mesh;
+        if (!(mesh as unknown as { isMesh?: boolean }).isMesh) return;
+        this.selfShadow?.disown(mesh);
+        const i = this.selfShadowMeshes.indexOf(mesh);
+        if (i >= 0) this.selfShadowMeshes.splice(i, 1);
+        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        for (const m of mats) m?.dispose();
+      });
+    }
     this.muzzleNode = null;
     const anchor = new Group();
     anchor.name = 'heldWeapon';

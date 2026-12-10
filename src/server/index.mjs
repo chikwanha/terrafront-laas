@@ -35,10 +35,12 @@ import {
   SLOPE_SLIDE_MIN_DEG,
 } from '../shared/movement.js';
 import { PLAYER_RADIUS, resolveObstacles, installObstacles, obstaclesInfo } from '../shared/obstacles.js';
-import { clawConnects } from '../shared/playerHitbox.js';
+import { clawConnects, setMobBodyRadius } from '../shared/playerHitbox.js';
 import {
   ADS_BOOM,
   BULLET_FLIGHT,
+  CLOSE_LAUNCH_DIST,
+  CURSOR_SIGHT_BOOM,
   HEAD_MULT,
   MUZZLE_SPEED,
   aimPoint,
@@ -47,6 +49,7 @@ import {
   setMuzzleOffset,
   setShoulderOffset,
   shotOut,
+  shoulderPoint,
   solveLaunchDir,
   stepBallistics,
   viewPoint,
@@ -64,29 +67,37 @@ import {
   ENEMY_ATTACK_RANGE,
   ENEMY_ATTACK_HIT_RANGE,
   ENEMY_CLAW_REACH,
-  nextRunGait,
+  ENEMY_MOVE_EPSILON,
+  ENEMY_SPRINT_MIN,
   ENEMY_CORPSE_SECONDS,
   ENEMY_FAR_STRIDE,
   ENEMY_ATTACK_ANIM_SECONDS,
   ENEMY_ATTACK_HIT_FRACTION,
+  ENEMY_ATTACK_HIT_GRACE,
   ENEMY_ATTACK_JITTER,
   ENEMY_ATTACK_RECOVERY,
   ENEMY_HIT_INTERVAL,
   ENEMY_HP,
-  ENEMY_SPEED,
   ENEMY_BODIES,
   enemyBodyIndex,
   enemyKindOf,
   ENEMY_MAX_TOTAL,
+  ENEMY_AGGRO_RADIUS,
+  ENEMY_AGGRO_SECONDS,
   ENEMY_MID_RADIUS,
   ENEMY_MID_STRIDE,
   ENEMY_NEAR_RADIUS,
   ENEMY_NEAR_STRIDE,
-  ENEMY_SPAWN_BATCH,
+  ENEMY_INITIAL_INNER,
+  ENEMY_INITIAL_OUTER,
   makeEnemy,
+  lungeEnemy,
   sampleEnemySpawn,
   stepEnemy,
 } from '../shared/enemies.js';
+import {
+  GUN_HEARING_DEFAULT, hearingHold, hearingRange, setGunHearing, setHearingHold,
+} from '../shared/hearing.js';
 import {
   parseHitCaps, sampleHitCaps, hitCapsFor,
   clipSecondsOf, groundSpeedOf, isOneShot,
@@ -153,6 +164,14 @@ const FREEZE_MAX_BODY = 8192;
 const PORT = Number(process.env.PORT || 8787);
 const HTTPS_PORT = Number(process.env.HTTPS_PORT || 8443);
 const TICK_MS = 1000 / TICK_RATE;
+/**
+ * P403: how long the "weapon up" bit survives the last trigger packet. The
+ * client holds its own gate for the same 0.35 s (TerrafrontGame's
+ * PITCH_GATE_HOLD); remotes read this one through the snapshot, so the two
+ * halves have to quote the same number or a teammate's torso lags a full
+ * uplink interval behind his arms.
+ */
+const PITCH_FOLLOW_HOLD = 0.35;
 /**
  * P275: seat heartbeat. Only `ws.on('close')` removed a player before this, and
  * a close event never arrives for a socket that died with the peer's machine
@@ -227,6 +246,15 @@ const enemies = new Map();
 const ENEMY_ID_BASE = 1_000_000;
 let nextEnemyId = ENEMY_ID_BASE;
 /**
+ * P409: the opening horde is a ONE-TIME population, not a refill target.
+ * `initialSpawned` counts bodies committed to the map over the whole room
+ * lifetime; corpses ageing out do NOT reopen the spawner. A 64-body batch keeps
+ * the first tick from building 1024 enemies (and sending 1024 `mobSpawn`
+ * packets) inside one frame — the full population is in place in ~0.5 s.
+ */
+let initialSpawned = 0;
+const ENEMY_INITIAL_BATCH = 64;
+/**
  * P360: per-tier working sets, allocated once. A fresh array per tier per tick
  * would be ~90 000 short-lived arrays a second at a full 1024 population, which
  * is exactly the kind of GC churn that shows up as a tick-time sawtooth.
@@ -259,10 +287,10 @@ const enemyNeighbors = [];
 const enemyAttackTally = new Map();
 /**
  * P362d: swings that were announced but have not reached their hit frame yet.
- * Entries are `{ at, mobId }` and arrive in ascending `at` order (pushes happen
- * once per tick with a strictly later tick), so the drain can consume from the
- * front. A swing whose mob dies before contact is dropped at drain time —
- * shooting a zombie out of its wind-up really does cancel the hit.
+ * Entries are `{ at, until, mobId }` (P419 added the active-frame end) and
+ * arrive in ascending `at` order, so the compacting drain keeps that order. A
+ * swing whose mob dies before contact is dropped at drain time — shooting a
+ * zombie out of its wind-up really does cancel the hit.
  */
 const pendingMobHits = [];
 /** P360: how often a snapshot carries the far tier. 8 ticks ≈ 3.75 Hz — a mob
@@ -301,6 +329,9 @@ const aimScratch = [0, 0, 0];
 const zeroAimScratch = [0, 0, 0];
 /** Scratch for the broadcast muzzle position; shots allocate nothing. */
 const muzzleOut = [0, 0, 0];
+/** P401: scratch shoulder — the launch origin used instead of the crown when a
+ *  body is hugging the shooter (see CLOSE_LAUNCH_DIST in shared/combat.js). */
+const shoulderOut = [0, 0, 0];
 /** Last backend report posted by a client (why it is on WebGL2, if it is). */
 let lastGpu = null;
 /** P367: monotonic swing id. The client uses it to ignore duplicates so a
@@ -416,9 +447,18 @@ function snapshot() {
     // 13th (P325): "weapon ready" — alive and not sprinting. The client's
     // upper-body pitch layer is broader than ADS, so remotes need the same bit
     // or a teammate's hip-carry torso stays square while his gun points uphill.
+    // 14th (P406): "shouldered because the crosshair is on a body". Append-only:
+    // an older client ignores it, an older authority leaves it undefined.
     const firing = input.fire && !player.dead ? 1 : 0;
-    const pitchFollow = !player.dead && !(input.sprint && Math.hypot(player.vx, player.vz) > 0.4) ? 1 : 0;
-    list.push([player.id, +player.x.toFixed(2), +player.y.toFixed(2), +player.z.toFixed(2), +player.yaw.toFixed(2), +(player.pitch || 0).toFixed(2), Math.round(player.hp), player.dead ? 0 : 1, firing, player.weapon, player.aiming ? 1 : 0, player.torch ? 1 : 0, pitchFollow]);
+    // P403: "weapon up" — aiming or pulling the trigger (with the same 0.35 s
+    // tail the client uses). A lowered carry leaves the torso square to the
+    // ground instead of puppeting it to a crosshair nobody is pointing.
+    // P406: the crosshair-on-a-body pose is weapon-up too, or a teammate whose
+    // rifle is visibly shouldered keeps a square torso.
+    const pitchFollow = !player.dead
+      && !(input.sprint && Math.hypot(player.vx, player.vz) > 0.4)
+      && (player.aiming || player.aimPose || tick <= (player.pitchFollowUntil || 0)) ? 1 : 0;
+    list.push([player.id, +player.x.toFixed(2), +player.y.toFixed(2), +player.z.toFixed(2), +player.yaw.toFixed(2), +(player.pitch || 0).toFixed(2), Math.round(player.hp), player.dead ? 0 : 1, firing, player.weapon, player.aiming ? 1 : 0, player.torch ? 1 : 0, pitchFollow, player.aimPose ? 1 : 0]);
   }
   // P223: mobs ride in their OWN array. Old clients ignore an unknown key, so
   // adding it cannot break the 12-column player shape. [id,x,y,z,yaw,hp,alive,kind]
@@ -537,6 +577,9 @@ function damagePlayer(target, amount, attackerId) {
 function damageEnemy(e, amount, attackerId, zone = 1) {
   if (e.dead) return;
   e.hp -= amount;
+  // P399: a hit wakes the body up even if the shooter is outside the aggro
+  // radius — a long-range kill that the mob ignored read as "bullets do nothing".
+  e.aggroUntil = tick + Math.round(ENEMY_AGGRO_SECONDS * TICK_RATE);
   broadcast({ t: 'mobHit', id: e.id, by: attackerId, hp: Math.max(0, Math.round(e.hp)), k: zone === 0 ? 1 : 0, z: zone });
   if (e.hp <= 0) {
     e.hp = 0;
@@ -634,8 +677,32 @@ function switchWeapon(entry, type) {
   sendAmmo(entry);
 }
 
+/**
+ * P409: wake every body inside this weapon's audible radius. A gunshot is a
+ * DIFFERENT stimulus from a hit: `damageEnemy` only wakes the body it struck,
+ * here the whole neighbourhood learns where the shooter is. The leash override
+ * is kept separate (`hearUntil` / `hearTo`) so a body that later gets hit by a
+ * different player cannot silently switch targets mid-chase.
+ */
+function alertByGunshot(player) {
+  const r2 = hearingRange(player.weapon) ** 2;
+  const until = tick + Math.round(hearingHold * TICK_RATE);
+  let heard = 0;
+  for (const e of enemies.values()) {
+    if (e.dead) continue;
+    const dx = e.x - player.x;
+    const dz = e.z - player.z;
+    if (dx * dx + dz * dz > r2) continue;
+    e.hearUntil = until;
+    e.hearTo = player;
+    heard++;
+  }
+  return heard;
+}
+
 function fire(player) {
   shots++;
+  alertByGunshot(player);
   targets.length = 0;
   for (const { player: other } of players.values()) {
     if (other.id !== player.id) targets.push(other);
@@ -648,6 +715,9 @@ function fire(player) {
   // starts. P218: the rifle's start is the client's live muzzle crown, not the
   // skeleton-free fixed offset — that point used to sit 26-37 cm beside the gun
   // on screen. Everything after launch is a projectile: see `stepRounds`.
+  const sightBoom = player.topDown && !player.aiming
+    ? CURSOR_SIGHT_BOOM
+    : player.aiming ? ADS_BOOM : CAMERA_DISTANCE;
   const view = viewPoint(
     player.x,
     player.y,
@@ -656,7 +726,12 @@ function fire(player) {
     // shove on the client, so the authority fires from the bare aim.
     player.yaw,
     player.pitch || 0,
-    player.aiming ? ADS_BOOM : CAMERA_DISTANCE,
+    // P401: the cursor-solved view aims from the shoulder. The third-person boom
+    // is a fiction there (its camera sits inside the slope behind the body at the
+    // 30–45° depression a cursor aim produces), and it turned the convergence
+    // point into nearby terrain, so every point-blank shot missed. ADS inside the
+    // cursor view morphs into the real third-person boom, so it keeps ADS_BOOM.
+    sightBoom,
     targets,
     shotOut,
   );
@@ -677,10 +752,28 @@ function fire(player) {
   let dx = aimScratch[0] - muzzleOut[0];
   let dy = aimScratch[1] - muzzleOut[1];
   let dz = aimScratch[2] - muzzleOut[2];
-  const len = Math.hypot(dx, dy, dz) || 1;
+  let len = Math.hypot(dx, dy, dz) || 1;
+  // P401: a hugging body sits LEVEL WITH OR BEHIND the crown (measured: the
+  // chest 1.3 m behind the launch axis), so a point-blank round left away from
+  // the reticle — "the crosshair is locked but every shot misses". In the cursor
+  // view the shoulder is the only honest origin at ANY range, because that is
+  // where the client's `aimAt` solved yaw/pitch; from the crown the round runs
+  // down a parallel line and misses by ~0.5 m at contact range. The client
+  // applies the identical rule (TerrafrontGame.launchLocalRound).
+  if ((player.topDown && !player.aiming) || len < CLOSE_LAUNCH_DIST) {
+    shoulderPoint(player.x, player.y, player.z, player.yaw, shoulderOut);
+    muzzleOut[0] = shoulderOut[0];
+    muzzleOut[1] = shoulderOut[1];
+    muzzleOut[2] = shoulderOut[2];
+    dx = aimScratch[0] - muzzleOut[0];
+    dy = aimScratch[1] - muzzleOut[1];
+    dz = aimScratch[2] - muzzleOut[2];
+    len = Math.hypot(dx, dy, dz) || 1;
+  }
   dx /= len;
   dy /= len;
   dz /= len;
+
 
   const w = weaponOf(player.weapon);
   // Tracer mix, NATO style: every 5th round glows, and the last three of the
@@ -1017,6 +1110,19 @@ function simulate(dt) {
     if (player.switchUntil && tick >= player.switchUntil) player.switchUntil = 0;
     // REWARD-style run-and-gun: movement and fire are independent now.
     player.aiming = !!input.aiming && !player.dead && !player.switchUntil;
+    // P406: the shooter's "crosshair on a body" pose. Visual only (see
+    // handlePacket); the snapshot carries it so remotes play the same aim clip.
+    player.aimPose = !!input.aimPose && !player.dead && !player.switchUntil;
+    // P403: the upper-body pitch layer is gated to "weapon up" — aiming or the
+    // trigger held (plus a short tail so tap-fire does not flip the spine
+    // between rounds). Remotes read this through `pitchFollow` in the snapshot,
+    // so the authority must latch the same window the client uses locally.
+    if (input.fire && !player.dead) {
+      player.pitchFollowUntil = tick + Math.round(PITCH_FOLLOW_HOLD * TICK_RATE);
+    }
+    // P401: the client's aim is solved from a cursor (top-down). fire() uses
+    // this to start the sight line at the shoulder instead of the boom camera.
+    player.topDown = !!input.td && !player.dead;
     // P218: last validated packet wins; fire() applies the drift gate against
     // the body's CURRENT position, so a lagged packet cannot teleport a round.
     player.muzzleWorld = input.muzzle;
@@ -1070,6 +1176,14 @@ function simulate(dt) {
           noteShot(player.spread, player.weapon, simTime);
           player.burst = player.spread.shots;
           sendAmmo(entry);
+          // P417 (owner: "武器弹量到0的时候好像不会自动换弹"): an empty mag
+          // reloads ITSELF, on the authority, on the tick the last round left.
+          // Until now the only auto paths were "queue another shot while empty"
+          // and the client's `fire && magServer<=0` level — so emptying the mag
+          // and letting go of the trigger left the gun dead until the player
+          // pressed R. `startReload` refuses itself when the reserve is dry (and
+          // during a swap), so this cannot mint ammo or fight the swap window.
+          if (player.ammo <= 0) startReload(entry);
         }
       }
     }
@@ -1140,15 +1254,15 @@ function stepEnemyAnim(e, dt) {
     const lock = Math.max(1, e.attackTicks || Math.round(len * TICK_RATE));
     t = (1 - (e.attackUntil - tick) / lock) * len;
   } else {
-    const speed = Math.hypot(e.vx || 0, e.vz || 0);
-    const moving = speed > 0.28;
-    // P390: two gaits, two clips. `nextRunGait` is the same latch the client
-    // runs (from the same measured speed), so both sides switch on the same
-    // frame instead of one drawing a shamble while the other samples a sprint.
-    // A mob that cannot sprint never reaches the enter threshold anyway —
-    // `stepEnemy` caps it at ENEMY_SPEED.
-    e.animRun = nextRunGait(!!e.animRun, speed);
-    clip = moving ? (e.animRun ? m.run : m.walk) : m.idle;
+    const evx = e.vx || 0;
+    const evz = e.vz || 0;
+    const speed = Math.sqrt(evx * evx + evz * evz);
+    // P404: walk/stride is tier-resolved by `enemyMotion`; P405 adds the sprint
+    // tier on top, keyed by the same threshold the client uses — a mob inside
+    // `ENEMY_RUN_RANGE` steps at its drawn clip's own stride, which is what
+    // pushes `speed` past `ENEMY_SPRINT_MIN` here.
+    const moving = speed > ENEMY_MOVE_EPSILON;
+    clip = moving ? (speed > ENEMY_SPRINT_MIN ? m.sprint : m.walk) : m.idle;
     if (moving) {
       // Must be the exact expression enemyFleet.writeSlot uses: measured ground
       // speed of THIS mob's clip, scaled by the body.
@@ -1163,7 +1277,10 @@ function stepEnemyAnim(e, dt) {
     const len = clipSecondsOf(hitCaps, variant, clip);
     const seed = ((e.id * 37) % 97) / 97 * len;
     t = (e.animClip === clip ? e.animT : seed) + dt * e.animRate;
-    if (t > 60) t -= 60;
+    // P412: wrap by this clip's length. A fixed 60 s wrap is not a multiple of
+    // the clip length, so `floor(t * fps) % count` jumped a frame once a minute
+    // and the hit capsules disagreed with the drawn pose.
+    if (len > 0 && t > len * 4) t -= len * Math.floor(t / len);
   }
   e.animClip = clip;
   e.animT = t;
@@ -1201,25 +1318,23 @@ function simulateEnemies(dt) {
   const livingPlayers = [];
   for (const { player } of players.values()) if (!player.dead) livingPlayers.push(player);
 
-  // --- corpse ageing + refill -------------------------------------------------
-  let total = enemies.size;
+  // --- corpse ageing + ONE-TIME opening spawn --------------------------------
+  // P409: corpses still fade, but nothing refills the disc afterwards. What
+  // dies stays dead for the room; a wipe is permanent. That is what the owner
+  // asked for — a finite horde you can actually clear, in the central band.
   for (const [id, e] of enemies) {
-    if (e.dead && tick - e.downAt > ENEMY_CORPSE_SECONDS * TICK_RATE) {
-      enemies.delete(id);
-      total--;
-    }
+    if (e.dead && tick - e.downAt > ENEMY_CORPSE_SECONDS * TICK_RATE) enemies.delete(id);
   }
-  // No mobs until somebody is actually online. Batch refill runs every tick so
-  // the disc fills in seconds rather than at the old one-per-three-seconds.
-  if (livingPlayers.length && total < ENEMY_MAX_TOTAL) {
-    const room = Math.min(ENEMY_SPAWN_BATCH, ENEMY_MAX_TOTAL - total);
+  if (livingPlayers.length && initialSpawned < ENEMY_MAX_TOTAL) {
+    const room = Math.min(ENEMY_INITIAL_BATCH, ENEMY_MAX_TOTAL - initialSpawned);
     for (let i = 0; i < room; i++) {
-      const spot = sampleEnemySpawn(livingPlayers);
-      if (!spot) break;
+      const spot = sampleEnemySpawn(livingPlayers, Math.random, ENEMY_INITIAL_INNER, ENEMY_INITIAL_OUTER);
+      if (!spot) continue; // this draw failed the terrain/clearance filters; next tick retries
       const id = nextEnemyId++;
       const e = makeEnemy(id, spot[0], spot[1], tick);
       e.hitCaps = HIT_CAPS[enemyBodyIndex(e.kind)];
       enemies.set(id, e);
+      initialSpawned++;
       // Spawn announcement is still useful: a client that receives it can show
       // the body immediately instead of waiting for the next snapshot row.
       broadcast({ t: 'mobSpawn', id, x: e.x, y: e.y, z: e.z });
@@ -1236,10 +1351,22 @@ function simulateEnemies(dt) {
     let target = null;
     let best = Infinity;
     for (const p of livingPlayers) {
-      const d = Math.hypot(p.x - e.x, p.z - e.z);
+      // P412: plain sqrt, not Math.hypot. This runs enemies × players × 30 Hz
+      // and hypot's overflow-safe scaling costs 3–5× for magnitudes that never
+      // approach its limits.
+      const ddx = p.x - e.x;
+      const ddz = p.z - e.z;
+      const d = Math.sqrt(ddx * ddx + ddz * ddz);
       if (d < best) { best = d; target = p; }
     }
-    e.target = target;
+    // P399: leash. Without this every body retargeted the nearest player at any
+    // range, so the whole population ended up parked under whoever had been
+    // online last. P409: a heard gunshot is an explicit override with its OWN
+    // timer and its OWN target — the shooter, not merely the nearest player.
+    const heard = tick < e.hearUntil && e.hearTo && !e.hearTo.dead;
+    const chasing = heard || best < ENEMY_AGGRO_RADIUS || tick < e.aggroUntil;
+    e.target = chasing ? (heard ? e.hearTo : target) : null;
+    // Tiers still use the real distance: a far body keeps its 8-tick stride.
     e.targetDist = best;
     if (best < ENEMY_NEAR_RADIUS) enemiesNear.push(e);
     else if (best < ENEMY_MID_RADIUS) enemiesMid.push(e);
@@ -1256,7 +1383,14 @@ function simulateEnemies(dt) {
       // the direction it started in. This branch used to re-aim at the target
       // every tick, which made the claw track a strafing player like a homing
       // missile and removed the dodge window the delayed hit was built for.
-      if (tick < e.attackUntil) continue;
+      if (tick < e.attackUntil) {
+        // P419: the swing no longer roots the body in place. Until the hit
+        // frame it takes one committed step forward; after that it stays
+        // planted for the follow-through/recovery. Same lock semantics as
+        // before, just a lunge instead of a statue.
+        if (tick < e.attackLungeUntil) lungeEnemy(e, e.target, dt);
+        continue;
+      }
       collectNeighbors(e, enemyGrid, enemyNeighbors);
       stepEnemy(e, e.target, enemyNeighbors, dt, true);
     }
@@ -1285,8 +1419,18 @@ function simulateEnemies(dt) {
   // window is the whole point of the delay.
   enemyAttackTally.clear();
   const hitGate = Math.round(ENEMY_HIT_INTERVAL * TICK_RATE);
-  while (pendingMobHits.length && pendingMobHits[0].at <= tick) {
-    const h = pendingMobHits.shift();
+  // P419: an entry now lives for `at..until`, not one tick. A scheduled swing
+  // that misses on the contact frame keeps testing for ~4 ticks while the
+  // claw is active; this is what turns "the player happened to be 2 cm outside
+  // on tick N" into a hit. Hitting or expiring removes the entry, and the list
+  // stays sorted because every new entry is appended with a larger `at`.
+  let keptHits = 0;
+  for (let i = 0; i < pendingMobHits.length; i++) {
+    const h = pendingMobHits[i];
+    if (h.at > tick) {
+      pendingMobHits[keptHits++] = h;
+      continue;
+    }
     const mob = enemies.get(h.mobId);
     if (!mob || mob.dead) continue;
     // Current nearest player, refreshed every tick by the tier split — whoever
@@ -1302,14 +1446,24 @@ function simulateEnemies(dt) {
     //   - vertical: the claw's actual contact height must fall inside the body,
     //     which stops a mob under a 1.5 m ledge from clawing someone standing on
     //     top of it — the old `|dy| < ENEMY_ATTACK_HEIGHT` allowed exactly that.
-    if (!clawConnects(mob, victim, ENEMY_CLAW_REACH)) continue;
-    if (tick - (victim.lastMobHit ?? -999) < hitGate) continue;
+    if (!clawConnects(mob, victim, ENEMY_CLAW_REACH)) {
+      if (tick < h.until) pendingMobHits[keptHits++] = h;
+      continue;
+    }
+    if (tick - (victim.lastMobHit ?? -999) < hitGate) {
+      if (tick < h.until) pendingMobHits[keptHits++] = h;
+      continue;
+    }
     const n = enemyAttackTally.get(victim.id) || 0;
-    if (n >= ENEMY_ATTACK_CONCURRENT) continue;
+    if (n >= ENEMY_ATTACK_CONCURRENT) {
+      if (tick < h.until) pendingMobHits[keptHits++] = h;
+      continue;
+    }
     enemyAttackTally.set(victim.id, n + 1);
     victim.lastMobHit = tick;
     damagePlayer(victim, ENEMY_ATTACK_DAMAGE, mob.id);
   }
+  pendingMobHits.length = keptHits;
 
   // --- claws: near tier only -------------------------------------------------
   // P362d: triggering a swing only locks the body, plays the animation and
@@ -1340,6 +1494,17 @@ function simulateEnemies(dt) {
       clipSecondsOf(hitCaps, enemyBodyIndex(e.kind), motionOf(e).attack) * TICK_RATE));
     e.attackTicks = atkTicks;
     e.attackUntil = tick + atkTicks;
+    // P419: freeze the lunge direction with the yaw, and stop lunging at the
+    // contact frame. A body that steps in AFTER the claw has passed would hit
+    // with its chest, not its hand.
+    const adx = target.x - e.x;
+    const adz = target.z - e.z;
+    const ad = Math.hypot(adx, adz) || 1;
+    const hitTick = tick + Math.max(1, Math.round(atkTicks * ENEMY_ATTACK_HIT_FRACTION));
+    e.attackLungeX = adx / ad;
+    e.attackLungeZ = adz / ad;
+    e.attackLunged = 0;
+    e.attackLungeUntil = hitTick;
     const jitter = ((e.id * 37) % 97) / 97 * ENEMY_ATTACK_JITTER;
     e.nextAttack = Math.max(
       tick + Math.round(ENEMY_ATTACK_COOLDOWN * TICK_RATE),
@@ -1349,7 +1514,10 @@ function simulateEnemies(dt) {
     // instead of restarting the clip it is already playing.
     broadcast({ t: 'mobAttack', id: e.id, by: target.id, s: ++mobAttackSeq });
     pendingMobHits.push({
-      at: tick + Math.max(1, Math.round(atkTicks * ENEMY_ATTACK_HIT_FRACTION)),
+      at: hitTick,
+      // P419: active frames. Expiring after the grace window keeps the queue
+      // bounded and stops a stale swing from hitting a late walk-in.
+      until: hitTick + Math.max(1, Math.round(ENEMY_ATTACK_HIT_GRACE * TICK_RATE)),
       mobId: e.id,
     });
   }
@@ -1694,6 +1862,15 @@ function handlePacket(entry, id, raw) {
     // so a client that keeps R held costs nothing per tick.
     input.reload = !!msg.reload;
     input.aiming = !!msg.aiming;
+    // P406: "shouldered because the crosshair rests on a body". A VISUAL level
+    // only — it is echoed into the snapshot for the remote aim clip and never
+    // touches the fire solve, spread or the camera boom (that would hand free
+    // ADS accuracy to anyone who merely hovers a body).
+    input.aimPose = !!msg.aimPose;
+    // P401: cursor-solved aim (top-down rig). Build the sight line from the
+    // shoulder for these shots — the boom camera is a fiction when the player
+    // aims with a cursor from 14 m up, and on a slope it sat inside the hill.
+    input.td = !!msg.td;
     // P146: flashlight is cosmetic — the server only echoes the level into
     // the snapshot, it never gates combat on it.
     input.torch = !!msg.torch;
@@ -1778,6 +1955,16 @@ function handlePacket(entry, id, raw) {
     // to 1..89 so a hostile packet cannot open the window to the zenith.
     setElevationLimitDeg(Number(msg.u));
     setDepressionLimitDeg(Number(msg.d));
+  } else if (msg.t === 'mobradius') {
+    // P418: F1 「丧尸碰撞半径」. `blockOutOfMobs` is the same function on both
+    // ends; without this the client would slide into a body the authority still
+    // pushes out of (or the other way round). Clamped inside the setter.
+    setMobBodyRadius(Number(msg.v));
+  } else if (msg.t === 'hearing') {
+    // P409: F1 听力滑条. Radii are clamped in the setters (20..600 m, 1..40 s),
+    // so a hostile packet cannot make the whole island hear one pistol shot.
+    for (const w of Object.keys(GUN_HEARING_DEFAULT)) setGunHearing(w, Number(msg[w]));
+    setHearingHold(Number(msg.hold));
   } else if (msg.t === 'timeSet') {
     // F1 时刻/速度/纬度/季节/循环/手动太阳 sliders write the server clock.
     // The sender does NOT get a private reply: the broadcast goes to every
@@ -1821,7 +2008,7 @@ function enterRoom(seat) {
   const player = makePlayer(id, `ranger-${id}`, sx, sz);
   // `elevBlocked` (P326/P336): the last report aimed outside the live window,
   // so its shots must not be banked for a later tick.
-  const input = { mx: 0, mz: 0, yaw: 0, pitch: 0, sprint: false, fire: false, reload: false, aiming: false, torch: false, muzzle: null, elevBlocked: false };
+  const input = { mx: 0, mz: 0, yaw: 0, pitch: 0, sprint: false, fire: false, reload: false, aiming: false, aimPose: false, torch: false, muzzle: null, elevBlocked: false };
   const entry = { ws, player, input, alive: true };
   players.set(id, entry);
   ws.send(JSON.stringify({ t: 'welcome', id, tick, spawn: [sx, player.y, sz], players: players.size }));

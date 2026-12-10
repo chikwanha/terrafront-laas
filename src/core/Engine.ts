@@ -57,7 +57,14 @@ export class Engine {
 
   private updateFns: UpdateFn[] = [];
   private lastT: number | null = null;
-  private frameMsRing: number[] = [];
+  /** P412: frame-time ring. A flat Float32Array with a write cursor replaces the
+   *  grow-and-shift array, so the per-frame p95 costs no allocation at all. */
+  private readonly frameMsRing = new Float32Array(P95_WINDOW);
+  private readonly frameMsSort = new Float32Array(P95_WINDOW);
+  private frameMsAt = 0;
+  private frameMsFilled = 0;
+  private frameMsP95 = 0;
+  private p95Tick = 0;
   private fpsEma = 0;
   private frameCounter = 0;
   private settleWaiters: {
@@ -218,10 +225,20 @@ export class Engine {
   private collectStats(rawDt: number): void {
     const s = this.stats;
     const ms = rawDt * 1000;
-    this.frameMsRing.push(ms);
-    if (this.frameMsRing.length > P95_WINDOW) this.frameMsRing.shift();
-    const sorted = [...this.frameMsRing].sort((a, b) => a - b);
-    const p95 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] ?? ms;
+    this.frameMsRing[this.frameMsAt] = ms;
+    this.frameMsAt = (this.frameMsAt + 1) % P95_WINDOW;
+    if (this.frameMsFilled < P95_WINDOW) this.frameMsFilled++;
+    // The p95 is a 120-frame statistic; recomputing it 10× slower than the ring
+    // moves costs nothing a reader can see and keeps the sort off the hot path.
+    if (++this.p95Tick >= 10 || this.frameMsP95 === 0) {
+      this.p95Tick = 0;
+      const n = this.frameMsFilled;
+      const buf = this.frameMsSort.subarray(0, n);
+      buf.set(this.frameMsRing.subarray(0, n));
+      buf.sort();
+      this.frameMsP95 = buf[Math.min(n - 1, Math.floor(n * 0.95))] ?? ms;
+    }
+    const p95 = this.frameMsP95;
     const fpsNow = rawDt > 0 ? 1 / rawDt : 0;
     this.fpsEma = this.fpsEma === 0 ? fpsNow : this.fpsEma * 0.95 + fpsNow * 0.05;
 

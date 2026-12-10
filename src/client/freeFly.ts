@@ -52,15 +52,14 @@ export function installFreeFly(
   const keys = new Set<string>();
   let speed = DEFAULT_SPEED;
   let enabled = false;
-  let panelMode = false;
   let yaw = 0;
   let pitch = 0;
 
   /**
-   * True only while a form control actually has focus. The F1 panel's own
-   * panelMode stays true even after the panel is hidden if it was toggled by
-   * a click on a control (focus never returns to the canvas), so gating on it
-   * here silently killed every flight key. Focus is the real signal.
+   * True only while a form control actually has focus. A panel-mode flag is
+   * NOT usable here: it stays true after the panel is hidden if it was toggled
+   * by a click on a control (focus never returns to the canvas), so gating on
+   * it silently killed every flight key. Focus is the real signal.
    */
   const formFocused = (): boolean => {
     const el = document.activeElement;
@@ -86,9 +85,8 @@ export function installFreeFly(
   });
 
   const setPanelMode = (on: boolean): void => {
-    panelMode = on;
     if (on) keys.clear();
-    // Do NOT gate flight on panelMode: a pane closed by clicking a control
+    // Do NOT gate flight on the panel mode: a pane closed by clicking a control
     // leaves it set forever, and the camera would ignore every key.
   };
 

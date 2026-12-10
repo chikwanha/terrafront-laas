@@ -21,7 +21,6 @@ import {
   Return,
   clamp,
   dot,
-  exp,
   float,
   getScreenPosition,
   getViewPosition,
@@ -202,6 +201,19 @@ export class PostStack {
    */
   focusRadius = 0;
 
+  /**
+   * QA/probe gain on the GTAO layer (1 = as authored, 0 = layer off).
+   *
+   * AO is a half-res, bilateral-upsampled darkening around anything touching
+   * the ground, and it is the only post term that darkens the grass INDEPENDENT
+   * of the sun — so "is that extra pale shadow AO or the sun?" can only be
+   * answered by toggling it inside one frame. `?ablate=ao` needs a reload, and
+   * a reload moves the top-down rig, which makes the A/B unreadable.
+   */
+  readonly aoGain = runiform(1);
+  /** Same idea for the screen-space contact-shadow march (1 = authored, 0 = off). */
+  readonly sscsGain = runiform(1);
+
   // ---- P343: live torch cone, fed once per frame by TerrafrontGame ----------
   // World space, metres. Same apex / axis / half-angle / throw the SpotLight
   // carries, so shaft and light pool are one cone by construction and cannot
@@ -258,6 +270,10 @@ export class PostStack {
     froxels: Froxels | null = null,
   ) {
     const { renderer, scene, camera } = engine;
+    // QA hook: same-frame A/B of aoGain / sscsGain from a probe, so the two
+    // post layers that darken ground without the sun can be isolated without a
+    // reload (a reload re-poses the top-down rig and kills the comparison).
+    (window as unknown as { __post?: unknown }).__post = this;
     const q = new URLSearchParams(window.location.search);
     const cloudview = q.get('cloudview');
     // perf attribution: ?ablate=clouds,ao,taa,bloom disables stages
@@ -651,7 +667,17 @@ export class PostStack {
         const jit = hash12(screenUV.mul(vec2(517.7, 893.3)).add(float(frameU).mul(0.7548)))
           .mul(0.8)
           .add(0.4);
-        const range = float(1.7);
+        // P413: the walk is 1.7 m of VIEW-space travel along the sun. At a high
+        // sun that direction is mostly depth, so the march stays inside the
+        // body's own shadow. At a low sun it is mostly PARALLEL to the ground
+        // plane, i.e. the walk covers many metres of ground pixels, and every
+        // one of them reads as "buffer closer by 0.05–1.4 m" — the whole strip
+        // beside the feet then paints at the floor value. That is the pale
+        // second shadow the owner photographed ("模型自身投影之外还有一层薄薄的
+        // 阴影"). Scale the reach by the sun's elevation so the layer can only
+        // ever be a contact cue, and shorten the accepted depth gap with it.
+        const sunH = sunW.y;
+        const range = float(1.7).mul(sunH.mul(2.2).clamp(0.42, 1.0));
         // first-hit-wins early exit: the contribution 1−f·0.5 strictly
         // DECREASES with step index, so once any step hits, later steps can
         // never raise the max — identical output, and whole wavefronts skip
@@ -672,26 +698,34 @@ export class PostStack {
             const dS = texture(depthTex.value, uvS).x;
             const bufV = getViewPosition(uvS, dS, uProjInv);
             const dz = bufV.z.sub(sampleV.z); // >0: buffer closer to camera
-            const hit = dz.greaterThan(0.05).and(dz.lessThan(1.4)).and(inFrame);
+            // P413: the accepted gap tracks the (sun-scaled) reach. A fixed
+            // 1.4 m was several body widths of ground at a low sun, so a strip
+            // of ordinary terrain ahead of the walk qualified as "occluded".
+            const hit = dz.greaterThan(0.05).and(dz.lessThan(range.mul(0.8))).and(inFrame);
             If(hit, () => {
               hitF.assign(f);
             });
           });
         }
         const occl = hitF.lessThan(1.5).select(float(1).sub(hitF.mul(0.5)), float(0));
-        // distance fade + floor
+        // distance fade + floor. P413: 0.6 made the strip read as a second
+        // cast shadow; a CONTACT cue belongs at ~0.35 of the direct term.
         const fade = smoothstep(240, 140, dist);
-        result.assign(float(1).sub(occl.mul(0.6).mul(fade)));
+        result.assign(float(1).sub(occl.mul(0.35).mul(fade)));
       });
       return result;
     })();
 
     // aoFaded is null exactly when ablate.has('ao') (no merged-pass entry) —
     // preserving the old ablate semantics: AO ablation also drops contact
+    const aoGained = aoFaded === null
+      ? null
+      : (mix(float(1), aoFaded, this.aoGain) as unknown as typeof aoFaded);
+    const contactGained = mix(float(1), contactNode, this.sscsGain);
     const withAO =
-      aoFaded === null
+      aoGained === null
         ? aerialNode
-        : aerialNode.mul(aoFaded).mul(ablate.has('contact') ? float(1) : contactNode);
+        : aerialNode.mul(aoGained).mul(ablate.has('contact') ? float(1) : contactGained);
 
     // --- screen-space bounce composite (layer renders in the merged pass) ------
     // Added back modulated by the receiver's chroma. Subtle by design: probes

@@ -9,7 +9,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { AnimationMixer, Matrix4, Quaternion, Vector3 } from 'three';
-import { ENEMY_BODIES, ENEMY_RUN_SPEED, ENEMY_SPEED } from '../src/shared/enemies.js';
+import { ENEMY_BODIES, ENEMY_SPEED, ENEMY_STRIDE_SPEED } from '../src/shared/enemies.js';
 import {
   MOTIONS, MOTION_KEYS, framePose, linkRig, makeSampler, makeTarget, measureGroundSpeed,
 } from '../src/shared/zombiePose.js';
@@ -147,15 +147,16 @@ for (const body of ENEMY_BODIES) {
     // and reads as "she is pinned at the clamp" when she is nowhere near it.
     // Only a locomotion clip has a meaningful ground speed; a one-shot's is foot
     // slide measured by accident and its rate column would be noise.
-    const locomotion = def.slot === 'walk' || def.slot === 'run';
+    const locomotion = def.slot === 'walk' || def.slot === 'stride' || def.slot === 'sprint';
     const rateAt = (v) => (locomotion && gs.speed > 1e-4 ? (v / (gs.speed * drawnScale)).toFixed(2) : '-');
-    // A `walk` clip draws at ENEMY_SPEED; a `run` clip at ENEMY_RUN_SPEED. Both
-    // must land inside the 0.35..3.2 clamp or the feet slide by construction.
+    // P404: a `walk` (慢走) clip draws at ENEMY_SPEED, a `stride` (标准) clip at
+    // ENEMY_STRIDE_SPEED. Both must land near 1 (and inside the 0.35..3.2 clamp)
+    // or the feet slide by construction.
     const rateWalk = rateAt(ENEMY_SPEED);
-    const rateRun = rateAt(ENEMY_RUN_SPEED);
+    const rateStride = rateAt(ENEMY_STRIDE_SPEED);
     console.log(`  ${String(ci).padStart(2)} ${(def.slot ?? '-').padEnd(7)} ${key.padEnd(9)} dur=${src.duration.toFixed(3)}s loop=${src.loop ? 'y' : 'n'}`
       + `  feetY ${gs.low.toFixed(3)}..${gs.high.toFixed(3)}  ground=${gs.speed.toFixed(3)} u/s`
-      + `  rate@${ENEMY_SPEED}=${rateWalk} rate@${ENEMY_RUN_SPEED}=${rateRun}  jointY ${lo.toFixed(3)}..${hi.toFixed(3)}`
+      + `  rate@${ENEMY_SPEED}=${rateWalk} rate@${ENEMY_STRIDE_SPEED}=${rateStride}  jointY ${lo.toFixed(3)}..${hi.toFixed(3)}`
       + ` (${boneName(loBone)} / ${boneName(hiBone)})`
       + `  links=${links.filter((v) => v >= 0).length}/${target.boneCount}`);
   }

@@ -30,7 +30,6 @@ import {
   clamp,
   cos,
   dot,
-  cross,
   exp,
   float,
   instanceIndex,

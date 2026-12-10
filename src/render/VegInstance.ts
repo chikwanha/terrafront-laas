@@ -20,6 +20,7 @@ import {
   Fn,
   attribute,
   bool,
+  clamp,
   float,
   frontFacing,
   instanceIndex,
@@ -125,6 +126,130 @@ export interface InstanceBinding {
    * opt in.
    */
   wind?: WindBind;
+  /**
+   * P395: opt into the top-down canopy clear-out. The crown sphere of every
+   * instance is tested against the camera → player sight line in the VERTEX
+   * stage and dithered away when it covers it. Crown centre/radius come from
+   * the per-geometry `canopyY`/`canopyR` attributes (computed from each part's
+   * bbox), so one shared material still fits every species.
+   *
+   * P398: `'self'` is the understory variant — instead of the whole sight line
+   * it only clears the crowns that wrap the PLAYER (distance from the chest to
+   * the crown sphere), so a knee-high bush keeps its solid silhouette everywhere
+   * except the one you are standing inside. Blanket-fading shrubs punched
+   * dithered holes in the forest floor and read as "the bush is dissolving".
+   */
+  canopy?: boolean | 'self';
+}
+
+/**
+ * P395 — top-down canopy clear-out uniforms. The camera end of the sight line
+ * is `vegViewPos` (main camera, never the shadow cascade camera), the player
+ * end is `canopyEye`; `canopyGain` is the eased 0..1 enable so switching view
+ * modes dissolves instead of popping, and `canopyInner/Outer` are the clear
+ * radius (crown edge → fully kept) in metres.
+ */
+export const canopyEye = uniform(new Vector3());
+export const canopyGain = uniform(0);
+export const canopyInner = uniform(1.2);
+export const canopyOuter = uniform(9);
+/** P398: understory self-bubble — metres of crown clearance from the player's
+ *  chest at which a shrub/fern is fully back to opaque. 0 disables it. */
+export const canopySelf = uniform(1.8);
+
+/**
+ * P411 — the clear-out is a TRANSLUCENT cut, not a hole.
+ * `canopyAlpha` is the fraction of a crown's pixels that keep drawing where
+ * the camera→player line pierces it: 1 = solid as authored, 0 = the old P395
+ * full dissolve. Dithered, not blended — instanced vegetation has no draw
+ * order, so real alpha would sort-break against every neighbouring crown.
+ * Crowns that merely come NEAR the line fade back to solid over
+ * `canopyInner..canopyOuter`, so the cut reads as a soft veil, not a mask.
+ */
+export const canopyAlpha = uniform(0.35);
+
+/**
+ * Live knobs for the P411 translucent occluders (F1 panel). `enabled` gates the
+ * eased gain in TerrafrontGame; `alpha` is pushed into `canopyAlpha` per frame.
+ */
+export const canopySettings = {
+  /** Master switch — only active inside the overhead view (the gain eases). */
+  enabled: true,
+  /** Pixels that survive where the sight line is pierced (0..1). */
+  alpha: 0.35,
+};
+
+/** push the panel's opacity into the shader */
+export function setCanopyAlpha(v: number): void {
+  (canopyAlpha as unknown as { value: number }).value = Math.min(1, Math.max(0, v));
+}
+
+/** per-frame: player chest, the far end of the clear-out sight line */
+export function setCanopyFocus(x: number, y: number, z: number): void {
+  (canopyEye as unknown as { value: Vector3 }).value.set(x, y, z);
+}
+
+/** 0 = off, 1 = full clear-out; the caller eases this over a few frames */
+export function setCanopyGain(v: number): void {
+  (canopyGain as unknown as { value: number }).value = v;
+}
+
+export function canopyKnobs(): { inner: number; outer: number; self: number } {
+  return {
+    inner: (canopyInner as unknown as { value: number }).value,
+    outer: (canopyOuter as unknown as { value: number }).value,
+    self: (canopySelf as unknown as { value: number }).value,
+  };
+}
+
+export function setCanopyKnobs(inner: number, outer: number, self?: number): void {
+  (canopyInner as unknown as { value: number }).value = Math.max(0, inner);
+  (canopyOuter as unknown as { value: number }).value = Math.max(inner + 0.5, outer);
+  if (self !== undefined) {
+    (canopySelf as unknown as { value: number }).value = Math.max(0, self);
+  }
+}
+
+/**
+ * Translucent-cut an occluder out of the camera's way. Returns the fraction of
+ * pixels that still draw: `canopyAlpha` (P411 — a veil, not a hole) inside the
+ * clear radius, eased back to solid at its edge, so a trunk crossing the line
+ * turns see-through instead of popping out of existence.
+ *
+ * RETURNED, not applied: it is folded into the ring fade's own varying (see
+ * applyDitherFade). A second varying here pushes the card material past
+ * WebGPU's 16-variable limit and the whole pipeline silently goes invalid.
+ */
+function canopyKeep(origin: NV3, scale: NF, selfOnly: boolean): NF {
+  const yAttr = attribute('canopyY', 'float') as unknown as NF;
+  const rAttr = attribute('canopyR', 'float') as unknown as NF;
+  // P411: the floor of the cut — how much of the occluder survives.
+  const floor = canopyAlpha as unknown as NF;
+  // crown centre: instance origin + crownY (scaled)
+  const centre = origin.add(vec3(0, yAttr.mul(scale), 0));
+  const r = rAttr.mul(scale);
+  if (selfOnly) {
+    // P398 understory: radial test around the player only. The band is built by
+    // hand instead of smoothstep(0.35, canopySelf, ·) because `canopySelf` is a
+    // live knob: at 0 the edges invert and WGSL's smoothstep is undefined.
+    // `gate` makes 0 mean OFF (0 = no understory clear-out at all), not "only
+    // the crowns that already contain the chest".
+    const gap = centre.sub(canopyEye as unknown as NV3).length().sub(r);
+    const band = (canopySelf as unknown as NF).sub(0.35).max(0.01);
+    const u = gap.sub(0.35).div(band).clamp(0, 1) as NF;
+    const gate = smoothstep(float(0), float(0.06), canopySelf as unknown as NF) as NF;
+    const kept = mix(floor, float(1), smoothstep(float(0), float(1), u) as NF) as NF;
+    return mix(float(1), kept, gate.mul(canopyGain as unknown as NF)) as unknown as NF;
+  }
+  const camP = vegViewPos as unknown as NV3;
+  const seg = (canopyEye as unknown as NV3).sub(camP).toVar();
+  const len2 = seg.dot(seg).max(1e-3);
+  const t = clamp(centre.sub(camP).dot(seg).div(len2), 0, 1);
+  const closest = camP.add(seg.mul(t));
+  // distance from the crown surface to the sight line (negative = pierced)
+  const clear = centre.sub(closest).length().sub(r);
+  const kept = mix(floor, float(1), smoothstep(canopyInner, canopyOuter, clear) as NF) as NF;
+  return mix(float(1), kept, canopyGain) as unknown as NF;
 }
 
 /** cheap pcg-ish hash of the instance slot → 0..1 (pure expression) */
@@ -177,21 +302,26 @@ export function applyDitherFade(
   mat: MeshStandardNodeMaterial,
   dist: NF,
   fade: RingFade,
+  /** P395: extra per-instance keep factor (canopy clear-out), folded into the
+   *  same varyings — a separate mask would need a 17th fragment variable. */
+  extraKeep?: NF | null,
 ): void {
   const ign = interleavedGradientNoise(screenCoordinate.xy);
   let draw: NB | null = null;
   if (fade.fadeInAt !== undefined) {
     const b = fade.inBand ?? fade.band;
     const at = typeof fade.fadeInAt === 'number' ? float(fade.fadeInAt) : fade.fadeInAt;
-    const fIn = varying(smoothstep(at.sub(b), at.add(b), dist));
-    draw = ign.greaterThanEqual(float(1).sub(fIn));
+    let fIn = smoothstep(at.sub(b), at.add(b), dist) as NF;
+    if (extraKeep) fIn = fIn.mul(extraKeep) as NF;
+    const fInV = varying(fIn);
+    draw = ign.greaterThanEqual(float(1).sub(fInV));
   }
   if (fade.fadeOutAt !== undefined) {
     const at = typeof fade.fadeOutAt === 'number' ? float(fade.fadeOutAt) : fade.fadeOutAt;
-    const fOut = varying(
-      float(1).sub(smoothstep(at.sub(fade.band), at.add(fade.band), dist)),
-    );
-    const c = ign.lessThan(fOut);
+    let fOut = float(1).sub(smoothstep(at.sub(fade.band), at.add(fade.band), dist)) as NF;
+    if (extraKeep) fOut = fOut.mul(extraKeep) as NF;
+    const fOutV = varying(fOut);
+    const c = ign.lessThan(fOutV);
     draw = draw ? (draw.and(c) as NB) : c;
   }
   if (draw) mat.maskNode = draw as unknown as typeof mat.maskNode;
@@ -276,8 +406,17 @@ export function instanceVeg(
   (mat as unknown as { castShadowPositionNode: unknown }).castShadowPositionNode = wpos;
 
   const f = bind.fade;
-  if (f && (f.fadeInAt !== undefined || f.fadeOutAt !== undefined)) {
-    applyDitherFade(mat, dist, f);
+  const hasFade = !!f && (f.fadeInAt !== undefined || f.fadeOutAt !== undefined);
+  // P395: canopy clear-out is computed in the vertex stage and folded into the
+  // ring fade's varyings (see canopyKeep). Trees always carry a ring fade, so
+  // the `else` branch below is the safety net for a future fade-less tree part.
+  const keep = bind.canopy ? canopyKeep(A.xyz, A.w, bind.canopy === 'self') : null;
+  if (hasFade) {
+    applyDitherFade(mat, dist, f, keep);
+  } else if (keep) {
+    const ign = interleavedGradientNoise(screenCoordinate.xy);
+    const vis = ign.lessThan(varying(keep));
+    mat.maskNode = vis as unknown as typeof mat.maskNode;
   }
   applyInstanceTint(mat, slot, bind.tint ?? 0.12);
 
