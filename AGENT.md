@@ -447,6 +447,21 @@ docs/            THREE-NOTES / DELTA / DEVIATIONS
      0.75–1.3 m，改成骨骼枪口会把贴身目标打穿。
   验证 `tools/probe-aim-on-enemy.mjs`（14 项）：离/上/尾巴/俯视锁定/俯视空地/`wire.aimPose && !wire.aiming`。
   **探针读 clip 用身份**（`rig.active.getClip() === rig.aim.getClip()`），别比名字字符串。
+- **俯视 ADS 的指针锁（P432，"进 ADS 后有时无法控制俯仰、多在锁定丧尸时"）**：根因**不是**
+  P397/P404 的拉平 servo（实测 servo ≤0.2 s、鼠标越 goal 立即交还），而是 `input.ts` 两处：
+  1. `Controls.update` 的俯视分支曾无条件 `exitPointerLock()`，而 `controls.topDown` 要到
+     **下一帧** game.update 才翻 false —— 右键进 ADS 的锁是异步的，撞上这帧就被自己杀掉
+     （`aiming true` + `locked false`，look delta 全被 `if (!locked) return` 吞掉）。
+     修法：`if (this.locked && !this.aiming)` 才退锁——ADS 是俯视的合法锁定子态；
+     P393h toggle 边沿、F1 面板、切出俯视回第三人称 ADS（锁保留）语义不变。
+  2. 锁被 Chrome 拒绝（exit 后 ~1 s 冷却）时静默吞掉 → 兜底：`tdMode && aiming` 时未锁也收
+     movementX/Y（click-toggle 模式下合法）。
+  判据读数：`terrafront.adsView().drop` 是还欠的行程，`controls.locked` 是锁状态；
+  复现探针 `probe-td-ads-pitch-locked.mjs`（6 项，含强制 rejectPointerLock 的兜底）、
+  `probe-td-ads-pitch-lock.mjs`（8 项，冷/150 ms/50 ms 重进）。
+  **探针坑**：`probe-td-mode-edges`/`probe-topdown` 的右键用 `page.mouse.down` 落在 HUD 元素
+  上时不进 canvas，ADS 偶发不触发（基线同 flake）；以及 `probe-td-ads-release` 的"松手"
+  必须是**第二次右键**（P393h），旧 mouseup 语义在 toggle 下不释放。
 - **俯视 ADS 的两条归属（P397）**：
   1. **fov 在俯视期间只归 rig 管**：`aimHeld ? cam.adsFov : td.fov`，无条件缓动；boom 块的
      fov 段必须 `if (!tdView)`。原来 rig 分支被 `tdAdsBlend <= 0` 门控，morph 期间 fov 被

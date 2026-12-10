@@ -131,6 +131,11 @@ export class Controls {
   /** P393h: true while `mouseAim` was set by a top-down ADS CLICK rather than
    *  by holding the button — so the mouseup must not clear it. */
   private adsClickLatch = false;
+  /** P434: third-person ADS is a right-click TOGGLE by default (owner's
+   *  request); the checkbox in the F1 panel turns this off to restore the
+   *  hold-to-aim behaviour. The top-down mode was always a click-toggle
+   *  (P393h) and ignores this flag. */
+  adsToggle = true;
   private padFire = false;
   private padSprint = false;
   /** L3 is a TOGGLE (P129): one press latches sprint, another releases it.
@@ -210,8 +215,8 @@ export class Controls {
       this.altTapAt = 0;
       // ADS and fire are holds: a lost focus must not leave the camera stuck
       // zoomed in or the trigger stuck down when the mouseup never arrives.
-      this.mouseAim = false;
-      this.adsClickLatch = false;
+      // A click-LATCHED ADS (P393h / P434) is a mode, not a hold — it survives.
+      if (!this.adsClickLatch) this.mouseAim = false;
       this.mouseFire = false;
     });
 
@@ -265,6 +270,18 @@ export class Controls {
           this.mouseAim = !this.mouseAim;
           this.adsClickLatch = this.mouseAim;
           if (this.mouseAim) this.requestLock();
+          return;
+        }
+        // P434: in third person the right button toggles by default (owner:
+        // "默认鼠标右键即切换成 ADS"). Same latch as the top-down path — the
+        // mouseup skips clearing it, and a second click latches OFF.
+        if (this.adsToggle) {
+          this.mouseAim = !this.mouseAim;
+          this.adsClickLatch = this.mouseAim;
+          // P393e: ADS from the top-down view morphs into the third-person
+          // boom, which plays pointer-locked — this mousedown IS the user
+          // gesture the lock needs.
+          if (this.mouseAim && this.topDown && !this.panelMode) this.requestLock();
           return;
         }
         this.mouseAim = true;
@@ -439,8 +456,10 @@ export class Controls {
 
     // P393h: a click-latched ADS lives only inside the overhead mode. Leaving
     // it (mode switched off, free cam, death resetting the view) drops the
-    // latch, so third person never inherits a stuck aim.
-    if (!this.tdMode && this.adsClickLatch) {
+    // latch, so third person never inherits a stuck aim. P434: with
+    // `adsToggle` ON the latch legitimately lives in third person too — that
+    // IS the toggle — so the drop only applies to the hold-mode leftovers.
+    if (!this.tdMode && this.adsClickLatch && !this.adsToggle) {
       this.adsClickLatch = false;
       this.mouseAim = false;
     }

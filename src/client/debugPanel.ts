@@ -95,7 +95,7 @@ export function initDebugPanel(
   engine: Engine,
   freeFly: import('./freeFly').FreeFlyControls | null = null,
 ): DebugPanelApi {
-  const controls = game.refs.controls as { setPanelMode(on: boolean): void };
+  const controls = game.refs.controls as { setPanelMode(on: boolean): void; adsToggle?: boolean };
   const net = game.refs.net as {
     id: number;
     players: Map<number, { weapon?: string; a?: number }>;
@@ -875,6 +875,7 @@ export function initDebugPanel(
       <label><input type="checkbox" id="qa-xray"> 透视轮廓（已弃置：冠层/树干挡住时角色亮剪影，仅留作对照）</label>
       <label><input type="checkbox" id="qa-canopy-fade"> 遮挡半透明（俯视下相机→玩家视线上的树冠/树干变半透明）</label>
       <label><input type="checkbox" id="qa-td-ads-lock"> ADS 锁定进镜（锁定敌人时按它的高低取俯仰，未锁定才拉平）</label>
+      <label><input type="checkbox" id="qa-ads-toggle"> 第三人称右键切换 ADS（点击进镜/再点退出；勾掉＝按住右键才保持）</label>
       ${bindings.filter((b) => b.key.startsWith('td.') || b.key.startsWith('xray.')).map(rowHtml).join('')}
       <button class="btn" data-act="td-reset">复位俯视角</button>
       <label class="hint">相机固定空中俯视，距离/俯角/朝向只改取景。准星是<b>动态位移</b>：鼠标停在画面哪里，准星就落到那个世界点；指到丧尸时吸附到它胸口。开火散布、归零、服务器校验全部沿用第三人称那套。上帝模式（G / 自由飞行）会接管相机，本模式暂停。</label>
@@ -1014,6 +1015,16 @@ export function initDebugPanel(
     msg.textContent = adsLockBox.checked
       ? 'ADS 锁定进镜：开（锁定时按敌人高低取俯仰，空地才拉平）'
       : 'ADS 锁定进镜：关（进镜一律拉平俯仰）';
+  });
+  // P434: third-person ADS as a right-click TOGGLE (owner default ON).
+  // Session-only, same policy as adsLockPitch — a reload restores the default.
+  const adsToggleBox = panel.querySelector('#qa-ads-toggle') as HTMLInputElement;
+  adsToggleBox.checked = controls.adsToggle !== false;
+  adsToggleBox.addEventListener('change', () => {
+    controls.adsToggle = adsToggleBox.checked;
+    msg.textContent = adsToggleBox.checked
+      ? 'ADS：右键点击切换（点一下进镜，再点一下退出）'
+      : 'ADS：按住右键进镜，松开退出';
   });
   const weaponSel = panel.querySelector('#qa-weapon') as HTMLSelectElement;
   // P332: the spread dropdown. Rows for the other three guns stay in the DOM

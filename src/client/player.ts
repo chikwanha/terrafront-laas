@@ -285,6 +285,27 @@ const LOW_CARRY_FADE = 0.26;
 const LOW_CARRY_WALK_ENTER = 1.3;
 const LOW_CARRY_IDLE_EXIT = 0.7;
 const FIRE_FADE = 0.05;
+/**
+ * P433: the aim<->fire boundary is 3 mm (clips share the stance pose), but the
+ * idle<->fire boundary carries a ~21 cm hand gap. A 50 ms cross-fade there
+ * reads as a one-frame snap — the reported "hands twitch once after firing".
+ * The raise stays quick (it happens ON the shot), the put-down is slower and
+ * reads as lowering the rifle. Both flow through the single `fade` that drives
+ * fadeIn(next) AND fadeOut(active), so out/in durations stay equal — which the
+ * PropertyMixer needs: whenever the writers' total weight dips below 1 it
+ * pulls the bone toward the saved bind pose.
+ */
+const FIRE_IDLE_IN = 0.15;
+const FIRE_IDLE_OUT = 0.25;
+/**
+ * P415/P433: the moving-fire torso layer (fireUpper) and the base swap
+ * (aimWalk <-> aimWalkLegs) run on the SAME frame, so their fade durations
+ * must match exactly — an outgoing arms track that dies before the incoming
+ * layer fills in drops the total weight below 1 and yanks the hands to the
+ * bind pose for a few frames (measured 15-20 cm/frame at the window close).
+ */
+const MOVE_FIRE_FADE_IN = 0.12;
+const MOVE_FIRE_FADE_OUT = 0.24;
 /** Right-hand bone, e.g. `mixamorigRightHand_035` (digits share the prefix). */
 const HAND_BONE = /^mixamorigRightHand_\d+$/;
 /** Optional alternative hosts for the anchor (debug panel bone picker). */
@@ -3247,14 +3268,21 @@ export class Avatar {
         next = rig.aimWalkLegs;
         timeScale = strideRate(speed, AIM_WALK_STRIDE, WALK_TIME_MIN, WALK_TIME_MAX);
         this.fireUpperOn = true;
+        // P433: equal to fireUpper's weight ramp (MOVE_FIRE_FADE_IN) so the
+        // arms never dip into the bind pose during the handover.
+        fade = MOVE_FIRE_FADE_IN;
       } else {
         next = rig.fire;
+        // P433: hip fire from the idle carry — 21 cm hand gap, keep it off the
+        // 3-frame snap. From the aim stance the boundary is 3 mm: stay snappy.
+        fade = rig.active === rig.idle ? FIRE_IDLE_IN : FIRE_FADE;
       }
-      fade = FIRE_FADE;
     } else if (speed < IDLE_SPEED) {
       // Standing: the aim clip in the tactical stance, the rifle idle otherwise.
       next = this.aiming ? rig.aim : rig.idle;
-      fade = standAimFade;
+      // P433: fire -> aim is a 3 mm boundary; fire -> idle carries a ~21 cm
+      // hand gap and gets the slower put-down (see FIRE_IDLE_OUT).
+      fade = rig.active === rig.fire && next === rig.idle ? FIRE_IDLE_OUT : standAimFade;
     } else {
       // Walk -> sprint, chosen by the ground speed the stick is asking
       // for. The gate itself lives in setPose (hysteresis needs per-avatar
@@ -3266,6 +3294,15 @@ export class Avatar {
     // overlay fades out — one matched cross-fade instead of two short ones that
     // never overlapped (which is what made the rifle pop out of the hands).
     if (switchHandoff) fade = Math.max(fade, switchHandoff);
+
+    // P433: leaving the moving-fire state while still moving — the base fade is
+    // what brings the aim-walk arms back, so it must equal fireUpper's
+    // fade-out (MOVE_FIRE_FADE_OUT) or the arms sag to the bind pose in
+    // between. Stopped shots keep the standing fades (the legs differ there).
+    if (rig.active === rig.aimWalkLegs && next !== rig.aimWalkLegs
+      && (next === rig.aimWalk || next === rig.walk || next === rig.run)) {
+      fade = MOVE_FIRE_FADE_OUT;
+    }
 
     if (next === rig.fire && this.fireRestart) {
       // Restart the recoil clip from the top; no fade-in when it is already the
@@ -3373,11 +3410,27 @@ export class Avatar {
       if (this.fireUpperOn) {
         if (!this.fireUpperStarted) {
           this.fireUpperStarted = true;
-          fireUp.reset().fadeIn(FIRE_FADE).play();
+          // P433: restart the cycle at its recoil onset, but keep the blend
+          // continuous. reset() cancels an in-flight fade-out, and fadeIn()
+          // would snap the weight to 0 first (which reads as the arms
+          // teleporting to the bind pose for a few frames when the player
+          // re-triggers during the fade-out window). Ramp manually instead.
+          const w = fireUp.getEffectiveWeight();
+          fireUp.reset().play();
+          fireUp.setEffectiveWeight(w);
         }
+        // Manual weight ramp (FIRE_FADE's fadeIn equivalent, restart-safe).
+        // Matches the base fade MOVE_FIRE_FADE_IN so the arms writers' total
+        // weight never dips below 1.
+        const w = fireUp.getEffectiveWeight();
+        if (w < 1) fireUp.setEffectiveWeight(Math.min(1, w + dt / MOVE_FIRE_FADE_IN));
       } else if (this.fireUpperStarted) {
         this.fireUpperStarted = false;
-        fireUp.fadeOut(FIRE_FADE);
+        // P433: was FIRE_FADE (0.05 s) — the layer dies mid-recoil while the
+        // aim-walk arms are still fading in, which yanked the hands around at
+        // up to 20 cm/frame at the window close. Same duration as the base
+        // fade, so the overlap stays a clean weighted average.
+        fireUp.fadeOut(MOVE_FIRE_FADE_OUT);
       }
     }
 

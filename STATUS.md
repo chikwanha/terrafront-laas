@@ -6125,9 +6125,52 @@ owner：「这个布娃娃系统做了很久也没得到预期效果，还是先
 - 新 `tools/probe-td-ads-pitch-lock.mjs`（8 项）：冷进入/150 ms/50 ms 快速重进全部拿到锁；
   进镜 blend 期间鼠标可转向（Δ −11.2°）；servo 必然收敛。
 - 回归：`probe-td-ads-release` **9/9**（其"松手回俯视"一步按 P393h 改成第二次点击，
-  旧 mouseup 语义在 click-toggle 下本来就不释放）；`probe-topdown` **43/44**（修复前基线跑出
-  22/44 且伴随成串 `Cannot read properties of undefined` PAGEERR；唯一 FAIL 是
-  `probe-td-mode-edges` 同款的 HUD 元素挡 mousedown 的已知 flake）。
+  旧 mouseup 语义在 click-toggle 下本来就不释放）；`probe-topdown` **44/44**（修复前基线同机跑出 22/44，且伴随成串
+  `Cannot read properties of undefined` PAGEERR——那就是锁竞态在探针里的样子）。
   `probe-td-mode-edges` 的 4g 段偶发失败为光标落在 HUD 元素上、右键没到 canvas，与本次改动无关
   （基线同 flake，且探针 detail 只打 cam 坐标，需另轮修探针取样）。
 - tsc 0；build `index-y34VdiAb.js` + 8240 重启（PID 7220）。
+
+## P433 — 第三人称开火后手部动画"抽一下"（owner 报告）：根因 = 开火过渡的时长不匹配
+
+**现象**：开火后（尤其收火窗口关闭瞬间）手部动画一帧内大幅跳动。
+
+**取证**（新 `tools/diag-fire-clip-continuity.mjs` 离线 + 新 `tools/probe-fire-twitch.mjs` 实机逐帧采样手骨）：
+- clip 边界本身：aim↔fire 只有 **3 mm**（ADS 站立开火本来就没问题）；idle↔fire **~21 cm**；
+  fireMove(t0)↔aimWalk(t0) **~9.7 cm**。
+- three.js PropertyMixer 语义（读了 node_modules 源码）：accu 按累计权重**归一化平均**，
+  **总权重 <1 时向保存的 bind 姿势回拉** → 重叠淡入淡出时长不一致 = 中途往 bind 姿势塌。
+- 实机修复前最差：移动开火收火（fireUpper 0.05s fadeOut + 底层 aimWalk 手臂 0.1s 淡入不匹配）
+  手 **15–20 cm/帧×4 帧**；站立 hip 收火 fire→idle 手 **13 cm/帧×6 帧**；连发 reset 中途回卷另有 1–2 cm 小跳。
+
+**修复**（只动 `src/client/player.ts` 的 fade 时长与 fireUpper 权重管理，物理/玩法零改动）：
+1. 站立 hip：idle→fire 淡入 0.05→0.15（`FIRE_IDLE_IN`）；收火 fire→idle 0.1→0.25（`FIRE_IDLE_OUT`）。
+   fire↔aim 边界 3 mm 保持 FIRE_FADE/standAimFade 不变（ADS 不变慢）。
+2. 移动开火（P415 层）：fireUpper 淡入/底层切换 = 0.12（`MOVE_FIRE_FADE_IN`，严格等时长）；
+   收火 fireUpper fadeOut = 底层 aimWalk 回归 = 0.24（`MOVE_FIRE_FADE_OUT`）。
+3. fireUpper 重开火不再 `reset().fadeIn()`（会先把权重瞬降为 0 → bind 回拉）：改为
+   `reset().play()` 后保留当前权重，逐帧手动爬坡到 1（公共 API，restart 安全）。
+
+**验收**：tsc 0；build + 实机探针四场景复测——
+A 站立单发收火 13→3.4 cm/帧；B 连发 p95 4.8→2.3、max 9.4→4.0 cm/帧；
+C 移动开火 p95 10→2.0、max 20→4.0 cm/帧；D ADS 原本就干净（3 mm 边界）不变。
+剩余尖峰均为"设计内"的持枪姿态切换（起走 idle→aimWalk、ADS 释放收枪，非开火路径）与
+kick 全身后移（P134b 保留的推背感）。无 PAGEERR。
+
+**坑**：node 端 sanitize 重打包 GLB 时若漏写 JSON 尾部 4 字节对齐 padding，GLTFLoader 会以
+"position N 非空白" JSON.parse 报错——`diag-fire-clip-continuity.mjs` 里已留自检。
+
+## P434 — 第三人称右键 ADS 改为"点击切换"（owner 要求），F1 可切回"按住"
+
+- `input.ts`：新公共开关 `controls.adsToggle = true`（默认开）。右键 mousedown 在第三人称
+  （非 tdMode）且开关开时走 toggle：复用 P393h 的 `adsClickLatch`（第二次点击 latch OFF，
+  mouseup 跳过清位）。开关关＝原按住行为，一字不改。俯视模式本就是点击切换，不受开关影响。
+- **坑（会重踩）**：P393h 在 `update()` 里的守卫 `!tdMode && adsClickLatch → 清 latch+mouseAim`
+  会把第三人称的点击 ADS 下一帧就掐掉（探针 4 FAIL 的真凶）。已加 `!this.adsToggle` 放行；
+  守卫本意（俯视切第三人称不留卡死瞄准）在 hold 模式下原样保留。
+- 失焦（blur）策略：点击锁存的 ADS 是"模式"不是"按住"，失焦不再清（原来清）；开 F1 面板
+  （setPanelMode）仍清。
+- F1 面板：俯视角组新增 `qa-ads-toggle` 勾选"第三人称右键切换 ADS"，与 controls.adsToggle
+  双向同步。会话级不持久化（同 adsLockPitch 策略），刷新回默认开。
+- 新探针 `tools/probe-ads-toggle.mjs`（**必须 `?td=0` 强制第三人称**——俯视 P392 默认开，
+  不带参数探针全跑在俯视模式、测的是 P393h 旧路径）。11/11 PASS，无 PAGEERR。
