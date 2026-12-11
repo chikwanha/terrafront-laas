@@ -124,6 +124,15 @@ feedback comes in chat; the two-frame test is the agent-side acceptance only.
 
 ## Current focus
 
+**P437 — 曳光弹轨迹与弹着点不符** DONE（2026-12-11，owner: "laas 里的弹着点和曳光弹的轨迹好像不符"）
+- 根因 = 曳光（本地预测）与权威弹道**各掷一次散布骰**（两端口径不同的 seed）。修法 = seed 随
+  `shot` 计数上行、服务端按同一种子解算。单发 0.72→0.23 m、连发 7.9→2.38 m。详见文末 P437 节。
+- 铁律写进 `AGENT.md §6.3`：锥的尺寸/位置对齐 ≠ 锥里那一点对齐，**验收必须跨端断言**。
+
+**P435 / P436 / P436b — MK14 8× 瞄准镜 + 镜内准星圈 + 退镜枪焰常亮** DONE（2026-12-11）
+- 滚轮 ADS 上进/下退、2D 镜片贴图、镜内灵敏度按 1/zoom；镜内保留准星圈、隐藏四个刻度。
+- `setBodyHidden` 会把烧完的枪焰重新点亮（traverse 一律 `visible=true`）→ 跳过 `muzzleFx.group` 子树。详见文末三节。
+
 **P412 — 审计清理：时钟回绕 bug、受击屏闪、死码、七项热路径** DONE（2026-12-09，owner: "按你建议"）
 - 真 bug 修：动画时钟按 clip 长度回绕（客户端 `enemyFleet` / 服务端 `stepEnemyAnim`），不再是 `>60 → 0 / -60`。
 - `damageFlash` 接上（`#dmg` 边缘红晕，0.35 s 衰减）；`xrayF`/`switchActive`/`reloadSeenServer` 三个只写不读清掉（`switchActive` 改为 twist 门控的真读者）。
@@ -1519,6 +1528,12 @@ cov 0.62), contact shadows (?ablate=contact to A/B), black facets root-caused to
 
 ## Next actions (always keep current)
 
+- **P437 残留（2026-12-11）：两处还能再对齐一档。** ① **远程玩家的曳光**起点被客户端换成了
+  自己渲染的枪口（`onShot` 里 `remote.avatar.getMuzzleWorld(shotEnd)`），方向却还是权威按**它的**
+  枪口解出来的 → 整条线被平移"两个枪口之差"（通常 <0.3 m）。要么改用 `msg.o`，要么让服务端按上报
+  枪口重解。② **散布半径的取时差**：seed 对齐后残差只剩两端 `spreadMoa` 不同（客户端开火帧 vs
+  服务端接受 tick，恢复速率 180 MOA/s），连发实测 ≤0.5×锥半径。要再压就得上行客户端那一发的
+  `spreadMoa`，代价是得给它加与权威值的容差（否则等于把精度交给客户端）。
 - **启动耗时（2026-12-06，P357 实测后的两个大头）。** 冷启动 63 s / 热启动 31 s 里，**场景构建 14.5 s
   （八面体代理采集 11 s，5 个树种各 ~1.5 s）**和**首帧 pipeline 编译 14 s（6 帧，单帧最长 10 s）**
   各占一半，其余全加起来 < 2 s。① 代理采集可按树种落盘缓存（`VegLibrary.ts`，键含树种 + seed），
@@ -6174,3 +6189,101 @@ kick 全身后移（P134b 保留的推背感）。无 PAGEERR。
   双向同步。会话级不持久化（同 adsLockPitch 策略），刷新回默认开。
 - 新探针 `tools/probe-ads-toggle.mjs`（**必须 `?td=0` 强制第三人称**——俯视 P392 默认开，
   不带参数探针全跑在俯视模式、测的是 P393h 旧路径）。11/11 PASS，无 PAGEERR。
+
+## P435 — MK14 瞄准镜（owner：ADS 滚轮上进/下退，2D 镜片贴图，相对肉眼 8 倍）
+
+**交互**：ADS 状态滚轮上=进镜、滚轮下=退镜（仅 rifle/MK14）；松右键/换弹/换枪/死亡/切俯视/开 F1 一律强制退镜。F1 新增「瞄准镜（P435）」组：总开关勾选、倍率滑块（2–12，默认 8）、镜外暗度。
+
+**实现**（纯客户端显示层，弹道/服务器零改动）：
+- `input.ts`：`wheel` 监听（passive:false，aiming 时 preventDefault）累加 `scopePulse`（±1/格）；
+  `scopeSensScale` 由 game 每帧写 1/zoom，乘进既有 lookScale（P397 的 0.69），镜内鼠标 1:1。
+  freeFly 抢滚轮时让路（freeFly.ts 新导出模块级 `freeFlyActive` 镜像 enabled，避免 import 环）。
+- `TerrafrontGame.ts`：`scoped` 状态机在 aimHeld 之后消费脉冲；fov = 2·atan(tan(hipHalf)/8)
+  （≈7.6°，从 naked-eye fov 动态算，debug-settings 覆盖也正确）；boom=0（相机贴肩点，与 P401
+  三点共线严格一致）；**后坐 fov kick 按 tan(scopeHalf)/tan(adsHalf) 缩放**（4° kick 在 7.6°
+  fov 里会占半屏，缩放后镜内外观感一致）；hudTick 给 #hud 加 .scoped。
+- `scopeOverlay.ts`（新）：全屏 SVG 层——evenodd 路径挖圆洞做镜外阴影、径向渐变暗角+玻璃微蓝、
+  细十字+密位点（像素级 layout()，resize 重算），0.18s 淡入淡出，z-index 40（canvas 上、F1 下）。
+  无 PNG 资产；换真贴图只改这一层。
+- `index.html`：`#hud.scoped #crosshair{display:none}`（镜内藏 ADS 散布圈，避免打架）。
+- debugPanel：`scope.zoom`/`scope.darkness` 绑定 + `qa-scope-enabled` 勾选（会话级）。
+- QA：`game.refs.scope()` 返回 {scoped, zoom, enabled}。
+
+**坑（会重踩）**：
+1. Avatar 有自己的可见性状态机（死亡窗口 + 每帧写回 group.visible，player.ts L1953/2583/2588），
+   外部直写 `meAvatar.group.visible` 下一帧就被吃掉——必须走 `setVisible()`。探针抓的。
+2. `refs` 对象字面量的闭合 `}` 在 camSettings 那行——新字段插错层级会进 `__tf` 而不是
+   `window.terrafront`（tsc 不报，探针运行时才炸）。
+3. headless ~5fps 下固定 sleep 断言必抖（fov 缓动/overlay rAF 淡入都被拖慢）——探针一律
+   waitForFunction 事件驱动。
+4. adsFov 被 debug-settings.json 覆盖成 40（非代码默认 36），断言要动态读 camSettings.adsFov。
+
+**验收**：tsc 0；build；`tools/probe-scope.mjs` 17/17 PASS（carbine 滚轮无效、进镜 fov 7.60、
+avatar 隐藏/恢复、overlay 显隐、退镜回 ADS、松右键退镜、换弹退镜、F1 总开关）；截图
+`.shots/p435-scope-*.png` 目视确认镜片/密位/放大正常。无 PAGEERR。
+
+## P436 — 瞄准镜开关卡顿修复 + 镜内显示准星圈 + 非枪管精度因素减半
+
+**1. 卡顿（owner："打开和关闭瞄准镜会卡顿很久"）** — 根因 = 管线全量重建，不是帧逻辑：
+- 归因链：对照实验（carbine 滚轮无效 vs rifle toggle）锁定 scope 翻转帧；引擎计数
+  `cpu.updateMs100≈2ms / cpu.submitMs100≈70ms` 而 rAF gap 2.4–12.2s → 冻结在 renderer.render
+  的异步尾部 = three/WebGPU 管线编译（P294 家族的新成员）。
+- 触发：`meAvatar.setVisible(false)` 把 avatar 子树整个从渲染图摘掉——`muzzleFx.group`
+  （avatar 子组，内含 PointLight）和已建造的 torch SpotLight 一起从 three 的 lights node
+  消失 → 灯数变化 → **全部受光材质管线重编译**，每次 toggle 双向各一次。
+- 修复：Avatar 新增 `setBodyHidden(v)`——只遍历隐藏 isMesh，组保持 visible，灯光留在图里；
+  applyTorch 的 beam/flare 同步尊重 bodyHidden。探针实测：修复前 3.7s/12.2s 冻结，
+  修复后 0 次 >200ms，median 33→16.7ms。
+
+**2. 镜内准星圈（owner 要求）**：`#hud.scoped #crosshair i { display:none }`——只藏四条
+ADS 刻度线（避免与镜片密位十字打架），散布圈（::before）与中心点保留；圈半径按
+scope 的 px/rad 放大 ≈8×，仍然是"诚实锥"。
+
+**3. 镜内精度（owner："除武器基准 MOA 外其它因素降一半"）**：
+- `weapons.js` 新 `SCOPE_ACC_GAIN = 0.5`：dispersion() 里 hold/breath/move/bloom × 0.5，
+  `mech`（武器基准）与霰弹 `pellet` 锥不动。
+- **双端同步**：`ctx.scoped` 走 input 上行（net.ts Input.scoped → game sendInput →
+  server `player.scoped` → shot 的 dispersion ctx）——authority 判伤用同一减半锥，圈=
+  弹着点。单测：move/bloom 精确 ÷2（40.8→20.4 / 217.9→109.0 MOA），mech 不变，
+  站姿总锥 6.2→3.4 MOA（正交和）。
+- 镜内灵敏度（P435 的 1/zoom）不变——"准"来自散布减半，不是鼠标变慢。
+
+**坑（会重踩）**：Avatar 的 group 不能整体 setVisible(false)——它携带 muzzle/torch 灯，
+灯数一变 three 全量重建管线（秒级冻结）。任何"藏角色"需求一律走 setBodyHidden。
+
+## P436b — 修复：退出瞄准镜后枪焰常亮（P436 的 setBodyHidden 副作用）
+
+- 根因：`setBodyHidden(false)` 的 traverse 把 avatar 组里**所有** mesh 一律 `visible=true`，
+  其中包括 muzzleFx 的 cone/star——它们的可见性由枪焰状态机自管（fire→亮、75ms→灭）。
+  traverse 强行点亮一颗已烧完的枪焰后没人再把它翻回去 → 常亮。
+- 修复（player.ts 两处，均为客户端显示层）：
+  1. setBodyHidden traverse 跳过 `muzzleFx.group` 子树（向上走 parent 链判归属）。
+  2. `triggerFire()` 里 `if (!this.bodyHidden) this.muzzleFx.fire()`——镜内不触发枪焰
+     （枪模已藏，裸枪焰浮在镜头前也是 bug 观感）；枪焰灯（PointLight）不在此路径，
+     灯光图不受影响，无管线重建风险。
+- 新探针 `tools/probe-flash-bodyhidden.mjs`：烧完枪焰→进出镜→仍灭；镜内开火→无枪焰；
+  出镜开火→正常亮（**断言必须在开火后 ~30ms 内查，75ms 寿命早于 120ms 就灭**）。
+  5/5 PASS，tsc 0，无 PAGEERR。
+
+## P437 — 曳光弹轨迹与弹着点不符（owner：laas 里两者对不上）
+
+- **量出来的**（`tools/probe-tracer-impact.mjs`，单人、第三人称、220–250 m）：
+  单发平均偏 0.72 m / 最大 1.60 m；连发（锥 ~90–100 MOA）平均 ~4 m / **最大 7.9 m**。
+  偏差几乎全在「同一圆盘内的不同落点」上，不是系统性的平行移位。
+- **根因**：曳光（本地预测）和权威弹道是**两次独立掷骰**。`spreadOffset` 的抖动量是
+  `hash2(seed)`，客户端用 `performance.now()*1000`，服务端用 `player.lastFire*1000 +
+  roundId`——两个种子永不相等，于是同一条弹道在屏幕上和伤害结算里落在锥内两个不同点。
+  锥越大（连发 100 MOA）偏差越大，正是玩家看到"光条飘到一边、土却炸在另一边"。
+  P314g 的注释说"玩家看到的弹就是服务器结算的弹"，实际上只对**方向解算**成立，散布不成立。
+- **修法（协议加一个数，不信任方向只信任种子）**：客户端把每发的 seed 随 `shot` 计数一起
+  上行（`seeds: [...]`，与 `pendingShots` 同序）；服务端排队 `input.seeds`（跨 tick 保持，
+  因为报告会被 hold 1–2 tick），接受该发时 `shift()` 出来当 `volleySeed`；`fire(player,
+  volleySeed)` 用它算 `volleySeed + p*PELLET_SEED_STEP`（客户端同式），取不到时回退旧种子。
+  安全：种子只能在**权威自己的 `spreadRadius` 圆盘内**挑点，挑不出圈外精度，不是新的作弊面。
+- **修后**：单发平均 0.23 m / 最大 0.41 m；连发平均 0.99 m / 最大 2.38 m（≤0.5×锥半径，
+  且**同在圆盘的同一象限**）。残差来自两端 `spreadMoa` 的取时差（客户端开火帧 vs 服务端接受
+  tick，锥 180 MOA/s 的恢复速率 → 几十 ms ≈ 10–25% 半径），不是随机重新掷骰。
+- 回归：`probe-shot-ammo-sync.mjs` 三档全 SYNC（unmatched 0），`/health` shots/hits 正常。
+- **还剩一处小偏差（未改）**：远程玩家的曳光在客户端用**自己渲染的枪口**替换了 `msg.o`
+  （`onShot` 里 `remote.avatar.getMuzzleWorld(shotEnd)`），但方向还是权威那一发解出来的 →
+  整条线被平移了「两个枪口之差」（通常 <0.3 m）。要彻底一致得用 `msg.o` 或让服务端按该点重解。

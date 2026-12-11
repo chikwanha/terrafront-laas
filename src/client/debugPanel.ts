@@ -21,6 +21,7 @@ import {
   setHoldScale, setMovePerMs, setMoveExponent, setMoveVertical, setZeroRange, sustainedMoa, weaponTuning, zeroRange,
 } from '../shared/weapons.js';
 import { resetReticleTuning, reticleTuning } from '../game/reticle';
+import { scopeSettings, syncScopeDarkness } from './scopeOverlay.js';
 import { resetTopDownSettings, topDownSettings } from './topDown.js';
 import { occlusionSettings, xraySettings } from './occlusion.js';
 import { syncEnemyXrayUniforms } from './enemyFleet.js';
@@ -438,6 +439,14 @@ export function initDebugPanel(
     get: () => reticleTuning.displayGain, set: (v) => { reticleTuning.displayGain = v; } });
   add({ key: 'xh.alpha', label: '圈 透明度', min: 0.05, max: 1, step: 0.01,
     get: () => reticleTuning.ringAlpha, set: (v) => { reticleTuning.ringAlpha = v; } });
+
+  // --- MK14 scope (P435) ------------------------------------------------------
+  // Display-only knobs; the state machine in TerrafrontGame reads these live.
+  add({ key: 'scope.zoom', label: '倍率（相对肉眼）', min: 2, max: 12, step: 0.5,
+    get: () => scopeSettings.zoom,
+    set: (v) => { scopeSettings.zoom = Math.max(1, v); } });
+  add({ key: 'scope.darkness', label: '镜外暗度', min: 0, max: 1, step: 0.05,
+    get: () => scopeSettings.darkness, set: (v) => { scopeSettings.darkness = v; syncScopeDarkness(); } });
 
   // --- torch -----------------------------------------------------------------
   // P338: 40 -> 60 default, and the slider now reaches 120 so the throw can be
@@ -899,6 +908,10 @@ export function initDebugPanel(
     <div class="grp"><h3>准星圈（仅显示，不改弹道）</h3>${bindings.filter((b) => b.key.startsWith('xh.')).map(rowHtml).join('')}
       <button class="btn" data-act="xh-reset">复位准星圈</button>
       <label class="hint">圈 = 枪械机械精度 ⊕ 射手晃动（正交叠加，默认站姿 5–6 MOA）</label></div>
+    <div class="grp"><h3>瞄准镜（P435 · MK14）</h3>
+      <label><input type="checkbox" id="qa-scope-enabled"> 瞄准镜开关（关掉＝ADS 里滚轮无效）</label>
+      ${bindings.filter((b) => b.key.startsWith('scope.')).map(rowHtml).join('')}
+      <label class="hint">ADS 下滚轮<b>上</b>进镜、滚轮<b>下</b>退出（仅 MK14）。倍率是“相对肉眼”的：8 = 视野收到约 7.6°。镜头内灵敏度自动 ÷ 倍率，鼠标移动 1:1。</label></div>
     <div class="grp"><h3>手电</h3>${bindings.filter((b) => b.key.startsWith('torch.')).map(rowHtml).join('')}
       <label><input type="checkbox" id="qa-adapt"> 白天可用手电 (adapt test)</label></div>
     <div class="grp"><h3>时间</h3>${bindings.filter((b) => b.key.startsWith('dn.')).map(rowHtml).join('')}</div>
@@ -1025,6 +1038,15 @@ export function initDebugPanel(
     msg.textContent = adsToggleBox.checked
       ? 'ADS：右键点击切换（点一下进镜，再点一下退出）'
       : 'ADS：按住右键进镜，松开退出';
+  });
+  // P435: the scope master gate. Session-only, default ON.
+  const scopeBox = panel.querySelector('#qa-scope-enabled') as HTMLInputElement;
+  scopeBox.checked = scopeSettings.enabled;
+  scopeBox.addEventListener('change', () => {
+    scopeSettings.enabled = scopeBox.checked;
+    msg.textContent = scopeBox.checked
+      ? '瞄准镜：开（ADS 滚轮上进镜，滚轮下退出，仅 MK14）'
+      : '瞄准镜：关（滚轮在 ADS 里无作用）';
   });
   const weaponSel = panel.querySelector('#qa-weapon') as HTMLSelectElement;
   // P332: the spread dropdown. Rows for the other three guns stay in the DOM

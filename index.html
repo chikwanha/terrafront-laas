@@ -243,6 +243,11 @@
        * screen-centre crosshair no longer sits on the aim — bullets follow the
        * FROZEN pre-Alt point. A visible crosshair would lie, so it hides. */
       body.orbiting #crosshair { opacity: 0; }
+      /* P436 (owner: "瞄准镜模式下也要加入准星圈显示"): inside the scope the
+       * ADS spread RING stays — it is the honest cone at scope px/rad (8x
+       * bigger on screen) — only the four ticks hide so they don't fight the
+       * mil-dot cross drawn on the lens. */
+      #hud.scoped #crosshair i { display: none; }
       /* P412: taken-damage vignette. `damageFlash` had been written on every
        * inbound hit and never read, so being bitten had no feedback at all.
        * Edges only — the centre stays clear so the crosshair is never covered. */

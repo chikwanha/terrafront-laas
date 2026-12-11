@@ -197,6 +197,11 @@ docs/            THREE-NOTES / DELTA / DEVIATIONS
     | `D:/FastProjects/solar_system_20261119` | 参考系携带、开普勒解算、尺度参数化、无头物理内核 | planet 已按 `docs/RECON_solar_reuse_and_voxel_refs_20261207_0015.md` 搬 |
     | threejs-biomes / grass / trees / scatter（Apache-2.0） | 植被预设与散布数据 | planet 在用 |
     | 上游 `terrafront/src/client/` | 同玩法现成实现（同步约定见 §8） | 手电光柱已照抄 |
+    | **`ZyFou/ProceduralPlanets`（MIT，npm `procedural-planets@0.7.0`）** | **owner 星球真正来源**（站点 https://procedural-planets.com/ = 该仓库 Studio）：地形/流送/水/体积云/大气/**天气**/**森林 addon**/恒星/探索浮动原点 | 已通读 `docs/{api,embedding,weather,exploration,studio-interop,solar-system,addons}.md` + `types/*.d.ts` + `Planet.js`/`PlanetWorld.js`/`PlanetPipeline.js`/`weather.js`/`forest/*`/`exploration/*`；本地 `.refs/ProceduralPlanets`。**仅 WebGL2**（裸 GLSL ShaderMaterial，跑不了 WebGPURenderer）；`unitScale` = 米/世界单位（默认 100）；`Planet.fromJSON(preset)` 原样加载；`planet.weather.sample(dir)` 给玩法 |
+    | `ZyFou/ProceduralTerrains`（MIT，npm 2.1.0） | ❌ **不是 owner 用的那个仓库**，仅历史参考 | 本地 `.refs/{ProceduralTerrains,PT-sparse,PT-v1,npmpkg}`；v0.1 计划基于它的结论已作废 |
+    | `pmndrs/ecctrl`（MIT，v2.0.2） | 物理角色 / 车辆 / 无人机 / 自定义重力（dynamic 刚体 + ShapeCast 悬浮 + PD 力矩） | 已通读 `Ecctrl.tsx`/`EcctrlVehicle.tsx`/gravity/CurveLUT/Math；本地 `.refs/ecctrl2`；React 耦合仅 useRapier/useFrame/Context，计划抽 vanilla 核 |
+    | `AJ576/solar_system`（**无 LICENSE**，three ^0.182 WebGLRenderer） | **仅**解析日食/月食/环阴影（零 shadow map）+ 轨道时间推进 | 已读 `orbitalPhysics.js`/`shadows.js`/`celestialBodies.js`/`scale.js`/README；本地 `.refs/solar_system`。**地形/参考系携带/飞船/联机都不搬**（ProceduralPlanets 已覆盖或我们不需要） |
+    | `D:/FastProjects/solar_system_20261119`（owner 自己的 fork，upstream=AJ576） | 同上 + **LAN 联机**（`server/{index,protocol,room,world}.mjs`）+ `?scale=100` 尺度开关 + 11 套测试 | **优先用这份**；教训：`1 u = 100 m` 双单位 → 旧 planet 红线"单位只有米" |
 
 11. **GPU 资源释放零容忍（P432，源自外部 Three.js agent 规范）**：任何被拆掉/替换的
     Mesh，其**独享**的材质必须显式 `dispose()`——浏览器 GC 不会可靠地释放 GPU 状态；
@@ -313,6 +318,14 @@ docs/            THREE-NOTES / DELTA / DEVIATIONS
 - 面板：F1「散布 MOA」下拉按枪分组，**行仍全部在 DOM**（`data-moa-block` 只切 display）；
   `/health.spreadMoa` 回显权威端六参数 + `S(1)/S(5)/S(8)`，可三方对账。
 - 归零 `zeroRange()`：枪管只抬到"在该距离命中准星"，超过就下坠，玩家要自己压枪。
+- **P437 铁律：曳光的落点也必须和权威弹着是同一发**。两端"锥的尺寸和位置"对齐（P314g/P317/
+  P324 做的）**不等于**"锥里那一点对齐"——散重点是 `hash2(seed)` 掷出来的，客户端
+  `performance.now()*1000` / 服务端 `lastFire*1000+roundId` 曾是两个永不相等的种子，于是同一条
+  弹道在屏幕上和伤害结算里落在圆盘内两个位置（连发 100 MOA @230 m 实测最大 7.9 m）。现在 seed
+  随 `shot` 计数上行（`input.seeds` 排队 → `fire(player, volleySeed)`）。
+  **验收只能跨端断言**：`tools/probe-tracer-impact.mjs` 包 `tracers.launch/update` 取本地停点，
+  与 `__tf.shotLog` 的权威弹着逐发配对（`dist-along` 列 >~30 m 说明配对错位，不是真偏差）。
+  单端探针（权威 vs 准星圈、曳光截图好不好看）**结构上抓不到这一类**。
 - 遗留：弹道无穿透、无风偏；贴墙换弹只有服务器计时、无动作。
 
 ### 6.4 网络 / 时钟 / 断线

@@ -700,7 +700,18 @@ function alertByGunshot(player) {
   return heard;
 }
 
-function fire(player) {
+/**
+ * Fire one volley for `player`.
+ *
+ * `volleySeed` (P437) is the spread seed the client already rolled its local
+ * tracer with. Given it, the authority draws the pellet offsets from that exact
+ * number, so the streak on screen and the round that deals damage are one and
+ * the same flight. Without it (old clients, probes, a report whose seed was
+ * dropped) it falls back to the old per-round-timestamp seed — the pattern then
+ * differs between the two ends by up to the full cone, which is the bug this
+ * parameter exists to close.
+ */
+function fire(player, volleySeed = null) {
   shots++;
   alertByGunshot(player);
   targets.length = 0;
@@ -801,6 +812,9 @@ function fire(player) {
   // Speed and drag are the cartridge's own, not a global constant.
   const scope = {
     aiming: player.aiming,
+    // P436: the MK14 scope's accuracy gains ride the input uplink — the same
+    // flag the client's reticle and predicted rounds use.
+    scoped: player.scoped === true,
     speed: Math.hypot(player.vx, player.vz),
     burst: player.burst || 0,
     // P332: the saturation curve value at this instant (the shot is laid out
@@ -852,8 +866,13 @@ function fire(player) {
     // which pellet of the shell this is, so every pellet shares ONE aim-error
     // centre (from the shot seed) under its own fixed barrel cone.
     scope.pellet = p;
-    const [sx, sy, sz] = spreadOffset(player.weapon,
-      player.lastFire * 1000 + p * PELLET_SEED_STEP + roundId, scope, [dx, dy, dz], lift);
+    // P437: same seed the client used → same draw. The client's formula is
+    // `seed + p * PELLET_SEED_STEP` (a shotgun's per-pellet cone still recovers
+    // the shared volley seed inside `spreadAngles`).
+    const seed = volleySeed === null
+      ? player.lastFire * 1000 + p * PELLET_SEED_STEP + roundId
+      : volleySeed + p * PELLET_SEED_STEP;
+    const [sx, sy, sz] = spreadOffset(player.weapon, seed, scope, [dx, dy, dz], lift);
     // angular jitter × range = lateral offset in the target plane (metres)
     solveLaunchDir(
       muzzleOut[0], muzzleOut[1], muzzleOut[2],
@@ -1092,6 +1111,7 @@ function simulate(dt) {
         player.firePrev = false;
         // A dead body's queued shot reports are stale: drop them.
         input.shotQueue = 0;
+        input.seeds.length = 0;
         // P218: a muzzle reported at the old spawn must not seed the new life.
         player.muzzleWorld = null;
         broadcast({ t: 'spawn', id: player.id, x: sx, y: player.y, z: sz });
@@ -1110,6 +1130,10 @@ function simulate(dt) {
     if (player.switchUntil && tick >= player.switchUntil) player.switchUntil = 0;
     // REWARD-style run-and-gun: movement and fire are independent now.
     player.aiming = !!input.aiming && !player.dead && !player.switchUntil;
+    // P436: inside the MK14 scope — `dispersion()` halves hold/breath/move/
+    // bloom on this flag, so the authority fires what the reticle promises.
+    // Clamped to a boolean; a hostile payload cannot exaggerate it.
+    player.scoped = input.scoped === true && !player.dead;
     // P406: the shooter's "crosshair on a body" pose. Visual only (see
     // handlePacket); the snapshot carries it so remotes play the same aim clip.
     player.aimPose = !!input.aimPose && !player.dead && !player.switchUntil;
@@ -1160,6 +1184,7 @@ function simulate(dt) {
     if (input.shotQueue > 0) {
       if (player.reloadUntil || player.switchUntil || input.elevBlocked) {
         input.shotQueue = 0;
+        input.seeds.length = 0;
         sendAmmo(entry);
       } else if (simTime - player.lastFire >= w.cooldown) {
         input.shotQueue--;
@@ -1168,11 +1193,15 @@ function simulate(dt) {
         } else {
           player.lastFire = simTime;
           player.ammo--;
+          // P437: the client's seed for THIS round, if it reported one. Both
+          // ends then draw the spread from the same number and the tracer the
+          // player is watching is the same round the authority resolves.
+          const volleySeed = input.seeds.length ? input.seeds.shift() : null;
           // P331/P332: fire FIRST, then record the round. Incrementing before
           // `fire()` charged the first round of every burst for a shot it had
           // not fired, so the authority's cone was one shot wider than the
           // circle the player aimed with.
-          fire(player);
+          fire(player, volleySeed);
           noteShot(player.spread, player.weapon, simTime);
           player.burst = player.spread.shots;
           sendAmmo(entry);
@@ -1858,6 +1887,17 @@ function handlePacket(entry, id, raw) {
     // every later shot until enough positives cancel it — the same "trigger
     // silently held" symptom as P274, from the other direction.
     input.shotQueue = Math.max(0, Math.min(4, (input.shotQueue || 0) + finiteNum(msg.shot)));
+    // P437: the per-round spread seeds the client rolled its tracers with.
+    // Queued (not applied per packet) because a report the authority HOLDS for
+    // one or two ticks arrives in an earlier packet than the tick that accepts
+    // it — the seed has to survive that gap or the pairing slips for the whole
+    // magazine. Capped: the shot queue is capped at 4, eight is slack.
+    if (Array.isArray(msg.seeds)) {
+      for (const v of msg.seeds) {
+        if (Number.isFinite(Number(v))) input.seeds.push(Number(v) | 0);
+      }
+      if (input.seeds.length > 8) input.seeds.splice(0, input.seeds.length - 8);
+    }
     // A level, not an edge: `startReload` debounces by refusing no-op reloads,
     // so a client that keeps R held costs nothing per tick.
     input.reload = !!msg.reload;
@@ -2008,7 +2048,7 @@ function enterRoom(seat) {
   const player = makePlayer(id, `ranger-${id}`, sx, sz);
   // `elevBlocked` (P326/P336): the last report aimed outside the live window,
   // so its shots must not be banked for a later tick.
-  const input = { mx: 0, mz: 0, yaw: 0, pitch: 0, sprint: false, fire: false, reload: false, aiming: false, aimPose: false, torch: false, muzzle: null, elevBlocked: false };
+  const input = { mx: 0, mz: 0, yaw: 0, pitch: 0, sprint: false, fire: false, reload: false, aiming: false, aimPose: false, torch: false, muzzle: null, elevBlocked: false, shotQueue: 0, seeds: [] };
   const entry = { ws, player, input, alive: true };
   players.set(id, entry);
   ws.send(JSON.stringify({ t: 'welcome', id, tick, spawn: [sx, player.y, sz], players: players.size }));

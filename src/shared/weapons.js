@@ -67,6 +67,12 @@ import { PLAYER_SPEED } from './movement.js';
  */
 export const ADS_GAINS = false;
 
+/** P436: multiplies hold/breath/move/bloom while SCOPED (owner: every non-barrel
+ *  accuracy factor halves inside the MK14 scope). `mech` and the pellet cone
+ *  are barrel properties and never scale. Must ride the input uplink so the
+ *  authority fires the same cone the reticle draws. */
+export const SCOPE_ACC_GAIN = 0.5;
+
 export const WEAPONS = {
   // P314c (2026-12-04, owner: "散布要按照各种武器的精度作为基础，站姿首发太大
   // 了、没按真实武器的精度") — `spread` / `aimError` are now the weapon's
@@ -140,6 +146,12 @@ export const WEAPONS = {
     // window must exceed the 0.2 s trigger interval or a rapid semi-auto tap
     // restarts the burst on every round and the gun never blooms.
     curve: { max: 220, n95: 5, delay: 0.15, rate: 180, reset: 0.35 },
+    // P435: the MK14 carries the only scope. Wheel-up in ADS enters, wheel-down
+    // exits (game-side state machine). The number is the magnification — the
+    // scope fov derives from it against the NAKED-EYE (hip) fov, owner-confirmed:
+    // 2·atan(tan(hipFov/2)/mag). Every other weapon has no `scope` key and the
+    // wheel is dead weight for them.
+    scope: 8,
   },
   smg: {
     name: 'VULTURE SMG', damage: 26, damageSpread: 0.12, cooldown: 0.075, mag: 30, reserve: 300,
@@ -718,9 +730,15 @@ export function dispersion(type, ctx = {}) {
   const w = weaponOf(type);
   if (typeof ctx === 'boolean') ctx = { aiming: ctx }; // old (type, seed, bool) callers
   const ads = ADS_GAINS && ctx.aiming;
+  // P436 (owner: "进瞄准镜后除武器基准 MOA 外其它精准因素降一半"): hold, breath,
+  // movement and burst bloom each × 0.5 while scoped. `mech` and the shotgun
+  // `pellet` cone are BARREL properties and stay untouched. `ctx.scoped` rides
+  // the input uplink (client + server build the same flag), so the authority
+  // fires the same halved cone the reticle promises.
+  const scoped = ctx.scoped === true ? SCOPE_ACC_GAIN : 1;
   const base = baseMoa(type);
   const mech = base * MOA * (ads ? w.adsSpread : 1);
-  const hold = (w.hold ?? 0) * weaponTuning.holdScale;
+  const hold = (w.hold ?? 0) * weaponTuning.holdScale * scoped;
   const breath = hold * ((ctx.breath ?? 1) - 1);
   // P333: 3.5× the walk speed instead of 2.5× — a sprint is 3× (5.4 m/s) and the
   // old clamp quietly charged it as 4.5, so the fastest gait was the one the
@@ -728,7 +746,7 @@ export function dispersion(type, ctx = {}) {
   const speed = Math.min(Math.max(ctx.speed || 0, 0), PLAYER_SPEED * 3.5);
   const over = speed / PLAYER_SPEED;
   const move = speed * weaponTuning.movePerMs * MOA
-    * Math.pow(over, weaponTuning.moveExponent - 1);
+    * Math.pow(over, weaponTuning.moveExponent - 1) * scoped;
   // P332: the burst term is the doc's saturation curve, not `perShot × shots`.
   // `ctx.spreadMoa` is the live clock value (both ends own one); without it we
   // fall back to the closed form so probes and unit maths keep working.
@@ -737,7 +755,7 @@ export function dispersion(type, ctx = {}) {
     : curveMoa(type, ctx.burst || 0);
   // What the burst ADDS on top of the barrel. base + bloom = curve, so the
   // standing still n = 0 cone is exactly the old mechanical one (P323/P314c).
-  const bloom = Math.max(0, curve - base) * MOA * (ads ? 0.5 : 1);
+  const bloom = Math.max(0, curve - base) * MOA * (ads ? 0.5 : 1) * scoped;
   // Buckshot adds its own fixed barrel cone, and a pellet can land anywhere in
   // aim ⊕ cone, so the worst case is the LINEAR sum (P148/P162 behaviour kept).
   const pellet = coneMoa(type) * MOA;

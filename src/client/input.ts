@@ -11,6 +11,7 @@ import { GyroAim } from './gyro.js';
 import { TouchControls } from './touchControls.js';
 import { dead, readStick, stickMag } from '../shared/sticks.js';
 import { depressionLimitRad, elevationLimitRad } from '../shared/movement.js';
+import { freeFlyActive } from './freeFly.js';
 
 export interface Stick {
   x: number;
@@ -167,6 +168,14 @@ export class Controls {
   private reloadPulse = 0;
   /** P146: set on a fresh F press, cleared by main.ts after it flips the torch. */
   torchToggle = false;
+  /** P435: signed wheel notches accumulated since the game last consumed them
+   *  (up = +1 per notch, down = −1). The game turns these into MK14 scope
+   *  enter/exit pulses — only while aiming, only for the scoped weapon; a
+   *  non-scoped weapon just leaves them consumed and ignored. */
+  scopePulse = 0;
+  /** P435: extra look-scale while scoped, written by the game on enter/exit
+   *  (1/zoom) — at 8x an unscaled mouse would flick the whole horizon per px. */
+  scopeSensScale = 1;
   private readonly virtual = new TouchControls();
   /** Phone gyroscope. Off by default: it needs a user gesture on iOS and it is
    *  actively unpleasant on a laptop. */
@@ -298,6 +307,17 @@ export class Controls {
       // releases here, so third person is bit-for-bit the old behaviour.
       if (e.button === 2 && !this.adsClickLatch) this.mouseAim = false;
     });
+
+    // P435: the mouse wheel is the MK14 scope in/out while ADS. The game reads
+    // `scopePulse` and applies its own rules (weapon has a scope, alive, not
+    // reloading…); up = enter, down = exit. The fly camera owns the wheel when
+    // god mode is on, and the panel/touch modes must not page-scroll.
+    addEventListener('wheel', (e) => {
+      if (this.panelMode || this.touchMode || freeFlyActive.value) return;
+      if (!this.aiming) return;
+      e.preventDefault();
+      this.scopePulse += e.deltaY < 0 ? 1 : -1;
+    }, { passive: false });
 
     // Fallback for devices where the visible sticks are not shown: a finger on
     // the left half moves, one on the right half aims. When the sticks are up,
@@ -538,7 +558,7 @@ export class Controls {
     // ADS tightens look sensitivity (~0.69x, REWARD's 0.00155/0.00225 ratio).
     // Applied to every path — mouse, stick and gyro — so zoomed-in aim is
     // actually steadier instead of merely narrower.
-    const lookScale = this.aiming ? 0.69 : 1;
+    const lookScale = this.aiming ? 0.69 * this.scopeSensScale : 1;
     // Reload edges → one short pulse each. Keyboard fires its pulse from the
     // keydown handler; gamepad and touch take their edges here against the
     // previous frame's level. A held key/button produces exactly one pulse.

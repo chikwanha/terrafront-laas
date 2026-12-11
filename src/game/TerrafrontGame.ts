@@ -78,6 +78,7 @@ import {
 import { SEA_LEVEL, terrainHeight, waterLevel } from '../shared/terrain.js';
 import { obstacles as obstacleTable } from '../shared/obstacles.js';
 import { reticleTuning } from './reticle';
+import { scopeSettings, showScopeOverlay, hideScopeOverlay } from '../client/scopeOverlay';
 import { OcclusionCuller, occlusionSettings } from '../client/occlusion';
 import { canopyCpu, canopyCoverageAt } from '../world/CanopyCpu';
 import {
@@ -647,6 +648,9 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   let switchLeft = 0;
   let switchTo = '';
   let switchApplied = true;
+  /** P435: the MK14 scope is latched on while this is true. Pure display state
+   *  (camera zoom + overlay); the fire path never reads it. */
+  let scoped = false;
   // P256: server-mirrored shot clock. The authority validates every round
   // against `now - lastFire >= cooldown` with a lastFire that PERSISTS across
   // trigger taps; the old client metronome reset on release (so every tap
@@ -656,6 +660,18 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   // `pendingShots` reports each predicted round to the authority as an event.
   let lastShotAt = -Infinity;
   let pendingShots = 0;
+  /**
+   * P437: the spread seed of every round this client predicted but has not yet
+   * had accepted by the authority. The seed rides the uplink WITH the shot
+   * count, the authority re-rolls the cone from the same number, and the tracer
+   * the player watches therefore ends where the authoritative round lands.
+   *
+   * Before this the two ends each rolled their own `hash2(seed)`, so the streak
+   * and the dust were two independent draws inside the SAME cone: at 230 m in
+   * full auto (cone ~100 MOA) measured up to 7.9 m apart, mean 0.72 m even for
+   * deliberate single shots. See probe-tracer-impact.mjs.
+   */
+  const pendingSeeds: number[] = [];
   const magPools = new Map<string, { mag: number; reserve: number }>();
 
   const setWeaponType = (type: string): void => {
@@ -992,6 +1008,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     }
     const pellets = w.pellets || 1;
     const seed = Math.floor(performance.now() * 1000);
+    // P437: hand the SAME seed to the authority with the shot report, so both
+    // ends draw the round from one number instead of two.
+    pendingSeeds.push(seed);
+    if (pendingSeeds.length > 8) pendingSeeds.splice(0, pendingSeeds.length - 8);
     const tracerRule = debugAllTracers ? true : pellets > 1 ? n % 3 === 0 : n % 4 === 0 || n > w.mag - 3;
     // P317: same lift as the authority — the reticle's bottom vertex is the aim
     // point, so the pattern rides one radius up and stays inside the circle.
@@ -1002,6 +1022,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     const fireMoa = spreadMoaAt(me.spread, weaponType, fireNow);
     const fireCtx = {
       aiming: controls.aiming,
+      scoped,
       speed: Math.hypot(me.vx, me.vz),
       burst: me.burst,
       spreadMoa: fireMoa,
@@ -1267,6 +1288,9 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
   };
 
   const hudTick = (dt: number, tdView: boolean): void => {
+    // P435: inside the scope the 2D optics replace the ADS ring — the world
+    // crosshair would fight the mil-dot reticle drawn on the lens.
+    hud.classList.toggle('scoped', scoped);
     // P392: in the top-down view the crosshair is welded to the MOUSE, not to
     // the screen centre and not to the projected aim point — the owner's call
     // ("准星跟随屏幕中鼠标的位置"): the cursor IS the aiming finger, so the
@@ -1375,6 +1399,7 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     // rounds could land outside it).
     const spreadCtx = {
       aiming: controls.aiming,
+      scoped,
       speed: Math.hypot(me.vx, me.vz),
       burst: me.burst,
       // P332: the same clock reading the next round will use, so the circle is
@@ -1647,6 +1672,37 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     }
     const aimHeld = controls.aiming && !wallHolstered;
 
+    // P435: MK14 scope state machine. The wheel pulses come from Controls
+    // (`scopePulse`, consumed here): up enters while ADS, down exits. Any
+    // interruption — ADS released, reload, weapon switch, death, the overhead
+    // view, the F1 knob — drops the scope. Entering hides the body+gun (the
+    // camera parks ON the shoulder point, so the head would fill the lens) and
+    // shows the 2D optics; both restore on every exit path below.
+    {
+      const scopePulse = controls.scopePulse;
+      controls.scopePulse = 0;
+      const scopeMag = (weaponOf(weaponType) as { scope?: number }).scope ?? 0;
+      const scopeAllowed = scopeMag > 0 && scopeSettings.enabled && meAlive
+        && !reloading && switchLeft <= 0;
+      const wantExit = scoped && (scopePulse < 0 || !aimHeld || !scopeAllowed || tdView);
+      const wantEnter = !scoped && scopePulse > 0 && aimHeld && scopeAllowed && !tdView;
+      if (wantExit || wantEnter) {
+        scoped = !scoped;
+        if (scoped) showScopeOverlay();
+        else hideScopeOverlay();
+      }
+      // Every frame (not just on transitions): the F1 zoom knob must land in
+      // the sensitivity scale the moment it moves, mid-scope included.
+      // Look scale rides `controls.lookScale` (0.69 while aiming) — divide by
+      // the magnification so one mouse inch moves the reticle the same world
+      // angle as it does in plain ADS.
+      controls.scopeSensScale = scoped ? 1 / Math.max(1, scopeSettings.zoom) : 1;
+      // P436: hide MESHES only — `setVisible(false)` pulls the avatar subtree
+      // (muzzle PointLight, built torch SpotLight) out of three's lights node
+      // and every lit pipeline recompiles: a 2-7 s freeze per toggle.
+      meAvatar.setBodyHidden(scoped);
+    }
+
     const yaw = controls.yaw;
     if (controls.orbiting && !wasOrbiting) orbitMoveYaw = poseYaw;
     wasOrbiting = controls.orbiting;
@@ -1844,6 +1900,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
         // remote body would otherwise lock its facing to a shot nobody fired.
         fire: !frozen && triggerHeld && fireFaceReady && fireRaiseReady && !wallHolstered && elevationOk,
         shot: frozen ? 0 : pendingShots,
+        // P437: one seed per reported round, in the same order. The authority
+        // drains both together, so round N on the wire and round N in the
+        // tracer are the same draw. Omitted when it has nothing pending.
+        ...(!frozen && pendingSeeds.length ? { seeds: pendingSeeds.splice(0) } : {}),
         reload: !frozen && (controls.reload || (controls.fire && magServer <= 0)) && meAlive && !switching,
         aiming: !frozen && aimHeld && meAlive && !switching,
         torch: torchOn,
@@ -1855,6 +1915,9 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
         // Cosmetic on the wire: the authority echoes it into the snapshot so
         // teammates see the same aim clip, but it never gates fire/spread.
         aimPose: !frozen && aimOnEnemy,
+        // P436: the scope halves the non-barrel accuracy factors in the
+        // shared `dispersion()` — the authority must ride the same flag.
+        scoped: !frozen && scoped && meAlive,
       });
       pendingShots = 0;
     }
@@ -2456,12 +2519,25 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
     const sprintMix = Math.min(1, Math.max(0, (camSpeed - PLAYER_SPEED) / (PLAYER_SPEED * (SPRINT_MULT - 1))));
     const sprintEase = sprintMix * sprintMix * (3 - 2 * sprintMix);
     sprintWeight += (sprintEase - sprintWeight) * (1 - Math.exp(-dt * 9));
-    const boom = aimHeld ? cameraSettings.adsBoom : cameraSettings.hipBoom + SPRINT_PULL * sprintWeight;
+    // P435: scoped parks the camera ON the shoulder point (the eye position) —
+    // boom 0 — so the lens looks where the rounds originate (P401's three-point
+    // line is exact at the scope too).
+    const boom = aimHeld ? (scoped ? 0 : cameraSettings.adsBoom) : cameraSettings.hipBoom + SPRINT_PULL * sprintWeight;
     // P397: fov belongs to the third-person view only when the top-down rig is
     // NOT in charge (see the rig branch above) — otherwise the morph/release
     // would be pulled toward `cam.fov` while the rig pulls it back.
     if (!tdView) {
-      const fovGoal = (aimHeld ? cameraSettings.adsFov : cameraSettings.fov + cameraSettings.sprintFov * sprintWeight) + camShake.fov;
+      // P435: the scope narrows the NAKED-EYE fov by the magnification
+      // (owner: "相对肉眼 8 倍"): 2·atan(tan(hipHalf)/8) ≈ 7.6°. Entering from
+      // ADS the fov eases through the same exp curve as every other zoom, so
+      // the transition needs no extra tween. The recoil kick fov is scaled by
+      // the tan ratio — the same kick angle should READ the same size inside
+      // the lens as it does in plain ADS, not 8× bigger.
+      const nakedHalf = Math.tan((cameraSettings.fov * Math.PI) / 360);
+      const adsHalf = Math.tan((cameraSettings.adsFov * Math.PI) / 360);
+      const scopeFov = 2 * Math.atan(nakedHalf / Math.max(1e-3, scopeSettings.zoom)) * (180 / Math.PI);
+      const kickScale = scoped ? (Math.tan((scopeFov * Math.PI) / 360) / adsHalf) : 1;
+      const fovGoal = (aimHeld ? (scoped ? scopeFov : cameraSettings.adsFov) : cameraSettings.fov + cameraSettings.sprintFov * sprintWeight) + camShake.fov * kickScale;
       if (Math.abs(camera.fov - fovGoal) > 0.01) {
         camera.fov += (fovGoal - camera.fov) * (1 - Math.exp(-dt * 12));
         camera.updateProjectionMatrix();
@@ -2856,7 +2932,10 @@ export function installTerrafrontGame(engine: Engine, hooks: LaasHooks): Terrafr
       }),
       /** P397: the third-person fov/boom keys, so probes can assert the fov
        *  handover between the overhead rig and the ADS cone. */
-      camSettings: cameraSettings },
+      camSettings: cameraSettings,
+      /** P435: the MK14 scope state, for probes (scoped flag + live zoom). */
+      scope: () => ({ scoped, zoom: scopeSettings.zoom, enabled: scopeSettings.enabled }),
+    },
   };
 
   engine.onUpdate((dt) => game.update(dt));

@@ -1680,6 +1680,32 @@ export class Avatar {
     this.group.visible = v && (!this.dead || this.deathHold > 0);
   }
 
+  /** P436: scope hide — MESHES only, the group stays visible. Toggling the
+   *  whole group yanks the muzzle PointLight (and a built torch SpotLight)
+   *  out of three's lights node, and every lit pipeline in the scene then
+   *  recompiles — a 2-7 s freeze on EVERY scope enter/exit (P436 probe:
+   *  update 2 ms, submit 70 ms, rAF gap 7.4 s). Hiding meshes keeps the
+   *  light graph stable so no pipeline ever rebuilds. */
+  setBodyHidden(v: boolean) {
+    if (this.bodyHidden === v) return;
+    this.bodyHidden = v;
+    // P436b: skip the muzzleFx subtree — cone/star visibility is owned by the
+    // flash state machine (fire -> visible, 75 ms -> hidden). A blanket flip
+    // on un-hide force-lit a spent flash and it never went out again.
+    const fxRoot = this.muzzleFx.group;
+    const underFx = (o: import('three').Object3D): boolean => {
+      for (let p = o.parent; p; p = p.parent) if (p === fxRoot) return true;
+      return false;
+    };
+    this.group.traverse((o) => {
+      if ((o as import('three').Mesh).isMesh && !underFx(o)) o.visible = !v;
+    });
+    // A torch built/running while hidden would re-show its beam/flare meshes
+    // (applyTorch writes them explicitly), so re-run it on every flip.
+    if (this.torchBuilt) this.applyTorch();
+  }
+  private bodyHidden = false;
+
   /** Tactical stance: ADS, or the post-shot window main.ts feeds in. Picks the
    *  aiming idle/walk over the plain idle/Rifle Walk. */
   setAiming(active: boolean) { this.aiming = active; }
@@ -1977,7 +2003,9 @@ export class Avatar {
     this.kick = 1;
     // The flash envelope starts here; its position/orientation are refreshed
     // every frame in syncMuzzleFlash from the crown marker's current pose.
-    this.muzzleFx.fire();
+    // P436b: no flash while the scope hides the body — a bare burst floating
+    // in front of the lens reads as a bug, and the body meshes are gone anyway.
+    if (!this.bodyHidden) this.muzzleFx.fire();
     // Hold the fire pose for a whole weapon cycle: with a slow weapon the gap
     // between rounds is longer than the recoil pulse, which would drop a moving
     // shooter back onto the walk clip between shots.
@@ -2422,10 +2450,12 @@ export class Avatar {
       // `TORCH_BEAM_SCREENSPACE` is false because the composite was never
       // ported (see the constant). Kept as a switch, not a comment, in case the
       // screen-space path ever comes back.
+      // P436: bodyHidden (scope) hides the beam/flare with the rest of the
+      // meshes — the SpotLight stays, only the visuals go.
       const useMesh = !(this.withLight && TORCH_BEAM_SCREENSPACE);
-      this.torchBeam.visible = on && torchFxOn('beam') && useMesh;
+      this.torchBeam.visible = on && torchFxOn('beam') && useMesh && !this.bodyHidden;
     }
-    if (this.torchFlare) this.torchFlare.visible = on && torchFxOn('flare');
+    if (this.torchFlare) this.torchFlare.visible = on && torchFxOn('flare') && !this.bodyHidden;
   }
 
   /** P150c: per-frame glare math — called by main.ts with the live camera for

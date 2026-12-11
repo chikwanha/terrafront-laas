@@ -62,6 +62,9 @@ type Input = {
   /** P406: the rifle is shouldered because the crosshair is on a body (see
    *  `NetPlayer.aimPose`). A visual bit only; combat stays the hip carry. */
   aimPose?: boolean;
+  /** P436: inside the MK14 scope — halves hold/breath/move/bloom in the
+   *  shared `dispersion()`, so the authority fires the halved cone too. */
+  scoped?: boolean;
   /** P146: flashlight level, toggled on F. */
   torch: boolean;
   /**
@@ -79,6 +82,17 @@ type Input = {
    * level; `shot` is what actually spends rounds.
    */
   shot?: number;
+  /**
+   * P437: the spread seed of each shot in `shot`, in the same order. The
+   * authority re-rolls the cone from it, so the client's tracer and the
+   * authoritative round are the same draw instead of two independent ones —
+   * at full auto the two used to land up to 8 m apart at 230 m.
+   *
+   * Trust model: a seed can only choose a point INSIDE the cone the reticle
+   * drew (the radius still comes from the authority's own `spreadRadius`), so
+   * this leaks no accuracy a player could not already get by aiming.
+   */
+  seeds?: number[];
   /**
    * P401: the aim is being solved from a CURSOR (top-down rig), not from a
    * boom behind the body. The authority needs it to start the sight line at the

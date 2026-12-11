@@ -23,6 +23,12 @@ import type { PerspectiveCamera } from 'three';
 import { Vector3 } from 'three';
 import type { Engine } from '../core/Engine';
 
+/** P435: module-level mirror of the fly camera's `enabled`. The game-mode
+ *  wheel handler (input.ts) reads this to stand down while the flythrough owns
+ *  the wheel — a direct import of the instance would need an init-order dance,
+ *  and this costs one assignment. */
+export const freeFlyActive = { value: false };
+
 const DEFAULT_SPEED = 40;      // metres / second
 const LOOK_SENS = 0.0022;      // same as Controls
 const PITCH_LIMIT = Math.PI / 2 - 0.02;
@@ -124,6 +130,7 @@ export function installFreeFly(
     set enabled(v: boolean) {
       if (v === enabled) return;
       enabled = v;
+      freeFlyActive.value = v;
       onEnabledChange?.(v);
       if (v) {
         // Enter from the CURRENT camera pose — no jump, even mid-flight. Derive
